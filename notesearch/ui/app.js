@@ -234,7 +234,7 @@ function markMenu(view, params) {
   });
   const name = current ? current.childNodes[0].textContent.trim() : "";
   document.getElementById("page-name").textContent = name;
-  document.title = name ? `${name} · NoteSearch` : "NoteSearch";
+  document.title = name ? `${name} · Priority Hub` : "Priority Hub";
 }
 
 let lastListKey = null;
@@ -882,7 +882,7 @@ async function agentsCards() {
   const pre = text => { const el = h("pre", { class: "agent-prompt" }, fill(text)); pres.push([el, text]); return el; };
   const urlNote = h("span", { class: "save-note" });
   hubUrl.addEventListener("input", () => pres.forEach(([el, text]) => { el.textContent = fill(text); }));
-  const top = card("Push agents", "Claude Code sessions on your work PC that copy what the server can't reach itself (Zoom, Teams, Claude artifacts) into NoteSearch. Each needs a push connector to receive its items, the collector token in %USERPROFILE%\\.notesearch\\token, and its prompt pasted into a Claude Code session. One session can run them all.",
+  const top = card("Push agents", "Claude Code sessions on your work PC that copy what the server can't reach itself (Zoom, Teams, Claude artifacts) into Priority Hub. Each needs a push connector to receive its items, the collector token in %USERPROFILE%\\.notesearch\\token, and its prompt pasted into a Claude Code session. One session can run them all.",
     h("div", { class: "row" }, h("label", { class: "grow" }, "Hub address the agents send to (as your work PC reaches the NAS)", hubUrl),
       h("button", { class: "btn small", type: "button", onclick: async () => {
         try { await send("PATCH", `${HUB}/admin/settings`, { agent_hub_url: hubUrl.value.trim().replace(/\/$/, "") }); flash(urlNote, "Saved"); }
@@ -972,7 +972,7 @@ function storageCard() {
     try { await load(true); } finally { btn.disabled = false; btn.textContent = "Measure now"; }
   } }, "Measure now");
   load(false);
-  return card("Storage", "How much space NoteSearch's databases and folders use, with rows and space per table. Measured only when you click Measure now: databases are opened read-only in the background, one at a time, and a result is reused for 10 minutes or until the file changes, so measuring doesn't slow the services. Older snapshots count toward their folder's size but aren't opened. Not included: the indexer's working copy (its published snapshot is) and the NAS's AI models.",
+  return card("Storage", "How much space Priority Hub's databases and folders use, with rows and space per table. Measured only when you click Measure now: databases are opened read-only in the background, one at a time, and a result is reused for 10 minutes or until the file changes, so measuring doesn't slow the services. Older snapshots count toward their folder's size but aren't opened. Not included: the indexer's working copy (its published snapshot is) and the NAS's AI models.",
     h("div", { class: "row" }, btn, note), out);
 }
 
@@ -989,7 +989,7 @@ function displayCard() {
     catch (err) { DISPLAY = { ...DISPLAY, [key]: before }; e.target.value = before; showSample(); flash(note, err.message, false); }
   } }, options.map(([v, label]) => h("option", { value: v, selected: DISPLAY[key] === v }, label)));
   showSample();
-  return card("Display", "How times and dates are shown everywhere in NoteSearch, on every device. Times of Teams messages, reviews, questions and saves follow it; transcript timestamps (positions in a recording) don't change.",
+  return card("Display", "How times and dates are shown everywhere in Priority Hub, on every device. Times of Teams messages, reviews, questions and saves follow it; transcript timestamps (positions in a recording) don't change.",
     h("div", { class: "row" }, h("label", null, "Time", pick("time", TIME_FORMATS)), h("label", null, "Date", pick("date", DATE_FORMATS)), note),
     sample);
 }
@@ -1937,18 +1937,18 @@ function drawRequests(box, d, load) {
           x.reason === "reviewer" ? h("span", { class: "badge okb" }, "reviewer") : null,
           x.tagged ? h("span", { class: "badge meaning", title: `In "${x.tagged.chat}" at ${x.tagged.when}` }, `tagged by ${x.tagged.by}`) : null,
           h("span", { class: "grow" }),
-          x.review_id ? h("button", { class: "btn small", onclick: () => go("reviews", { id: x.review_id }) }, "Open my NoteSearch review")
+          x.review_id ? h("button", { class: "btn small", onclick: () => go("reviews", { id: x.review_id }) }, "Open my Priority Hub review")
             : h("button", { class: "btn small primary", onclick: async e => {
                 e.target.disabled = true;
                 try { const r = await send("POST", `${HUB}/reviews`, { pr_url: x.url, focus: "" }); go("reviews", { id: r.id }); }
                 catch (err) { e.target.disabled = false; alert(err.message); }
-              } }, "Review with NoteSearch")));
+              } }, "Review with Priority Hub")));
     })) : h("p", { class: "muted" }, "Nothing is waiting on your review."),
     h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. Checked live; refreshed at most once a minute."));
 }
 
 async function removeReview(r) {
-  if (!confirm(`Remove your NoteSearch review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
+  if (!confirm(`Remove your Priority Hub review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
   try { await send("DELETE", `${HUB}/reviews/${r.id}`); lastListKey = null; go("reviews", {}); render(); }
   catch (err) { alert(err.message); }
 }
@@ -2523,7 +2523,7 @@ async function showFocusContext(it) {
   let body;
   const rep = c.report;
   const report = !rep ? null : rep.pending ? h("div", { class: "muted small" }, "This report hasn't been read yet: its numbers appear within a few minutes.")
-    : rep.title_only ? h("div", { class: "alert" }, "Only this report's title reached NoteSearch, not its contents (the card with the numbers). Update the Teams agent with the latest instructions (TEAMS_AGENT.md: messages from apps) so the next reports are captured in full.")
+    : rep.title_only ? h("div", { class: "alert" }, "Only this report's title reached Priority Hub, not its contents (the card with the numbers). Update the Teams agent with the latest instructions (TEAMS_AGENT.md: messages from apps) so the next reports are captured in full.")
     : reportTable(rep);
   if (c.kind === "chat") {
     const waiting = c.lines.filter(l => l.waiting).length;

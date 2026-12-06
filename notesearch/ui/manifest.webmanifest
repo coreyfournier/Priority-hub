@@ -1,6 +1,6 @@
 {
-  "name": "NoteSearch",
-  "short_name": "NoteSearch",
+  "name": "Priority Hub",
+  "short_name": "Priority Hub",
   "description": "Search, Focus and Ask across your notes, meetings, chats and code.",
   "start_url": "./#/focus",
   "scope": "./",

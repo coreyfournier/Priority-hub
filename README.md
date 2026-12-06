@@ -1,14 +1,17 @@
-# NoteSearch
+# Priority Hub
 
 A self-hosted search, priority and question-answering layer over your own notes and work: meeting notes, to-dos,
 meeting transcripts, Teams chats, email, Confluence pages, pull requests and code. It runs on a home NAS, keeps your
 data there, and lets Claude (through MCP) or a web app search and reason over all of it.
 
-> **Status: personal project, and an evolution.** NoteSearch began as a way to let Claude search Synology Note
+> **Status: personal project, and an evolution.** Priority Hub began as a way to let Claude search Synology Note
 > Station notes, and it still depends on **Synology Note Station** as the main note source. Everything else (work
 > sources, Focus, PR reviews, Ask, a new Markdown note store) was added around that core. If you don't use Note
 > Station, the indexer has nothing to read for notes today; see [Where it's going](#where-its-going).
 > It is built and tested on one Synology NAS (DSM 7.2, x86-64) with one user. Expect rough edges.
+>
+> The project was called NoteSearch until it outgrew search; the code, containers and commands still use that name
+> (`notesearch`).
 
 ## Goals
 
@@ -18,7 +21,7 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
   waiting on my review and automated reports that changed, with the reason each item is there.
 - **Answers with sources.** Questions answered by an agent that searches step by step and cites the exact note
   section, message or file it used.
-- **Private by default.** Data stays on the NAS. Note files are read-only to NoteSearch. Local models do most AI work;
+- **Private by default.** Data stays on the NAS. Note files are read-only to Priority Hub. Local models do most AI work;
   a cloud model is optional, metered, and has spending limits.
 - **Works with what my company allows.** Where an API needs an app registration I can't get, a Claude agent with its
   own connectors (Teams, Zoom, Claude artifacts) pushes the data instead.
@@ -179,7 +182,7 @@ shows up under **Settings › AI models** and takes AI work first while it's on.
 Note Station is the current note source, and the plan is to make it optional:
 
 - **A new note store** (Markdown files with history, in the hub) is in beta behind the **Notes** tab. It isn't
-  searched by default yet (**Settings › Sources › Search the new notes**). Once it's solid, NoteSearch can stand on its
+  searched by default yet (**Settings › Sources › Search the new notes**). Once it's solid, Priority Hub can stand on its
   own without Note Station, and other note sources (Obsidian folders, plain Markdown) become straightforward to add.
 - **Packaging:** today setup means building images on the NAS. Published images and a setup that doesn't assume a
   Synology are on the list.
