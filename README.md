@@ -43,16 +43,41 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 
 ## How it works
 
-```
- Synology Note Station files ──read-only──► [indexer] ──► search snapshot (SQLite + Tantivy + vectors)
-                                               ▲   ▲                     │ read-only
-                    enrichment snapshot ───────┘   │                     ▼
-                 [enricher] ◄── AI jobs ──► GPU PC (offload agent) / NAS Ollama / cloud model (optional)
-                                                   │
- collectors (NAS, work PC) ──► [hub] ── sources snapshot (chats, email, PRs, pages) and code snapshot
- Claude agents (Teams, Zoom,       │      Focus, Ask, PR reviews, connector settings, new note store
- artifacts) push here ─────────────┘
-                                                   [server] ◄── Claude (MCP) · web app · REST API
+```mermaid
+flowchart TB
+    subgraph IN["Sources"]
+        direction LR
+        NS[("Synology Note Station files")]
+        COL["Collectors<br/>NAS container, work PC"]
+        AG["Claude push agents<br/>Teams, Zoom, artifacts"]
+    end
+
+    subgraph NAS["On the NAS (Docker)"]
+        direction LR
+        IDX["indexer<br/>reads notes, builds the index"]
+        HUB["hub<br/>items, Focus, Ask, PR reviews"]
+        ENR["enricher<br/>OCR, names, embeddings, summaries"]
+        SRV["server<br/>MCP, web app, REST API"]
+    end
+
+    subgraph AI["AI models, first available"]
+        direction LR
+        GPU["1. GPU PC<br/>offload agent"]
+        OLL["2. NAS Ollama"]
+        CLOUD["3. Cloud model<br/>optional, metered"]
+    end
+
+    USERS["Claude, browser, phone"]
+
+    NS -- "read-only" --> IDX
+    COL -- "items" --> HUB
+    AG -- "items" --> HUB
+    HUB -- "sources snapshot" --> IDX
+    IDX <-- "notes / enrichment snapshots" --> ENR
+    IDX -- "search snapshot" --> SRV
+    HUB -- "code snapshot" --> SRV
+    ENR --> AI
+    USERS --> SRV
 ```
 
 1. **Indexer:** reads Note Station's files directly, read-only, with no network and no DSM login. It splits notes

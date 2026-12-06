@@ -6,8 +6,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(sys.argv[1])
-# reuse the fake notes from local_test.py
-subprocess.run([sys.executable, str(Path(__file__).with_name("local_test.py")), str(ROOT)], check=True,
+# reuse the fake notes from check_end_to_end.py
+subprocess.run([sys.executable, str(Path(__file__).with_name("check_end_to_end.py")), str(ROOT)], check=True,
                capture_output=True)
 os.environ.update(NOTES_DIR=str(ROOT / "notes"), DATA_DIR=str(ROOT / "data"), PUBLISHED_DIR=str(ROOT / "published"),
                   LOCAL_DIR=str(ROOT / "local-server"), ENRICH_DIR=str(ROOT / "enrich-published"),
