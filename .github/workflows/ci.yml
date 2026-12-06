@@ -1,0 +1,91 @@
+# Tests and image builds for every push and pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"          # the server, indexer and hub image's Python
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install
+        run: python -m pip install -r requirements.txt pytest
+
+      - name: Check the web app's script parses
+        run: node --check notesearch/ui/app.js
+
+      - name: Run the checks
+        run: python -m pytest tests -v --durations=5
+
+  tests-enricher:
+    name: Enrichment end-to-end
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"          # the enricher image's Python
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-enricher.txt
+
+      - name: Install Tesseract (OCR)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+
+      - name: Install
+        run: |
+          python -m pip install -r requirements.txt -r requirements-enricher.txt pytest
+          python -m spacy download en_core_web_sm
+
+      - name: Run the enrichment end-to-end check
+        run: python -m pytest tests -v -k end_to_end_enrich
+
+  images:
+    name: Build ${{ matrix.image }} image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: notesearch
+            dockerfile: Dockerfile
+          - image: notesearch-enricher
+            dockerfile: Dockerfile.enricher
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: false
+          tags: ${{ matrix.image }}:ci
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}

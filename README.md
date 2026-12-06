@@ -1,5 +1,7 @@
 # Priority Hub
 
+[![CI](https://github.com/coreyfournier/Priority-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/coreyfournier/Priority-hub/actions/workflows/ci.yml)
+
 A self-hosted search, priority and question-answering layer over your own notes and work: meeting notes, to-dos,
 meeting transcripts, Teams chats, email, Confluence pages, pull requests and code. It runs on a home NAS, keeps your
 data there, and lets Claude (through MCP) or a web app search and reason over all of it.
@@ -187,6 +189,23 @@ Note Station is the current note source, and the plan is to make it optional:
 - **Packaging:** today setup means building images on the NAS. Published images and a setup that doesn't assume a
   Synology are on the list.
 - **Ideas not built yet:** an inbox of questions and requests extracted from incoming items, and a decision log.
+
+## Development
+
+Tests are plain scripts in [tests/](tests/) (`check_*.py`). Each builds what it needs in a temporary folder, stands
+in for outside services (GitHub, Azure DevOps, the AI model) with small local HTTP servers, and asserts as it goes;
+none needs the NAS, Note Station or an API key. Run them all with pytest, which gives each its own process:
+
+```sh
+python -m pip install -r requirements.txt pytest
+python -m pytest tests
+```
+
+`check_end_to_end_enrich.py` also needs the enricher's dependencies (`requirements-enricher.txt`, the spaCy model
+`en_core_web_sm` and Tesseract) and is skipped without them.
+
+[GitHub Actions](.github/workflows/ci.yml) runs the tests, the enrichment end-to-end check and a build of both
+Docker images on every push and pull request.
 
 ## Project layout
 

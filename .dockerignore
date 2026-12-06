@@ -6,3 +6,5 @@ __pycache__/
 .git/
 *.md
 !notesearch/collect/*.md
+tests/
+.github/
