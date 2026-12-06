@@ -618,3 +618,19 @@ details.repo summary > * { min-width: 0; }
 .diff-line .diff-op { flex: 0 0 1ch; color: var(--muted); }
 .diff-line.add { background: color-mix(in srgb, #2da44e 14%, transparent); }
 .diff-line.del { background: color-mix(in srgb, #cf222e 12%, transparent); text-decoration: line-through; opacity: .8; }
+
+/* Notes editor: Visual mode (Milkdown) */
+.ed-panes .ed-visual { display: none; }
+.ed-panes.visual .ed-visual { display: block; }
+.ed-panes.visual .ed-body, .ed-panes.visual .note-body:not(.ed-visual) { display: none; }
+.ed-visual { min-height: 60vh; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.ed-visual .ProseMirror { outline: none; min-height: 55vh; }
+.ed-visual .ProseMirror img { max-width: 100%; border-radius: 6px; }
+.ed-visual .ProseMirror table { border-collapse: collapse; margin: 8px 0; }
+.ed-visual .ProseMirror td, .ed-visual .ProseMirror th { border: 1px solid var(--line); padding: 4px 8px; }
+.ed-visual .ProseMirror li[data-item-type="task"] { list-style: none; position: relative; margin-left: -1.2em; padding-left: 1.8em; }
+.ed-visual .ProseMirror li[data-item-type="task"]::before { content: ""; position: absolute; left: 0; top: .3em; width: 1em; height: 1em;
+  border: 1.5px solid var(--muted); border-radius: 3px; cursor: pointer; background: var(--panel); }
+.ed-visual .ProseMirror li[data-item-type="task"][data-checked="true"]::before { content: "✓"; color: #fff; background: var(--accent);
+  border-color: var(--accent); font-size: .8em; line-height: 1.15em; text-align: center; }
+.ed-visual .ProseMirror li[data-item-type="task"][data-checked="true"] > p { text-decoration: line-through; color: var(--muted); }

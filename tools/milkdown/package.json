@@ -1,0 +1,14 @@
+{
+  "name": "priority-hub-milkdown",
+  "private": true,
+  "description": "Builds the Notes tab's visual Markdown editor into notesearch/ui/vendor/milkdown.js",
+  "scripts": {
+    "build": "esbuild entry.js --bundle --format=esm --minify --target=es2020 --legal-comments=eof --outfile=../../notesearch/ui/vendor/milkdown.js"
+  },
+  "dependencies": {
+    "@milkdown/kit": "7.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

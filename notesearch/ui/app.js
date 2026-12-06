@@ -1322,13 +1322,40 @@ async function openEditor(main, id) {
   const status = h("span", { class: "muted small" }, `Saved ${fmtTime(n.modified * 1000)}`);
   const preview = h("div", { class: "note-body md-preview" });
   const fileInput = h("input", { type: "file", accept: "image/*,.pdf,.txt,.md,.docx,.xlsx,.pptx", hidden: true });
-  let mode = window.innerWidth > 1100 ? "split" : "edit";
+  let mode = localStorage.getItem("noteMode") || "visual";
   const panes = h("div", { class: "ed-panes" });
+  // Visual mode: Milkdown (ui/vendor/milkdown.js, loaded the first time it's used) edits the same Markdown
+  const visualHost = h("div", { class: "ed-visual note-body md-preview" });
+  const filesPrefix = `${API}${HUB}/notes/${encodeURIComponent(id)}/`;  // a note's own files: files/<name> in the Markdown
+  const toVisual = md => md.replace(/\]\((files\/[^)\s]+)/g, (_m, f) => `](${filesPrefix}${f}`);
+  const fromVisual = md => md.split(`](${filesPrefix}files/`).join("](files/");
+  let vis = null, visLoading = null, visMd = null;
+  async function ensureVisual() {
+    if (vis) return vis;
+    if (!visLoading) visLoading = (async () => {
+      if (!document.querySelector('link[href="vendor/milkdown.css"]'))
+        document.head.append(h("link", { rel: "stylesheet", href: "vendor/milkdown.css" }));
+      const mod = await import("./vendor/milkdown.js");
+      visualHost.replaceChildren();
+      visMd = body.value;
+      vis = await mod.create({ root: visualHost, value: toVisual(body.value),
+        onChange: md => { visMd = fromVisual(md); body.value = visMd; changed(); },
+        onUpload: async file => { const r = await uploadFile(file); return r && { href: filesPrefix + r.link, name: r.name, image: file.type.startsWith("image/") }; } });
+      return vis;
+    })().catch(err => {
+      visLoading = null;
+      visualHost.replaceChildren(h("div", { class: "error" }, `The visual editor didn't load (${err.message}). Use Markdown.`));
+      throw err;
+    });
+    return visLoading;
+  }
 
   const draw = () => {
-    preview.replaceChildren(...renderMarkdown(body.value, id, toggleLine));
+    if (mode !== "visual") preview.replaceChildren(...renderMarkdown(body.value, id, toggleLine));
     panes.className = "ed-panes " + mode;
     modeBtns.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === mode));
+    // the text changed outside the visual editor (Markdown mode, history, a conflict choice): show it there
+    if (mode === "visual") ensureVisual().then(v => { if (body.value !== visMd) { visMd = body.value; v.set(toVisual(body.value)); } }).catch(() => {});
   };
   const toggleLine = i => {
     const lines = body.value.split("\n");
@@ -1420,16 +1447,20 @@ async function openEditor(main, id) {
     body.setRangeText(prefix, start, start, "end");
     body.focus(); changed();
   };
-  async function upload(file) {
+  async function uploadFile(file) {
     status.textContent = `Uploading ${file.name}…`;
     try {
       const res = await fetch(`${API}${HUB}/notes/${encodeURIComponent(id)}/files?name=${encodeURIComponent(file.name.replace(/[^\w.\- ]+/g, "_") || "pasted.png")}`,
         { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "upload failed");
-      const link = `files/${encodeURIComponent(data.name)}`;
-      insert(file.type.startsWith("image/") ? `![${data.name}](${link})` : `[${data.name}](${link})`);
-    } catch (err) { status.textContent = err.message; status.className = "save-note bad"; }
+      status.textContent = "Uploaded";
+      return { name: data.name, link: `files/${encodeURIComponent(data.name)}` };
+    } catch (err) { status.textContent = err.message; status.className = "save-note bad"; return null; }
+  }
+  async function upload(file) {
+    const r = await uploadFile(file);
+    if (r) insert(file.type.startsWith("image/") ? `![${r.name}](${r.link})` : `[${r.name}](${r.link})`);
   }
   body.addEventListener("input", changed);
   [title, notebook, tags].forEach(el => el.addEventListener("input", changed));
@@ -1457,21 +1488,30 @@ async function openEditor(main, id) {
       }
     }
   });
-  fileInput.addEventListener("change", () => { [...fileInput.files].forEach(upload); fileInput.value = ""; });
+  fileInput.addEventListener("change", () => {
+    const files = [...fileInput.files];
+    if (mode === "visual" && vis) vis.insertFiles(files); else files.forEach(upload);
+    fileInput.value = "";
+  });
+  visualHost.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); clearTimeout(timer); save(); } });
   window.onbeforeunload = () => (dirty ? "You have unsaved changes." : undefined);
 
-  const modeBtns = h("div", { class: "seg" }, [["edit", "Write"], ["split", "Both"], ["preview", "Preview"]].map(([m, label]) =>
-    h("button", { type: "button", "data-mode": m, onclick: () => { mode = m; draw(); } }, label)));
-  const tool = (label, title, fn) => h("button", { class: "btn small tool", type: "button", title, onclick: fn }, label);
+  const modeBtns = h("div", { class: "seg" }, [["visual", "Visual"], ["edit", "Markdown"], ["split", "Both"], ["preview", "Preview"]].map(([m, label]) =>
+    h("button", { type: "button", "data-mode": m, title: { visual: "Edit formatted text (saved as Markdown)", edit: "Edit the Markdown", split: "Markdown and preview side by side", preview: "Read only" }[m],
+      onclick: () => { mode = m; localStorage.setItem("noteMode", m); draw(); if (m === "visual") ensureVisual().then(v => v.focus()).catch(() => {}); } }, label)));
+  const tool = (label, title, md, visual) => h("button", { class: "btn small tool", type: "button", title,
+    onclick: () => (mode === "visual" && vis ? visual() : md()) }, label);
+  const askLink = () => { const href = prompt("Link address", "https://"); return href && /^(https?:|mailto:|files\/)/.test(href) ? href : null; };
   const toolbar = h("div", { class: "ed-toolbar" },
-    tool("H", "Heading", () => lineStart("## ")),
-    tool("B", "Bold", () => insert("**", "**", "bold")),
-    tool("☐", "To-do", () => lineStart("- [ ] ")),
-    tool("•", "Bullet", () => lineStart("- ")),
-    tool("🔗", "Link", () => insert("[", "](https://)", "text")),
-    tool("🖼", "Image or file", () => fileInput.click()),
+    tool("H", "Heading", () => lineStart("## "), () => vis.run("heading", 2)),
+    tool("B", "Bold", () => insert("**", "**", "bold"), () => vis.run("bold")),
+    tool("I", "Italic", () => insert("_", "_", "italic"), () => vis.run("italic")),
+    tool("☐", "To-do", () => lineStart("- [ ] "), () => vis.run("todo")),
+    tool("•", "Bullet", () => lineStart("- "), () => vis.run("bullet")),
+    tool("🔗", "Link", () => insert("[", "](https://)", "text"), () => { const href = askLink(); if (href) vis.run("link", { href }); }),
+    tool("🖼", "Image or file", () => fileInput.click(), () => fileInput.click()),
     h("span", { class: "grow" }), modeBtns);
-  panes.append(body, preview);
+  panes.append(body, preview, visualHost);
   main.replaceChildren(
     h("div", { class: "ed-head" },
       h("button", { class: "btn small back", onclick: () => go("notes", {}) }, "‹ Notes"),
