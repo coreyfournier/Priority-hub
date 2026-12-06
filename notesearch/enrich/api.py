@@ -1,0 +1,408 @@
+"""Admin REST API of the enricher. Every route except /health needs 'Authorization: Bearer <ADMIN_TOKEN>', apart
+from /agent/* (AGENT_TOKEN) and /setup/cloud-key (a one-time code from POST /setup/code)."""
+import hmac
+import logging
+import os
+import re
+import secrets
+import time
+import urllib.parse
+from datetime import datetime, timedelta
+from html import escape as html_escape
+from pathlib import Path
+
+import httpx
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from .db import DEFAULTS, EnrichDB
+from .worker import Worker
+
+
+ENDPOINT_FIELDS = {
+    "ollama": {"name", "type", "url", "token", "num_thread"},
+    "agent": {"name", "type"},
+    "anthropic": {"name", "type", "api_key", "model", "effort"},
+    "openai": {"name", "type", "api_key", "base_url", "model", "reasoning_effort"},
+}
+SECRET_FIELDS = ("token", "api_key")
+SETUP_CODE_SECONDS = 1800
+log = logging.getLogger("notesearch.enricher")
+
+SETUP_FORM = """<h1>Cloud API key</h1>
+<p>Paste the Google Gemini API key. It is stored on the NAS for the enricher's cloud fallback and is never shown
+again. This page works once.</p>
+<form method="post" action="/setup/cloud-key" autocomplete="off">
+  <input type="hidden" name="code" value="{code}">
+  <input type="password" name="api_key" placeholder="API key" required minlength="20" autofocus
+         autocapitalize="off" autocorrect="off" spellcheck="false">
+  <button type="submit">Save key</button>
+</form>"""
+
+
+def _page(body: str, status: int = 200) -> Response:
+    html = ("<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, "
+            "initial-scale=1'><title>NoteSearch setup</title><style>body{font:16px/1.5 system-ui,sans-serif;"
+            "max-width:520px;margin:40px auto;padding:0 18px}input,button{font:inherit;width:100%;padding:12px;"
+            "margin:8px 0;border-radius:8px;border:1px solid #bbb;box-sizing:border-box}button{background:#3457d5;"
+            "color:#fff;border:0}</style></head><body>" + body + "</body></html>")
+    return Response(html, status, media_type="text/html", headers={
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"})
+
+
+def _validate_endpoints(body, current: list[dict]) -> list[dict]:
+    """Check a new endpoint list. Omitted secrets (token, api_key) keep the stored value of the same-named endpoint."""
+    endpoints = body.get("endpoints") if isinstance(body, dict) else None
+    if not isinstance(endpoints, list) or not endpoints:
+        raise ValueError('body must be {"endpoints": [{"name": ..., "type": ...}, ...]} in priority order')
+    known = {e["name"]: e for e in current}
+    out, names = [], set()
+    for e in endpoints:
+        if not isinstance(e, dict) or not isinstance(e.get("name"), str) or not e["name"]:
+            raise ValueError("each endpoint needs a name")
+        name, kind = e["name"], e.get("type", "ollama")
+        if name in names:
+            raise ValueError(f"duplicate endpoint name {name}")
+        names.add(name)
+        if kind not in ENDPOINT_FIELDS:
+            raise ValueError(f"{name}: type must be one of {', '.join(ENDPOINT_FIELDS)}")
+        unknown = set(e) - ENDPOINT_FIELDS[kind]
+        if unknown:
+            raise ValueError(f"{name}: unknown fields for type {kind}: {', '.join(sorted(unknown))}")
+        clean = {"name": name, "type": kind}
+        for secret in SECRET_FIELDS:
+            if secret in ENDPOINT_FIELDS[kind]:
+                value = e.get(secret, known.get(name, {}).get(secret, ""))
+                if not isinstance(value, str):
+                    raise ValueError(f"{name}: {secret} must be a string")
+                clean[secret] = value
+        if kind == "ollama":
+            url = e.get("url")
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                raise ValueError(f"{name}: url must start with http:// or https://")
+            clean["url"] = url.rstrip("/")
+            num_thread = e.get("num_thread")
+            if num_thread is not None and (not isinstance(num_thread, int) or isinstance(num_thread, bool)
+                                           or num_thread < 1):
+                raise ValueError(f"{name}: num_thread must be a positive whole number")
+            clean["num_thread"] = num_thread
+        if kind == "anthropic":
+            for key in ("model", "effort"):
+                if key in e and not isinstance(e[key], str):
+                    raise ValueError(f"{name}: {key} must be a string")
+            clean["model"] = e.get("model") or known.get(name, {}).get("model") or "claude-opus-5-5"
+            clean["effort"] = e.get("effort") or known.get(name, {}).get("effort") or "low"
+            if clean["effort"] not in ("low", "medium", "high", "xhigh", "max"):
+                raise ValueError(f"{name}: effort must be low, medium, high, xhigh or max")
+        if kind == "openai":
+            prev = known.get(name, {}) if known.get(name, {}).get("type") == "openai" else {}
+            for key in ("base_url", "model", "reasoning_effort"):
+                if key in e and not isinstance(e[key], str):
+                    raise ValueError(f"{name}: {key} must be a string")
+                clean[key] = e[key] if key in e else prev.get(key, "")
+            if clean["base_url"] and not clean["base_url"].startswith("https://"):
+                raise ValueError(f"{name}: base_url must start with https:// (the API key would otherwise be sent "
+                                 "unencrypted)")
+            clean["base_url"] = clean["base_url"].rstrip("/")
+            if clean["reasoning_effort"] not in ("", "none", "minimal", "low", "medium", "high"):
+                raise ValueError(f"{name}: reasoning_effort must be empty, none, minimal, low, medium or high")
+        out.append(clean)
+    return out
+
+
+def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list[dict],
+              agent_token: str = "", today=None) -> Starlette:
+    today = today or (lambda: datetime.now().date())
+    expected = f"Bearer {token}".encode()
+    expected_agent = f"Bearer {agent_token}".encode() if agent_token else None
+
+    def _known(name: str):
+        if name not in DEFAULTS:
+            return JSONResponse({"error": f"unknown enricher {name}", "enrichers": list(DEFAULTS)}, 404)
+        return None
+
+    async def health(request: Request):
+        return JSONResponse({"status": "ok"})
+
+    async def get_config(request: Request):
+        return JSONResponse(edb.all_settings())
+
+    async def patch_enricher(request: Request):
+        name = request.path_params["name"]
+        if err := _known(name):
+            return err
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("body must be a JSON object")
+            settings = edb.update_settings(name, body)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        worker.wake.set()
+        return JSONResponse({name: settings})
+
+    async def get_ollama(request: Request):
+        await run_in_threadpool(worker.ollama.available)  # refresh health, so an idle enricher shows real states
+        return JSONResponse({"endpoints": worker.ollama.describe()})
+
+    async def put_ollama(request: Request):
+        try:
+            endpoints = _validate_endpoints(await request.json(), edb.ollama_endpoints(default_endpoints))
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        edb.set_ollama_endpoints(endpoints)
+        worker.ollama.set_endpoints(endpoints)
+        worker.wake.set()
+        return JSONResponse({"endpoints": worker.ollama.describe()})
+
+    async def patch_endpoint(request: Request):
+        """Change some fields of one endpoint, e.g. {"model": "..."} or {"api_key": "..."}; the rest stays as stored."""
+        name = request.path_params["name"]
+        try:
+            changes = await request.json()
+            if not isinstance(changes, dict) or "name" in changes or "type" in changes:
+                raise ValueError("body must be a JSON object of fields to change (not name or type)")
+            current = edb.ollama_endpoints(default_endpoints)
+            if not any(e["name"] == name for e in current):
+                return JSONResponse({"error": f"no endpoint named {name}"}, 404)
+            updated = [{**e, **changes} if e["name"] == name else e for e in current]
+            endpoints = _validate_endpoints({"endpoints": updated}, current)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        edb.set_ollama_endpoints(endpoints)
+        worker.ollama.set_endpoints(endpoints)
+        worker.wake.set()
+        return JSONResponse({"endpoints": worker.ollama.describe()})
+
+    def _month_start():
+        return today().replace(day=1)
+
+    async def get_storage(request):
+        from .. import storage
+        roots = {"Enricher data (enrich.db)": Path(os.environ.get("DATA_DIR", "/data")), "Enrichment published": worker.out_dir}
+        if request.query_params.get("measure") == "1":
+            return JSONResponse(await run_in_threadpool(storage.measure, roots))
+        return JSONResponse(storage.last(roots) or {})
+
+    async def get_cloud(request: Request):
+        day = today()
+        rows = edb.usage_rows((day - timedelta(days=31)).isoformat())
+        month = _month_start().isoformat()
+        by_op = {}
+        for r in rows:
+            if r["day"] >= month:
+                k = (r["operation"], r["model"])
+                agg = by_op.setdefault(k, {"operation": r["operation"], "model": r["model"], "requests": 0,
+                                           "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
+                for f in ("requests", "input_tokens", "output_tokens", "cost_usd"):
+                    agg[f] += r[f]
+        daily = {}
+        for r in rows:
+            daily[r["day"]] = daily.get(r["day"], 0.0) + r["cost_usd"]
+        meter = worker.ollama.meter
+        return JSONResponse({
+            "settings": edb.cloud_settings(),
+            "spent_today_usd": edb.spent(day.isoformat()),
+            "spent_month_usd": edb.spent(month),
+            "blocked": meter.blocked() if meter else None,
+            "this_month_by_operation": sorted(by_op.values(), key=lambda a: -a["cost_usd"]),
+            "daily_usd": [{"day": d, "cost_usd": c} for d, c in sorted(daily.items())],
+        })
+
+    async def patch_cloud(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("body must be a JSON object")
+            settings = edb.update_cloud_settings(body)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        worker.wake.set()
+        return JSONResponse({"settings": settings})
+
+    model_cache = {"at": 0.0, "models": []}
+
+    async def cloud_models(request: Request):
+        """Models the first cloud endpoint's account can use (cached for an hour)."""
+        if time.time() - model_cache["at"] > 3600 or not model_cache["models"]:
+            cloud = next((e for e in worker.ollama.endpoints if e.kind == "openai" and getattr(e, "api_key", "")),
+                         None)
+            if not cloud:
+                return JSONResponse({"models": [], "error": "no cloud endpoint with an API key"})
+            try:
+                async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+                    resp = await client.get(f"{cloud.base_url}/models",
+                                            headers={"Authorization": f"Bearer {cloud.api_key}"})
+                resp.raise_for_status()
+                ids = sorted({m["id"].removeprefix("models/") for m in resp.json().get("data", [])})
+            except Exception as e:
+                return JSONResponse({"models": [], "error": f"could not list models: {type(e).__name__}"})
+            # text models only: leave out speech, image, embedding and live-audio variants
+            skip = ("tts", "image", "embedding", "audio", "live", "veo", "imagen", "aqa", "robotics", "computer-use")
+            model_cache.update(at=time.time(), models=[m for m in ids if m.startswith(("gemini", "gpt", "claude",
+                               "deepseek", "mistral")) and not any(x in m for x in skip)])
+        return JSONResponse({"models": model_cache["models"]})
+
+    async def llm_generate(request: Request):
+        """One model call for other NoteSearch services (the hub's PR reviews), on a named endpoint, metered."""
+        try:
+            b = await request.json()
+            if not isinstance(b, dict) or not isinstance(b.get("prompt"), str) or not b["prompt"]:
+                raise ValueError("prompt is required")
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        try:
+            text = await run_in_threadpool(
+                worker.ollama.generate_on, str(b.get("endpoint") or "cloud"), b["prompt"], str(b.get("system") or ""),
+                int(b.get("max_tokens") or 4000), str(b.get("purpose") or "other")[:40], str(b.get("model") or ""),
+                bool(b.get("json")))
+        except Exception as e:  # unavailable endpoint, spending limit, provider error
+            return JSONResponse({"error": str(e)[:500]}, 503)
+        return JSONResponse({"text": text})
+
+    async def agent_claim(request: Request):
+        """Long poll for remote agents: returns the next AI job, or 204 when none arrived within ~25 seconds."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        agent = str(body.get("name") or request.client.host)[:64]
+        job = await run_in_threadpool(worker.ollama.queue.claim, agent, 25)
+        return JSONResponse(job) if job else Response(status_code=204)
+
+    async def agent_result(request: Request):
+        body = await request.json()
+        agent = str(body.get("name") or request.client.host)[:64]
+        ok = worker.ollama.queue.complete(agent, str(body.get("id")), body.get("response"), body.get("error"))
+        return JSONResponse({"accepted": ok}, 200 if ok else 404)
+
+    async def status(request: Request):
+        out = {}
+        for name in DEFAULTS:
+            settings = edb.settings(name)
+            out[name] = {"enabled": settings["enabled"], "model": settings.get("model"), **edb.counts(name),
+                         **worker.status[name]}
+        return JSONResponse({
+            "enrichers": out,
+            "ollama": {"available": worker.ollama.available(), "pulling": worker.ollama.pulling,
+                       "endpoints": worker.ollama.describe()},
+            "notes_snapshot": worker.snapshot_id,
+        })
+
+    async def reprocess(request: Request):
+        name = request.path_params["name"]
+        if err := _known(name):
+            return err
+        n = edb.reprocess(name)
+        worker.wake.set()
+        return JSONResponse({"enricher": name, "marked_for_reprocessing": n})
+
+    async def purge(request: Request):
+        name = request.path_params["name"]
+        if err := _known(name):
+            return err
+        n = edb.purge(name)
+        worker.wake.set()
+        return JSONResponse({"enricher": name, "deleted_results": n})
+
+    async def items(request: Request):
+        q = request.query_params
+        enricher = q.get("enricher")
+        if enricher and (err := _known(enricher)):
+            return err
+        try:
+            limit, offset = min(int(q.get("limit", 50)), 500), int(q.get("offset", 0))
+        except ValueError:
+            return JSONResponse({"error": "limit and offset must be numbers"}, 400)
+        return JSONResponse(edb.items(enricher, q.get("status"), limit, offset))
+
+    # ------------------------------------------------------------ one-time page to enter the cloud API key
+    # An admin creates a code (POST /setup/code, admin token); the page /setup/cloud-key?code=... then accepts the
+    # key once, from any browser on the network, so the key never has to pass through chat, email or a file.
+    key_drop = {"code": None, "expires": 0.0, "failures": 0}
+
+    async def setup_code(request: Request):
+        key_drop.update(code=secrets.token_urlsafe(12), expires=time.time() + SETUP_CODE_SECONDS, failures=0)
+        return JSONResponse({"code": key_drop["code"], "expires_in_seconds": SETUP_CODE_SECONDS,
+                             "path": f"/setup/cloud-key?code={key_drop['code']}"})
+
+    def _code_ok(code: str) -> bool:
+        if not key_drop["code"] or time.time() > key_drop["expires"]:
+            return False
+        if hmac.compare_digest(code.encode(), key_drop["code"].encode()):
+            return True
+        key_drop["failures"] += 1
+        if key_drop["failures"] >= 5:
+            key_drop["code"] = None  # too many wrong codes: the admin has to create a new one
+        return False
+
+    async def setup_page(request: Request):
+        code = request.query_params.get("code", "")
+        if request.method == "GET":
+            if not _code_ok(code):
+                return _page("This link has expired or was already used. Ask for a new one.", 403)
+            return _page(SETUP_FORM.replace("{code}", html_escape(code)))
+        form = urllib.parse.parse_qs((await request.body()).decode("utf-8", "replace"))
+        code = (form.get("code") or [""])[0]
+        key = (form.get("api_key") or [""])[0].strip()
+        if not _code_ok(code):
+            return _page("This link has expired or was already used. Ask for a new one.", 403)
+        if not re.fullmatch(r"[A-Za-z0-9_\-.]{20,200}", key):
+            return _page("That doesn't look like an API key (expected 20-200 letters, digits, '-', '_' or '.'). "
+                         "<a href='?code=" + html_escape(code) + "'>Try again</a>.", 400)
+        key_drop["code"] = None  # single use
+        current = edb.ollama_endpoints(default_endpoints)
+        updated = [{**e, "api_key": key} if e.get("type") == "openai" else e for e in current]
+        if not any(e.get("type") == "openai" for e in updated):
+            cloud = next((e for e in default_endpoints if e.get("type") == "openai"), None)
+            if cloud:
+                updated.append({**cloud, "api_key": key})
+        endpoints = _validate_endpoints({"endpoints": updated}, current)
+        edb.set_ollama_endpoints(endpoints)
+        worker.ollama.set_endpoints(endpoints)
+        worker.wake.set()
+        log.info("cloud API key set through the one-time setup page")
+        return _page(f"Saved. The key ending in <b>…{html_escape(key[-4:])}</b> is now used by the cloud endpoint. "
+                     "You can close this page.")
+
+    app = Starlette(routes=[
+        Route("/health", health),
+        Route("/setup/code", setup_code, methods=["POST"]),
+        Route("/setup/cloud-key", setup_page, methods=["GET", "POST"]),
+        Route("/config", get_config),
+        Route("/config/enrichers/{name}", patch_enricher, methods=["PATCH"]),
+        Route("/config/ollama", get_ollama, methods=["GET"]),
+        Route("/config/ollama", put_ollama, methods=["PUT"]),
+        Route("/config/endpoints/{name}", patch_endpoint, methods=["PATCH"]),
+        Route("/cloud", get_cloud, methods=["GET"]),
+        Route("/storage", get_storage, methods=["GET"]),
+        Route("/cloud", patch_cloud, methods=["PATCH"]),
+        Route("/cloud/models", cloud_models, methods=["GET"]),
+        Route("/llm/generate", llm_generate, methods=["POST"]),
+        Route("/status", status),
+        Route("/enrichers/{name}/reprocess", reprocess, methods=["POST"]),
+        Route("/enrichers/{name}/purge", purge, methods=["POST"]),
+        Route("/items", items),
+        Route("/agent/claim", agent_claim, methods=["POST"]),
+        Route("/agent/result", agent_result, methods=["POST"]),
+    ])
+
+    async def auth(scope, receive, send):
+        # /setup/cloud-key checks its own one-time code instead of the admin token
+        if scope["type"] == "http" and scope["path"] not in ("/health", "/setup/cloud-key"):
+            given = dict(scope["headers"]).get(b"authorization", b"")
+            if scope["path"].startswith("/agent/"):
+                # agents get their own token: it can take AI jobs and return results, nothing else
+                ok = expected_agent is not None and hmac.compare_digest(given, expected_agent)
+            else:
+                ok = hmac.compare_digest(given, expected)
+            if not ok:
+                return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+        await app(scope, receive, send)
+
+    return auth

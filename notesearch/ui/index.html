@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NoteSearch</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%233457d5'/%3E%3Ccircle cx='14' cy='14' r='6.5' fill='none' stroke='white' stroke-width='2.6'/%3E%3Cpath d='M19 19l6 6' stroke='white' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <!-- installable as an app: home screen / taskbar icon, opens in its own window -->
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#3457d5">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="NoteSearch">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+</head>
+<body>
+  <header class="topbar">
+    <button class="menu-btn" id="menu-btn" type="button" aria-label="Open the menu" aria-expanded="false" aria-controls="drawer">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+    <a class="brand" href="#/focus">NoteSearch</a>
+    <span class="page-name" id="page-name"></span>
+    <span class="status" id="status" title="Index snapshot"></span>
+  </header>
+  <div class="scrim" id="scrim" hidden></div>
+  <nav class="drawer" id="drawer" aria-label="Menu" hidden>
+    <div class="drawer-head"><span class="brand">NoteSearch</span>
+      <button class="menu-close" id="menu-close" type="button" aria-label="Close the menu">✕</button></div>
+    <div class="drawer-group">Daily</div>
+    <a href="#/focus" data-view="focus">Focus</a>
+    <a href="#/ask" data-view="ask">Ask</a>
+    <a href="#/todos" data-view="todos">To-dos</a>
+    <a href="#/reviews" data-view="reviews">PR reviews</a>
+    <div class="drawer-group">Find</div>
+    <a href="#/search" data-view="search">Search</a>
+    <a href="#/browse" data-view="browse">Browse</a>
+    <a href="#/people" data-view="people">People</a>
+    <a href="#/code" data-view="code">Code</a>
+    <div class="drawer-group">Write</div>
+    <a href="#/notes" data-view="notes">Notes <span class="beta-tag">beta</span></a>
+    <div class="drawer-group">Settings</div>
+    <a href="#/admin" data-view="admin" data-section="sources">Sources and repositories</a>
+    <a href="#/admin?section=ai" data-view="admin" data-section="ai">AI models</a>
+    <a href="#/admin?section=spend" data-view="admin" data-section="spend">Spending and prices</a>
+    <a href="#/admin?section=agents" data-view="admin" data-section="agents">Push agents</a>
+    <a href="#/admin?section=storage" data-view="admin" data-section="storage">Storage</a>
+    <a href="#/admin?section=display" data-view="admin" data-section="display">Display</a>
+  </nav>
+  <div class="layout" id="layout">
+    <main class="list-pane" id="list-pane" aria-live="polite"></main>
+    <article class="note-pane" id="note-pane" hidden></article>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

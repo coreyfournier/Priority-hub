@@ -1,0 +1,51 @@
+# NoteSearch offload: run the enricher's AI work (Ollama) on a PC's NVIDIA GPU.
+#
+# The agent takes jobs from the NAS enricher over an outgoing connection and runs them on the local Ollama, so this
+# PC opens no port and needs no firewall change. While the agent is checking in, the NAS sends AI work here first;
+# when the PC is off or asleep, the NAS falls back to its own Ollama.
+#
+# .env next to this file must hold AGENT_TOKEN (the same value as AGENT_TOKEN in the NAS project's .env) and
+# ENRICHER_URL (e.g. http://nas.local:8766). Start with: docker compose up -d
+# Requires Docker Desktop with the WSL2 backend and an NVIDIA driver.
+name: notesearch-offload
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: notesearch-offload-ollama
+    restart: unless-stopped
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: 10m
+    volumes:
+      - models:/root/.ollama
+    # no ports: only the agent talks to Ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  agent:
+    image: python:3.12-slim
+    container_name: notesearch-offload-agent
+    restart: unless-stopped
+    depends_on: [ollama]
+    command: ["python", "-u", "/agent/agent.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "65534:65534"
+    environment:
+      ENRICHER_URL: ${ENRICHER_URL:?set ENRICHER_URL in .env}
+      AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN in .env}
+      AGENT_NAME: ${AGENT_NAME:-pc-gpu}
+      OLLAMA_URL: http://ollama:11434
+    volumes:
+      - ./agent.py:/agent/agent.py:ro
+
+volumes:
+  models: {}

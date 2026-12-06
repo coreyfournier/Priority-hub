@@ -1,0 +1,470 @@
+# NoteSearch architecture
+
+NoteSearch lets Claude search and read Synology Note Station notes through MCP, without a DSM login. It reads
+Note Station's files directly (read-only), builds a search index, and can enrich notes with locally computed
+context: text in images, people and organizations, summaries, meaning-based search and the content of public links.
+Work sources (Outlook mail and calendar, Teams chats and transcripts, Zoom transcripts, Confluence, Azure DevOps, GitHub)
+are pulled in by collectors through the hub and searched alongside the notes. A new note store (Markdown files) is
+in trial behind the Notes tab.
+
+## Containers
+
+```
+ Note Station files ──read-only──► [indexer]     no network · root with read-only file privilege
+ /volume1/@SynoDrive/NoteStation        │ publishes snapshots
+                                        ▼
+                         published volume: notes snapshot (notes.db + Tantivy index + vectors) and image blobs
+                           ▲            │ read-only                         │ read-only
+                           │            ▼                                   ▼
+            enrichment     │      [enricher] ◄── admin REST API        [server] ◄── Claude (MCP, bearer token)
+            snapshot  ─────┘        │  network: public web only          non-root · read-only · no raw notes
+                                    ▼ AI jobs, in priority order
+           1. [offload agent] on a GPU PC: pulls jobs from the enricher (outgoing connections only)
+           2. [ollama] on the NAS: local models, private Docker network, no published ports
+           3. cloud API (Gemini Flash-Lite by default): fallback, inactive until an API key is configured
+
+ [collector] nas (container) ─┐  pull Graph, Zoom, Confluence, Azure DevOps, GitHub, Outlook desktop, folders
+ [collector] work-pc ─────────┼──► [hub] ingest API (INGEST_TOKEN) · note store (Markdown) · connector settings
+                              │      │ publishes hub snapshot (sources.db): ingested items, plus new notes when on
+                              │      ▼ read-only
+                              └─ indexer reads it as a second source next to Note Station
+```
+
+| Container | Network | Reads | Writes | Runs as |
+|---|---|---|---|---|
+| indexer | none | Note Station files (read-only), enrichment snapshot | notes snapshots, image blobs | root, only `DAC_READ_SEARCH` |
+| server (MCP, REST API, web UI) | port 8765 | notes snapshots (read-only) | nothing | `app` (uid 10001) |
+| enricher | public web, ollama | notes snapshots, image blobs (read-only) | enrich.db, enrichment snapshots | `app` |
+| ollama | private network (internet only to download models) | its model volume | its model volume | image default |
+| offload agent + ollama (PC, `offload/`) | outgoing only: to the enricher and to download models | AI jobs from the enricher | nothing on the NAS | `nobody` (agent) |
+| hub | port 8767 (collectors), `admin` network (server), `ingest` network | its own data | hub.db, notes folder, hub snapshots | `app` |
+| collector (NAS) | `ingest` network: the hub and the internet | settings from the hub | items to the hub; its state volume | `app` |
+| collector (work PC, `notesearch.collect`) | outgoing: the hub and the work services | Outlook, local folders, work APIs | items to the hub; state in the user profile | the user |
+
+Rules that hold across the design:
+
+- Only the indexer can read raw notes. A compromised server or enricher sees what the index contains, never the
+  raw files or their version history, and cannot change notes.
+- Every store has exactly one writer. Readers only ever open published snapshots.
+- The server never writes and never calls out. Configuration changes go to the enricher's admin API.
+
+## Snapshots
+
+Tantivy readers need to create lock files, so they cannot open an index on a read-only mount. Writers therefore
+publish snapshots:
+
+1. The writer updates its private working copy (SQLite + Tantivy) in its own volume.
+2. It copies the result to `published/snapshots/<id>/`, makes it world-readable, and atomically replaces
+   `published/CURRENT` with the new id.
+3. Readers watch `CURRENT`. When it changes they copy the snapshot into their own `/tmp` (tmpfs) and open it there.
+
+Snapshots never change after publishing, so readers never see a half-written index. The last few are kept so a
+reader copying an older one is not cut off. Image blobs are stored separately in `published/blobs/`, named by md5,
+written once and never changed.
+
+## Note Station file format (DSM 7.2.2, observed)
+
+Each item is a folder `/volume1/@SynoDrive/NoteStation/<uid>_<id>/`:
+
+- `basic.json`: `category` (`note`, `notebook`, `todo`), `parent_id` (notebook, or `<uid>_#00000000` for the root),
+  `ctime`, `acl`.
+- `version/text/<field>`: one JSON value per field. File names are the base64 of the field name with every
+  lowercase letter and symbol written as `{ascii code}` (`title` → `{100}G{108}0{98}GU{61}`). Fields: `title`,
+  `content` (HTML), `brief`, `tag` (list), `attachment` (map), `encrypt`, `recycle` (true = in trash),
+  `parent_id` (original notebook of a trashed item), `link_id`, `latitude`, `longitude`, `preset` (default notebook).
+- `version/.git/`: a git repository per item holding its version history.
+- `metabinary/<encoded name>`: attachment files, named by the attachment's `md5` or `thumb` value.
+- `metatext.json`: to-do details (`title`, `done`, `complete`, `due_date`, linked `note_id`).
+- `git_info.json`: rewritten on every save. Its modification time is used to detect changes.
+
+Note metadata also lives in DSM's PostgreSQL (`notestation` database), but NoteSearch does not need it.
+
+## Indexer
+
+Detects changes by polling file modification times (`basic.json`, `git_info.json`, `metatext.json`) every
+`POLL_SECONDS`, which costs about 2 ms for 300 notes. Only changed items are reprocessed.
+
+Processing per note:
+
+- **Sections.** Notes are split at bold or heading lines that start a line. Long sections are cut into overlapping
+  parts. Section ids are built from the note id, the heading and its occurrence, so links survive edits elsewhere.
+- **Meeting date.** From a date in the title (`Daily 12/1/26`), otherwise the creation date in local time.
+- **People, pass 1 (reliable signals).** One-on-one headings and titles (`X one on one`, `X one one one`, `X 1:1`,
+  `1-1`, `1 on 1`, `1:1 with X`), titles in one-on-one notebooks, transcript speaker lines (`Sam 15:01:19`) and
+  tags that look like full names. Names in `OWNER_NAMES` are excluded.
+- **People, pass 2.** Any section that mentions a name found in pass 1 is tagged with it.
+- **Section kind.** `one_on_one`, `note` or `todo`.
+- **Links, checklist items, to-dos** are extracted and stored. Trashed items are not indexed. Encrypted notes are
+  indexed by title only.
+- **Enrichment merge.** Annotations from the enrichment snapshot for enabled enrichers are added to each section's
+  searchable `enrichment` field, and embedding vectors are copied into the notes snapshot.
+
+### Stores
+
+`notes.db` (SQLite, source of truth, rebuildable from Note Station):
+
+- `documents`: one row per item: source, category, title, notebook, tags, created, modified, meeting date,
+  attachments, to-do details, content fingerprint.
+- `sections`: section id, document, order, heading, kind, meeting date, people, text, fingerprint.
+- `links`: section, URL, link text.
+- `people`: known names, where they were found, how often.
+
+Tantivy index (derived from `notes.db`): one document per section with fields `section_id`, `doc_id`, `kind`,
+`title`, `heading`, `body`, `people`, `notebook`, `tags`, `enrichment`, `date`, `modified`.
+
+## Server: MCP, REST API and web UI
+
+One container (`notesearch-mcp`, port 8765) serves three front doors over the same query layer:
+
+| Path | What | Auth |
+|---|---|---|
+| `/mcp` | MCP over streamable HTTP, for Claude | always `Authorization: Bearer <MCP_TOKEN>` |
+| `/api/v1/...` | REST API, JSON, read-only | open when `WEB_OPEN=1` (LAN/VPN use), otherwise the same bearer token |
+| `/` | search web UI (static files in `notesearch/ui/`, no build step) | as `/api/v1` |
+| `/health` | liveness | open |
+
+Code layout:
+
+- `notesearch/core.py`: the query layer. Search, notes, days, to-dos, people, notebooks and images, returning
+  plain data and raising `QueryError` (400, 404 or 503).
+- `notesearch/server.py`: MCP tools that format `core` results as text for Claude, plus the HTTP app and auth.
+- `notesearch/web.py`: the REST routes and the UI's static files.
+- `notesearch/ui/`: `index.html`, `app.js`, `style.css`. A hash-routed single-page app. All note text is inserted as
+  text nodes, never as HTML.
+
+Search ranking fuses three lists by reciprocal rank fusion: word matches (BM25 with field boosts), phrase matches
+(neighbouring query words side by side) and, when embeddings exist, meaning-based matches; typo-tolerant matches
+follow. The query embedding is computed in the server with the same small model the enricher uses. When the words
+match only enrichment text (a screenshot's OCR text, a linked page), the snippet comes from there and is marked.
+
+MCP tools:
+
+- `search_notes(query, person, on, after, before, notebook, kind, limit, offset)`: sections with title, heading,
+  date, people, a highlighted snippet and any enrichment summary.
+- `get_note(note_id, section_id)`: a whole note or one section, with its links, attachments and enrichments.
+- `notes_on_date(date)`: everything from one day.
+- `open_action_items(days, person, after, before, notebook, include_carried_over)`: the to-do list. Unchecked
+  checklist items (checkbox before or after the text) and open Note Station to-dos. Items ticked in a later note are
+  hidden, and items copied forward are listed once.
+- `list_people`, `list_notebooks`, `recent_notes`, `get_image`.
+
+REST API (`GET`, JSON; `GET /api/v1` lists the endpoints):
+
+- `/api/v1/search?q=&person=&on=&after=&before=&notebook=&kind=&limit=&offset=`
+- `/api/v1/notes/{note_id}`, `/api/v1/notes/{note_id}/images/{attachment_id}?full=1`, `/api/v1/notes/recent`
+- `/api/v1/dates/{YYYY-MM-DD}`, `/api/v1/todos?days=&person=&include_carried_over=`
+- `/api/v1/people`, `/api/v1/notebooks`, `/api/v1/status`
+
+Web UI views (each is a shareable URL such as `#/search?q=...&note=<id>&s=<section>`):
+
+- **Search:** words plus filters for person, notebook, dates and kind. A note opens in a reading pane at the matching
+  section, with images inline, checkboxes rendered and AI summaries and image text in collapsible boxes.
+- **To-dos:** open items for 7, 14, 30 or 90 days or all time, grouped by day and filterable by person.
+- **Browse:** notes for any day, plus recently changed notes.
+- **People:** everyone mentioned, by number of sections.
+- **Admin:** the model used for each operation (local Ollama model, plus an optional cloud model per operation), the
+  AI endpoints in priority order with live health, the cloud model and API key (write-only), and cloud spend: today,
+  this month, by operation and model, with daily and monthly limits and editable prices. The server forwards a fixed
+  allow-list of admin calls to the enricher (`/api/v1/admin/...`), adding `ADMIN_TOKEN` itself over a private
+  `admin` network; the browser never sees the token.
+
+Cloud spend is estimated from each response's token counts (thinking tokens count as output) and the per-model
+prices in enrich.db (`_cloud` config; unpriced models count at $2 / $12 per million so they hit the limits early). When
+the daily or monthly limit is reached, cloud endpoints report themselves unavailable and work falls back to local
+models or waits. The default cloud model is pinned (`gemini-3.5-flash-lite`), because `-latest` aliases can change
+model without notice.
+
+Writing notes is not supported: Note Station stays the source of truth and is read only. A future "new note" feature
+would add a separate writable store as a second source for the indexer (see the transcript design below).
+
+## Enricher
+
+A worker that turns published notes into annotations, plus an admin REST API. It works only from published
+snapshots and image blobs, never from raw notes.
+
+### Enrichers
+
+| Name | Input | Local tool | Default |
+|---|---|---|---|
+| `ocr` | image attachments | Tesseract | on |
+| `entities` | sections | spaCy NER (people, organizations, products) | on |
+| `embeddings` | sections and summaries | small embedding model (fastembed / ONNX) | on |
+| `summaries` | sections longer than `min_chars` | 3B text model via Ollama | on |
+| `links` | every URL in notes | fetch, extract main text, summarize via Ollama | on |
+| `image_descriptions` | image attachments | small vision model via Ollama | off |
+
+### Work tracking
+
+Every input has a fingerprint: hash of the input content + enricher name + enricher version + model + settings.
+`enrich.db` keeps one row per (enricher, input) with the fingerprint, status (`done`, `skipped`, `failed`), reason
+and result. An item is processed when no row has its current fingerprint, so:
+
+- **Turning an enricher on** starts a pass over all inputs from the beginning, skipping ones already done with the
+  same fingerprint.
+- **Changing a note, an enricher's settings or its model** changes the fingerprint, so those items are redone.
+- **Turning an enricher off** stops its work immediately and drops its annotations from the next enrichment
+  snapshot, which removes them from search. Its results stay in `enrich.db`, so turning it back on restores them
+  without recomputing.
+- **Purge** deletes an enricher's results for good.
+
+Failed items are retried with backoff, up to a limit.
+
+### Lanes and CPU
+
+Enrichers run in three lanes, each its own thread, so slow AI work never holds up the fast CPU-only enrichers:
+`cpu` (entities, ocr, embeddings), `links`, and `ai` (summaries, image_descriptions). Within a lane, enrichers take
+60-second turns. A separate publisher thread publishes a new enrichment snapshot every 60 seconds while results
+arrive, and within about 10 seconds when the set of enabled enrichers changes.
+
+DSM's kernel does not support Docker's `cpus:` limit, so containers are pinned with `cpuset` (on the Ryzen V1500B,
+threads 0-1, 2-3, 4-5 and 6-7 share physical cores): the enricher gets `0-3`, the NAS's Ollama `4-7`, and both have
+low `cpu_shares` so the NAS's other apps win when the CPU is busy. Ollama runs with 4 threads: measured on this
+NAS, 8 threads collapsed to 0.1 tokens/s next to a busy media server, while 4 and 6 performed the same.
+
+Measured speeds (qwen2.5:3b, one ~780-token section summary): NAS CPU about 100 s; GTX 1650 GPU about 4-8 s.
+
+### AI endpoints (summaries, link summaries, image descriptions)
+
+The enricher sends each language-model request to the first available endpoint in a configurable priority list
+(`GET`/`PUT /config/ollama`), moving on when one is unavailable or fails to connect mid-request:
+
+1. `agent` (default name `gpu-agent`): remote machines running `offload/` (Ollama plus a small agent). The agent
+   long-polls `POST /agent/claim`, runs the job on its own Ollama and posts `POST /agent/result`, so the remote
+   machine opens no port and needs no firewall change. It authenticates with `AGENT_TOKEN`, which can only take jobs
+   and return results. The endpoint counts as available while an agent checked in within the last minute or is busy
+   with a job it claimed; a claimed job times out after 15 minutes.
+2. `ollama` (default name `nas`): the NAS's own Ollama, with `num_thread` 4.
+3. `openai` (default name `cloud`): any cloud API with an OpenAI-style `/chat/completions` route. The default is
+   Google's Gemini API (`gemini-flash-lite-latest`, `reasoning_effort` `low`): among the cheapest capable models,
+   it reads images too, and on the **paid tier** Google does not use requests to improve its products. (The free
+   tier does, so use a key from a Google Cloud project with billing turned on.) Inactive until an API key is set, so
+   no note text leaves the network before that. Rate limits (429), connection errors and server errors move on to
+   the next endpoint; a rejected key marks it unavailable for 10 minutes. Other providers work by changing
+   `base_url` and `model` (for example DeepSeek `https://api.deepseek.com`, Mistral `https://api.mistral.ai/v1`,
+   OpenAI `https://api.openai.com/v1`); `base_url` must be https.
+4. `anthropic`: the Claude API through the official SDK. Supported but not in the default list.
+
+Local endpoints run the same model name, so their results are interchangeable and switching never causes
+reprocessing. Results from the cloud endpoint are stored under the same fingerprint as local ones.
+
+To turn on the cloud fallback, either:
+
+- put `CLOUD_API_KEY=<key>` in the NAS project's `.env` (Container Manager > Project > notes > Edit) and rebuild the
+  project. Any `openai` endpoint without its own key uses it; or
+- set it through the API (the key is stored in enrich.db and never returned by the API). `PUT` replaces the whole
+  list, in priority order:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" http://NAS:8766/config/ollama -d '{"endpoints": [
+    {"name": "gpu-agent", "type": "agent"},
+    {"name": "nas", "type": "ollama", "url": "http://ollama:11434", "num_thread": 4},
+    {"name": "cloud", "type": "openai", "api_key": "AIza...",
+     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+     "model": "gemini-flash-lite-latest", "reasoning_effort": "low"}]}'
+```
+
+Set a monthly budget alert on the Google Cloud billing account. At Flash-Lite prices (about $0.25 per million input
+tokens and $1.50 per million output tokens in late 2026), redoing every summary and link summary from scratch costs
+roughly a dollar; in normal use the cloud endpoint only runs when both the PC and the
+NAS's Ollama are unavailable.
+
+### Link reading: public content only
+
+- URLs are resolved before fetching. Any address that is private, loopback, link-local or otherwise not public is
+  refused, including after redirects. This keeps the fetcher off the home network.
+- A page counts as needing a login, and is recorded as `skipped: login_required` and not indexed, when any of these
+  is true: HTTP 401; a redirect to a sign-in host or path (Microsoft, Google, Okta, Auth0, Atlassian ID,
+  `/login`, `/signin`, `/sso`, `/oauth`, `/saml`); a password field in the page; a title or main text that is a
+  sign-in prompt. HTTP 403 is recorded as `skipped: forbidden` (a login wall or a site that refuses automated
+  readers); it is not indexed either.
+- Other skip reasons: `private_address`, `robots_disallowed`, `not_found`, `unsupported_type`, `no_content` (for
+  example pages that need JavaScript), `too_large`, `blocked_domain`. Network errors and timeouts are `failed` and
+  retried with backoff. The reader identifies itself with the `user_agent` setting, which by default contains
+  nothing about the user.
+- Only HTML, plain text and PDF are read, with size, time and redirect limits. Pages are re-checked after
+  `refetch_days`.
+
+### Enrichment snapshot
+
+The enricher publishes `enrich-published/snapshots/<id>/annotations.db` the same way the indexer publishes notes
+snapshots. It holds only results of enrichers that are turned on: `annotations(enricher, key, text, data)` keyed by
+section id (summaries, entities), image md5 (ocr, image_descriptions) or URL (links), and `vectors(key, model,
+vector)` for embeddings. When `CURRENT` changes, the indexer re-attaches results to sections, stores them in
+`section_enrichment` and `vectors` in notes.db, and re-indexes only sections whose enrichment changed.
+
+Meaning-based matches use cosine similarity with a cut-off (`SEMANTIC_MIN_SCORE`, default 0.62 for bge-small, where
+related sections score about 0.65-0.8 and unrelated ones up to about 0.6).
+
+### Admin API
+
+Served by the enricher on its own port, protected by `ADMIN_TOKEN` (separate from the MCP token).
+
+- `GET /config`: all enrichers and their settings.
+- `PATCH /config/enrichers/{name}`: `{"enabled": true|false, ...settings}`.
+- `GET /status`: per enricher: enabled, pending, done, skipped (by reason), failed, last error, recent throughput.
+- `POST /enrichers/{name}/reprocess`: redo every item, ignoring fingerprints.
+- `POST /enrichers/{name}/purge`: delete the enricher's results.
+- `GET /items?enricher=links&status=skipped`: inspect individual results.
+- `GET /config/ollama`, `PUT /config/ollama`: the AI endpoint list in priority order (secrets are write-only).
+- `POST /agent/claim`, `POST /agent/result`: for offload agents only, with `AGENT_TOKEN` instead of `ADMIN_TOKEN`.
+
+## Hub, collectors and the new note store
+
+The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
+
+- **Ingestion:** collectors push items to `POST /ingest/v1/items` with `INGEST_TOKEN`. Each item has an id (the
+  source's own), a kind (email, chat, meeting, transcript, page, work_item, pull_request, document), a title, a body
+  (text, html, markdown or vtt), a url, a container (folder, space, project), people and dates. Items are stored in
+  hub.db, keyed by connector and source id. Unchanged items, detected by content hash, are skipped.
+- **Connectors** are configured on the Admin page: a type, settings, write-only secrets, a schedule, and **runs on**
+  (the collector that runs it). Collectors fetch their configuration (`GET /ingest/v1/config?collector=`), run due
+  connectors, and report status and sign-in prompts back. Microsoft Graph device codes and Zoom sign-in links appear on
+  the Admin page. Connector code is in `notesearch/collect/`, uses only the standard library, and runs in the NAS
+  container or on a work PC (see `notesearch/collect/README.md`).
+- **Publishing:** the hub writes `hub-published/snapshots/<id>/sources.db` with every document that should be
+  searched. That is ingested items whose connector's "Searched" switch is on (the default), plus the new notes only
+  when `index_notes` is on (off by default). The indexer mounts it read-only at `/hub` and syncs it as a second
+  source. Documents are tracked in `items` with category `hub`, added, replaced or deleted by signature, and stored as
+  ordinary documents and sections:
+  - **Transcripts** are split into parts of about 3,000 characters, with time stamps, and each speaker counts as a
+    person in that part.
+  - **New notes** are split by Markdown headings, and their checkboxes count as to-dos.
+  - **Everything else** is split by length.
+
+  Each document's `url` links to the original, and search can filter by the new kinds.
+- **The new note store** (`notesearch/hub/notes.py`) keeps one Markdown file per note under `hub-data/notes`, with
+  front matter (title, notebook, tags, created, modified), attachments in `files/<id>/`, the last 50 versions in
+  `.history/<id>/`, and deleted notes in `.trash/`. Saves carry the version they started from, so concurrent edits are
+  refused instead of overwritten (HTTP 409). The Notes (beta) tab edits it through the server, which forwards an
+  allow-list of hub calls with `ADMIN_TOKEN`.
+
+**Repositories and code** (`notesearch/hub/code.py`, `notesearch/collect/code.py`, `notesearch/codesearch.py`):
+the hub's code.db holds the repository catalog and the code of searchable repositories.
+
+- **Catalog:** discovered by the GitHub and Azure DevOps connectors, plus your settings: searchable (shown as
+  "Collect"), index code, aliases, description, project, version, status, same-as and branch.
+- **List first, then choose:** each run of a source-control connector first lists the repositories. New ones start
+  not chosen. The hub sends each collector its chosen repositories (`selected_repos`, including duplicates whose
+  "same as" primary is chosen). While none are chosen, the connector collects nothing tied to a repository and says
+  so on the Admin page. Afterwards it collects pull requests, issues and code from chosen ones only. A repository
+  chosen since the last run gets `days_back` of history. Azure DevOps work items belong to projects, so they are
+  collected either way. A collector from before this (no `selected_repos`) collects everything; the snapshot still
+  hides unchosen repositories.
+- **Code:** one row per text file, with an FTS5 trigram index.
+- **Collectors:** fetch a repository's branch as an archive when its head commit changed, and upload the files in a
+  begin, files, end sync. The hub upserts the files (unchanged ones are not reindexed) and deletes files missing
+  from the sync.
+- **Publishing:** code.db is published as a SQLite backup to `hub-published/code/`, which the server opens read-only,
+  for `search_code`, `read_code_file`, `list_repos`, `/api/v1/code/*` and the Code tab.
+- **PRs and issues:** ingested items that belong to a repository carry its key. The sources snapshot leaves out items
+  from repositories that are not searchable, which makes it an allow-list. It adds the repository's label, project,
+  version, status and aliases to the rest, so earlier names find them too.
+- **Why not a separate code-search service:** Sourcebot (built on Zoekt) was considered. It would add three
+  containers (Sourcebot, Postgres and Redis, with at least 4 GB) and need API keys created in its own UI. It remains
+  an option for regex and symbol navigation later.
+
+## PR reviews
+
+The hub reviews GitHub and Azure DevOps pull requests (`notesearch/hub/review.py`, the UI's Reviews tab). Each review
+runs as a background job:
+
+1. **Fetch** the PR with the matching connector's token: title, description, changed files and diffs, existing
+   discussion, and for Azure DevOps its linked work items. Azure DevOps diffs are computed from the before and after
+   file contents.
+2. **Plan:** a small model (`planner_model`) turns the PR into note searches, people and code identifiers.
+3. **Gather:** the hub calls the server's REST API (`SEARCH_URL`) for matching note and source sections
+   (meetings, transcripts, chats, email, pages), with their full text. It also gathers code from other repositories
+   and the catalog's descriptions of related repositories in the same project.
+4. **Review:** a stronger model (`review_model`) gets the review rules that apply (all repositories, a project, or a
+   repository), the context labelled `[S#]`, and the diff with right-side line numbers. It returns JSON findings:
+   file, line, severity, rule, a public comment, and a private rationale citing sources. Lines not in the diff are
+   moved to file-level or general comments.
+5. **Post:** only the findings the user selects, after editing. GitHub gets one review (inline comments, falling back
+   to the review body). Azure DevOps gets one thread per comment. The ID of each posted comment is recorded.
+
+Model calls go through the enricher's `POST /llm/generate` on a named endpoint (normally `cloud`), so the spending
+meter and limits apply. The public comment text is instructed never to quote or name private notes, transcripts,
+chats or who said what; that context only appears in the private rationale.
+
+**Watching:** after posting, the review is watched every `watch_minutes` (default 5). The hub polls the PR for new
+comments and records what changed in `review_events`:
+- replies to the reviewer's own comments, linked to the finding
+- other new comments
+- resolved Azure DevOps threads
+- merges and closures
+
+Watching stops 3 days after a PR closes. Unread activity shows as a badge on the Reviews tab, and optionally goes to
+`notify_webhook` (Teams workflow or Slack `{"text"}`, or ntfy plain text). Replies can be drafted from the same
+context and posted into the right thread.
+
+**Training data:** each review keeps the context it used (full text), the models and prompt version, every finding
+the model returned, and what the reviewer did with each one:
+- not posted, posted, or edited (with the final text)
+- the reviewer's rating (up or down) and a note
+
+It also keeps the conversation that followed, including the reviewer's replies and their drafts. `GET
+/reviews/export` downloads it as JSON lines, one record per finding.
+
+## Focus (priorities)
+
+`notesearch/hub/priority.py` builds one ranked list of what is waiting on the user (the UI's Focus tab, the MCP tool
+`whats_next`, `GET /api/v1/hub/priorities`). Candidates:
+- open checklist items and Note Station to-dos, from the server's to-do API
+- unanswered replies and comments on posted PR reviews
+- emails and Teams chats from the last `priority_request_days` that look like requests to the user. Messages the
+  user sent are ignored (`OWNER_NAMES`), and so are chats where the user wrote last.
+
+Each candidate gets a score from 0 to 100, with the reasons shown:
+- **due date:** set on the item, or written in the text, such as "EOD", "tomorrow", "by Friday", "12/10", "Dec 9"
+  or "next week", read relative to the day it was written
+- **urgent wording,** or, when `priority_ai` is on, a Flash-Lite rating of urgency and importance (cached per item
+  text, at most one call every 10 minutes, metered as "priority")
+- **people** listed in `vip_people`
+- **someone waiting** on a reply
+- **age:** open to-dos slowly rise; old messages fade
+
+Bands: P1 is 70 and up, P2 45, P3 25, otherwise P4. The user's actions are kept in `priority_state` and win over the
+computed score:
+- choosing a priority
+- dragging or moving an item, which stores a score between its new neighbours
+- pinning, snoozing until a date, or marking done
+
+## Next steps from meetings
+
+The enricher's `next_steps` step reads every meeting transcript, plus meeting summaries that mention next steps
+(such as Zoom AI summaries). It extracts each agreed next step with:
+- the step itself
+- its owner, as named in the meeting ("I'll" resolved to the speaker)
+- a due date, when one was stated or implied
+- a supporting quote
+
+It runs on the named cloud endpoint with Flash-Lite (local 3B models can't follow long transcripts) and is metered
+as "next_steps". The step is redone only when the transcript text or the model changes.
+
+- **Indexer:** stores the steps in `action_items`, each tied to the transcript part containing its quote, and adds a
+  "Next steps" block to the transcript's first part, so they're searchable and shown in the reader.
+- **Server:** `GET /api/v1/action-items` and the MCP tool `meeting_next_steps` list all of them, with their owners.
+- **Hub:** decides which are the user's by matching owners against `my_names` (default `OWNER_NAMES`): exact, first
+  name, or full name. Those appear in Focus (with their due date, as "assigned to you in a meeting"), in the To-dos
+  tab ("Assigned to you in meetings") and in `open_action_items`. Marking one done uses Focus's done state, so it
+  clears everywhere. The To-dos tab's "Meeting next steps" view shows everyone's, grouped by meeting.
+
+## Ask (agentic search)
+
+`notesearch/hub/ask.py` answers questions in the UI's Ask tab with an agent loop on `ask_model` (default
+`gemini-3.5-flash`, through the enricher's metered `/llm/generate`, purpose "ask").
+
+- **Each step:** the model returns JSON with either a tool call or the final answer. It gets at most `ask_max_steps`
+  (default 8) tool calls, then is told to answer.
+- **Tools** are read-only, through the server's REST API, plus Focus from the hub:
+  - `search_notes`, `read_note`, `notes_on_date`
+  - `open_todos`, `meeting_next_steps`, `whats_next`
+  - `search_code`, `read_code_file`, `list_repos`, `list_people`
+- **Citations:** every item a tool returns is labelled `[S#]` and recorded as a source (note and section, or code
+  file). The answer must cite labels; only labels that were given are kept, and the UI turns them into links to the
+  exact section or file.
+- **Follow-ups** carry up to the last four questions and answers of the conversation, and their sources.
+- **Kept for improvement:** questions, steps, answers, sources, ratings and notes, downloadable as JSON lines from
+  `/ask/export`.
+
+Not yet built: an inbox of questions and requests extracted from incoming items, and a decision log.

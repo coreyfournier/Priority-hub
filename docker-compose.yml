@@ -1,0 +1,170 @@
+# NoteSearch: search and local enrichment of Synology Note Station notes for Claude (see ARCHITECTURE.md).
+# Synology Container Manager project "notes", folder /volume1/docker/notes.
+# Secrets come from .env in the same folder: MCP_TOKEN, ADMIN_TOKEN, AGENT_TOKEN, INGEST_TOKEN (and optionally
+# OWNER_NAMES).
+# Images are pulled via 127.0.0.1 so Docker on the NAS accepts the plain-HTTP registry without extra config.
+name: notes
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # Reads Note Station's files (read-only) and publishes search snapshots. No network at all.
+  indexer:
+    <<: *hardened
+    image: 127.0.0.1:5050/notesearch:latest
+    container_name: notesearch-indexer
+    command: ["python", "-m", "notesearch.indexer"]
+    user: "0:0"                     # root, but only with the capability to read files, not to write them
+    cap_add: [DAC_READ_SEARCH]
+    network_mode: none
+    cpu_shares: 512                 # lower priority than other NAS services when the CPU is busy
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      OWNER_NAMES: ${OWNER_NAMES:-}
+    volumes:
+      - /volume1/@SynoDrive/NoteStation:/notes:ro
+      - indexer-data:/data
+      - published:/published
+      - enrich-published:/enrich:ro
+      - hub-published:/hub:ro         # ingested items and (when turned on) new notes, from the hub
+
+  # MCP server Claude connects to. Non-root, reads published snapshots only.
+  mcp:
+    <<: *hardened
+    image: 127.0.0.1:5050/notesearch:latest
+    container_name: notesearch-mcp
+    command: ["python", "-m", "notesearch.server"]
+    tmpfs: ["/tmp:size=1g"]         # the server copies the current snapshot here
+    ports: ["8765:8765"]
+    environment:
+      TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      MCP_TRANSPORT: http
+      MCP_PORT: "8765"
+      WEB_OPEN: "1"  # web UI and REST API without a token (LAN/VPN only); /mcp still needs MCP_TOKEN
+      MCP_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
+      ENRICHER_URL: http://notesearch-enricher:8766   # the UI's Admin page, forwarded with ADMIN_TOKEN
+      HUB_URL: http://notesearch-hub:8767             # the UI's Notes tab and Sources admin, same way
+      OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: which meeting next steps are yours
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+    volumes:
+      - published:/published:ro
+      - hub-published:/hub-published:ro   # code snapshot (code search) from the hub
+    networks: [mcp, admin]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=4)"]
+      interval: 60s
+      timeout: 5s
+      start_period: 30s
+
+  # Local enrichment (OCR, entities, embeddings, summaries, public links) and the admin API to configure it.
+  enricher:
+    <<: *hardened
+    image: 127.0.0.1:5050/notesearch-enricher:latest
+    container_name: notesearch-enricher
+    command: ["python", "-m", "notesearch.enricher"]
+    cpuset: "0-3"                   # physical cores 0-1 (DSM does not support cpus:)
+    cpu_shares: 256
+    tmpfs: ["/tmp:size=1g"]
+    ports: ["8766:8766"]
+    environment:
+      TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      ADMIN_PORT: "8766"
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      AGENT_TOKEN: ${AGENT_TOKEN:-}  # lets remote GPU agents (offload/) take AI jobs; empty turns them off
+      CLOUD_API_KEY: ${CLOUD_API_KEY:-}  # Gemini API key (paid tier) for the cloud fallback; empty keeps it off
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_NUM_THREAD: "4"
+    volumes:
+      - published:/published:ro
+      - enrich-data:/data
+      - enrich-published:/enrich-published
+    networks: [enrich, admin]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8766/health', timeout=4)"]
+      interval: 60s
+      timeout: 5s
+      start_period: 30s
+
+  # Writable side: ingestion API for collectors, the new note store (Markdown files), connector settings.
+  # Publishes a snapshot of what should be searched; the indexer reads it as a second source.
+  hub:
+    <<: *hardened
+    image: 127.0.0.1:5050/notesearch:latest
+    container_name: notesearch-hub
+    command: ["python", "-m", "notesearch.hub"]
+    cpu_shares: 512
+    ports: ["8767:8767"]            # collectors on other computers (e.g. a work PC) push here
+    tmpfs: ["/tmp:size=1g"]         # SQLite's temporary files (large code uploads, index merges)
+    environment:
+      TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      HUB_PORT: "8767"
+      HUB_DATA_DIR: /hub-data
+      HUB_OUT_DIR: /hub-published
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      INGEST_TOKEN: ${INGEST_TOKEN:-}   # collectors' token; empty turns ingestion off
+      SEARCH_URL: http://notesearch-mcp:8765          # PR reviews search notes, sources and code here
+      SEARCH_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
+      ENRICHER_URL: http://notesearch-enricher:8766   # PR reviews call the AI model through the enricher (metered)
+      OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: Focus ignores messages you sent
+    volumes:
+      - hub-data:/hub-data
+      - hub-published:/hub-published
+    networks: [admin, ingest]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8767/health', timeout=4)"]
+      interval: 60s
+      timeout: 5s
+      start_period: 20s
+
+  # Runs the connectors whose "runs on" is "nas" (cloud APIs such as Confluence, Azure DevOps, Zoom, Graph).
+  # Connectors that need your work PC (Outlook desktop, local folders) run in a collector there instead.
+  collector:
+    <<: *hardened
+    image: 127.0.0.1:5050/notesearch:latest
+    container_name: notesearch-collector
+    command: ["python", "-m", "notesearch.collect", "--hub", "http://notesearch-hub:8767", "--name", "nas",
+              "--state-dir", "/state"]
+    cpu_shares: 256
+    tmpfs: ["/tmp:size=1g"]         # downloaded repository archives while they're unpacked
+    environment:
+      TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      INGEST_TOKEN: ${INGEST_TOKEN:-}
+    volumes:
+      - collector-state:/state
+    networks: [ingest]
+
+  # Local AI models. Reachable only by the enricher; no published ports.
+  ollama:
+    image: ollama/ollama:latest
+    container_name: notesearch-ollama
+    restart: unless-stopped
+    cpuset: "4-7"                   # physical cores 2-3; the enricher has cores 0-1 ("0-3"), so they never compete
+    cpu_shares: 256                 # gives way to the NAS's other apps when the CPU is busy
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: 5m
+    volumes:
+      - ollama-models:/root/.ollama
+    networks: [enrich]
+
+networks:
+  mcp: {}
+  enrich: {}
+  admin: {}   # server <-> enricher and hub admin APIs only; the server cannot reach Ollama
+  ingest: {}  # collector <-> hub; also the collector's way out to the internet
+
+volumes:
+  indexer-data: {}
+  published: {}
+  enrich-data: {}
+  enrich-published: {}
+  ollama-models: {}
+  hub-data: {}
+  hub-published: {}
+  collector-state: {}

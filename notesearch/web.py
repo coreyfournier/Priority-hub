@@ -1,0 +1,320 @@
+"""REST API (JSON, read-only) and the search web UI, served next to /mcp by notesearch.server.
+
+GET /api/v1                                   this list of endpoints
+GET /api/v1/status                            snapshot id and counts
+GET /api/v1/search?q=&person=&on=&after=&before=&notebook=&kind=&limit=&offset=
+GET /api/v1/notes/recent?limit=&offset=
+GET /api/v1/notes/{note_id}                   a whole note: text, sections, attachments, links, enrichment
+GET /api/v1/notes/{note_id}/images/{attachment_id}?full=1
+GET /api/v1/dates/{YYYY-MM-DD}                every note and section from one day
+GET /api/v1/todos?days=&person=&after=&before=&notebook=&include_carried_over=&limit=
+GET /api/v1/people?limit=
+GET /api/v1/notebooks
+GET /api/v1/action-items?days=&owner=&note_id=   next steps extracted from meetings, with owners
+GET /api/v1/repos                             searchable code repositories with aliases, project, version, status
+GET /api/v1/code/search?q=&repo=&path=&language=&limit=
+GET /api/v1/code/file?repo=&path=&start=&end=
+GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher admin (forwarded; see ADMIN_ALLOWED)
+GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
+
+Errors are {"error": message} with status 400 (bad input), 404 (not found) or 503 (index not ready).
+"""
+import os
+import re
+from pathlib import Path
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+from . import codesearch, core
+from .core import QueryError
+
+UI_DIR = Path(__file__).parent / "ui"
+IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+               "webp": "image/webp", "bmp": "image/bmp", "svg": "image/svg+xml"}
+
+
+def _flag(value: str | None) -> bool:
+    return (value or "").lower() in ("1", "true", "yes", "on")
+
+
+def _int(value: str | None, name: str, default: int | None) -> int | None:
+    if value in (None, ""):
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise QueryError(f"{name} must be a whole number, not {value!r}.")
+
+
+def _json(fn):
+    """Wrap a handler that returns data: JSON on success, {"error"} with the right status on QueryError."""
+    def handler(request: Request):
+        try:
+            return JSONResponse(fn(request), headers={"Cache-Control": "no-store"})
+        except QueryError as e:
+            return JSONResponse({"error": str(e)}, e.status)
+    return handler
+
+
+def _index(request):
+    return {"endpoints": [line.strip() for line in __doc__.splitlines() if line.strip().startswith("GET ")]}
+
+
+def _storage(request):
+    from . import storage
+    from .config import load
+    roots = {"Search snapshot (notes, sections, search index)": load().published_dir}
+    if request.query_params.get("measure") == "1":
+        return storage.measure(roots)
+    return storage.last(roots) or {}
+
+
+def _status(request):
+    snap = core.snapshot()
+    with snap.db() as db:
+        count = lambda sql: db.execute(sql).fetchone()[0]
+        return {"snapshot": snap.id, "notes": count("SELECT count(*) FROM documents"),
+                "sections": count("SELECT count(*) FROM sections"),
+                "with_meaning_search": count("SELECT count(*) FROM vectors"),
+                "enrichment": dict(db.execute("SELECT enricher, count(*) FROM section_enrichment GROUP BY enricher")
+                                   .fetchall())}
+
+
+def _search(request):
+    p = request.query_params
+    return core.search(p.get("q", ""), p.get("person") or None, p.get("on") or None, p.get("after") or None,
+                       p.get("before") or None, p.get("notebook") or None, p.get("kind") or None,
+                       _int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0))
+
+
+def _recent(request):
+    p = request.query_params
+    return {"notes": core.recent(_int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0))}
+
+
+def _note(request):
+    return core.note(request.path_params["note_id"])
+
+
+def _date(request):
+    return core.notes_on(request.path_params["day"])
+
+
+def _todos(request):
+    p = request.query_params
+    return core.open_items(_int(p.get("days"), "days", None), p.get("person") or None, p.get("after") or None,
+                           p.get("before") or None, p.get("notebook") or None, _flag(p.get("include_carried_over")),
+                           _int(p.get("limit"), "limit", 200))
+
+
+def _people(request):
+    return {"people": core.people(_int(request.query_params.get("limit"), "limit", 500))}
+
+
+def _notebooks(request):
+    return {"notebooks": core.notebooks()}
+
+
+def _action_items(request):
+    p = request.query_params
+    return core.action_items(_int(p.get("days"), "days", 30) if p.get("days") != "all" else None,
+                             p.get("owner") or None, p.get("note_id") or None)
+
+
+def _link_candidates(request):
+    return {"candidates": core.link_candidates(request.path_params["doc_id"])}
+
+
+def _code_search(request):
+    p = request.query_params
+    return codesearch.search(p.get("q", ""), p.get("repo") or None, p.get("path") or None, p.get("language") or None,
+                             _int(p.get("limit"), "limit", 20))
+
+
+def _code_file(request):
+    p = request.query_params
+    return codesearch.read_file(p.get("repo", ""), p.get("path", ""), _int(p.get("start"), "start", None),
+                                _int(p.get("end"), "end", None))
+
+
+def _repos(request):
+    return {"repos": codesearch.repos()}
+
+
+def _collector_zip(request: Request):
+    """The collector as a zip for another computer: only notesearch/collect (standard library) and a starter script
+    pointing at this NAS's hub. The ingest token is not included; copy it from Admin."""
+    import io
+    import zipfile
+
+    host = request.url.hostname or "localhost"
+    pkg = Path(__file__).parent
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("notesearch-collector/notesearch/__init__.py", '"""NoteSearch (collector only)."""\n')
+        for f in sorted((pkg / "collect").glob("*.py")):
+            # writestr with today's date: files in the image are stamped 1970, which zip can't store
+            z.writestr(f"notesearch-collector/notesearch/collect/{f.name}", f.read_bytes())
+        for f in sorted((pkg / "collect").glob("*.md")):
+            z.writestr(f"notesearch-collector/{f.name}", f.read_bytes())
+        z.writestr("notesearch-collector/run-collector.cmd",
+                   "@echo off\r\nREM NoteSearch collector. Put the token from Admin > Sources and connectors in\r\n"
+                   "REM %USERPROFILE%\\.notesearch\\token, then run this file (or schedule it at log on).\r\n"
+                   "cd /d %~dp0\r\n"
+                   f"py -m notesearch.collect --hub http://{host}:8767 --name work-pc --token-file "
+                   "%USERPROFILE%\\.notesearch\\token\r\n")
+        z.writestr("notesearch-collector/README.txt",
+                   "NoteSearch collector\r\n====================\r\n"
+                   "Needs Python 3.10 or later (https://www.python.org/downloads/ or the Microsoft Store). Nothing else\r\n"
+                   "to install, except pywin32 for the Outlook desktop connector:  py -m pip install pywin32\r\n\r\n"
+                   "1. In NoteSearch, Admin > Sources and connectors > Set up a collector on another computer: copy the\r\n"
+                   "   token into %USERPROFILE%\\.notesearch\\token (a text file with only the token).\r\n"
+                   "2. Double-click run-collector.cmd. Leave it running; it checks every minute.\r\n"
+                   "3. Add connectors in Admin with \"runs on\" = work-pc.\r\n"
+                   "To start it at sign-in: Task Scheduler > Create Task > At log on > Start a program: this folder's\r\n"
+                   "run-collector.cmd.\r\n")
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": "attachment; filename=notesearch-collector.zip"})
+
+
+def _image(request: Request):
+    try:
+        data, ext = core.image(request.path_params["note_id"], request.path_params["attachment_id"],
+                               _flag(request.query_params.get("full")))
+    except QueryError as e:
+        return JSONResponse({"error": str(e)}, e.status)
+    return Response(data, media_type=IMAGE_TYPES.get(ext, "application/octet-stream"),
+                    headers={"Cache-Control": "private, max-age=3600"})
+
+
+# ---------------------------------------------------------------- admin: forwarded to the enricher's admin API
+# The browser never sees ADMIN_TOKEN: the server adds it. Only these (method, path) pairs are forwarded.
+ADMIN_ALLOWED = [
+    ("GET", re.compile(r"status")),
+    ("GET", re.compile(r"config")),
+    ("PATCH", re.compile(r"config/enrichers/[a-z_]+")),
+    ("GET", re.compile(r"config/ollama")),
+    ("PATCH", re.compile(r"config/endpoints/[\w\-]+")),
+    ("GET", re.compile(r"cloud")),
+    ("PATCH", re.compile(r"cloud")),
+    ("GET", re.compile(r"cloud/models")),
+    ("GET", re.compile(r"storage")),
+    ("POST", re.compile(r"enrichers/[a-z_]+/reprocess")),
+]
+
+
+HUB_ALLOWED = [
+    ("GET", re.compile(r"admin")),
+    ("GET", re.compile(r"admin/storage")),
+    ("GET", re.compile(r"admin/agents")),
+    ("PATCH", re.compile(r"admin/settings")),
+    ("PUT", re.compile(r"admin/connectors/[a-z0-9\-]+")),
+    ("DELETE", re.compile(r"admin/connectors/[a-z0-9\-]+")),
+    ("POST", re.compile(r"admin/connectors/[a-z0-9\-]+/purge")),
+    ("POST", re.compile(r"admin/connectors/[a-z0-9\-]+/run")),
+    ("POST", re.compile(r"admin/agents/[a-z0-9\-]+/connector")),
+    ("GET", re.compile(r"admin/items")),
+    ("GET", re.compile(r"admin/ingest-token")),
+    ("GET", re.compile(r"reviews(/requests)?")),
+    ("POST", re.compile(r"reviews")),
+    ("GET", re.compile(r"reviews/[0-9a-f]{12}")),
+    ("DELETE", re.compile(r"reviews/[0-9a-f]{12}")),
+    ("POST", re.compile(r"reviews/[0-9a-f]{12}/(post|seen|check|rate|draft-reply|reply|verify|restore)")),
+    ("PATCH", re.compile(r"reviews/[0-9a-f]{12}")),
+    ("GET", re.compile(r"reviews/(unread|export)")),
+    ("GET", re.compile(r"review-rules")),
+    ("POST", re.compile(r"review-rules")),
+    ("PUT", re.compile(r"review-rules/[0-9a-f]{12}")),
+    ("DELETE", re.compile(r"review-rules/[0-9a-f]{12}")),
+    ("GET", re.compile(r"priorities(/context)?")),
+    ("GET", re.compile(r"me")),
+    ("GET", re.compile(r"next-steps")),
+    ("POST", re.compile(r"links")),
+    ("GET", re.compile(r"ask(/export|/[0-9a-f]{12})?")),
+    ("POST", re.compile(r"ask(/[0-9a-f]{12}/rate)?")),
+    ("POST", re.compile(r"priorities/(state|reorder|summary)")),
+    ("GET", re.compile(r"admin/repos")),
+    ("PATCH", re.compile(r"admin/repos")),
+    ("GET", re.compile(r"notes")),
+    ("POST", re.compile(r"notes")),
+    ("GET", re.compile(r"notes/n_\w+")),
+    ("PUT", re.compile(r"notes/n_\w+")),
+    ("DELETE", re.compile(r"notes/n_\w+")),
+    ("GET", re.compile(r"notes/n_\w+/history(/[0-9.]+)?")),
+    ("POST", re.compile(r"notes/n_\w+/files")),
+    ("GET", re.compile(r"notes/n_\w+/files/[^/]+")),
+]
+
+
+async def _forward(request: Request, url_env: str, allowed: list, what: str):
+    """Forward an allow-listed call to an internal service, adding ADMIN_TOKEN. The browser never sees the token."""
+    import httpx
+
+    url, token = os.environ.get(url_env, ""), os.environ.get("ADMIN_TOKEN", "")
+    if not url or not token:
+        return JSONResponse({"error": f"{what} is not configured ({url_env} and ADMIN_TOKEN)"}, 503)
+    path = request.path_params["path"]
+    if not any(m == request.method and rx.fullmatch(path) for m, rx in allowed):
+        return JSONResponse({"error": f"{request.method} {path} is not available here"}, 404)
+    headers = {"Authorization": f"Bearer {token}",
+               "Content-Type": request.headers.get("content-type", "application/json")}
+    try:
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            resp = await client.request(request.method, f"{url.rstrip('/')}/{path}", content=await request.body(),
+                                        params=dict(request.query_params), headers=headers)
+    except httpx.HTTPError as e:
+        return JSONResponse({"error": f"the {what} is not reachable ({type(e).__name__})"}, 502)
+    keep = {k: v for k, v in resp.headers.items()
+            if k.lower() in ("content-type", "cache-control", "content-security-policy", "x-content-type-options")}
+    keep.setdefault("cache-control", "no-store")
+    return Response(resp.content, resp.status_code, headers=keep)
+
+
+async def _admin(request: Request):
+    return await _forward(request, "ENRICHER_URL", ADMIN_ALLOWED, "enricher")
+
+
+async def _hub(request: Request):
+    return await _forward(request, "HUB_URL", HUB_ALLOWED, "hub")
+
+
+import mimetypes
+mimetypes.add_type("application/manifest+json", ".webmanifest")  # the app manifest (installing NoteSearch as an app)
+
+
+class UIFiles(StaticFiles):
+    """The UI's static files, rechecked on every load (cheap with ETags) so a new version shows up right away."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def routes() -> list:
+    api = [
+        Route("/", _json(_index)),
+        Route("/status", _json(_status)),
+        Route("/storage", _json(_storage)),
+        Route("/search", _json(_search)),
+        Route("/notes/recent", _json(_recent)),
+        Route("/notes/{note_id}", _json(_note)),
+        Route("/notes/{note_id}/images/{attachment_id}", _image),
+        Route("/dates/{day}", _json(_date)),
+        Route("/todos", _json(_todos)),
+        Route("/people", _json(_people)),
+        Route("/notebooks", _json(_notebooks)),
+        Route("/action-items", _json(_action_items)),
+        Route("/transcripts/{doc_id}/candidates", _json(_link_candidates)),
+        Route("/code/search", _json(_code_search)),
+        Route("/code/file", _json(_code_file)),
+        Route("/repos", _json(_repos)),
+        Route("/collector.zip", _collector_zip),
+        Route("/admin/{path:path}", _admin, methods=["GET", "PATCH", "POST"]),
+        Route("/hub/{path:path}", _hub, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
+    ]
+    return [Route("/api/v1", _json(_index)),  # without the trailing slash, which the mount below does not match
+            Mount("/api/v1", routes=api), Mount("/", app=UIFiles(directory=UI_DIR, html=True), name="ui")]

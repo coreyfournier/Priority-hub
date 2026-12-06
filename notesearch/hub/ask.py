@@ -1,0 +1,725 @@
+"""Ask: an agent that answers questions from the user's notes, transcripts, work sources, to-dos and code.
+
+A loop on the review model: each step the model returns JSON, either a tool call or the final answer. Tools are
+read-only and go through the server's REST API (plus Focus from the hub). Every item a tool returns gets a source
+label [S#]; the answer must cite them, and the UI turns citations into links to the exact note section or file.
+Conversations: a follow-up carries the earlier questions and answers. Everything is kept, with ratings, for
+improving the process later.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+import traceback
+import urllib.parse
+import uuid
+from datetime import datetime
+
+import httpx
+
+log = logging.getLogger("notesearch.hub")
+
+MAX_OBSERVATION = 6000
+MAX_TRANSCRIPT = 70_000
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS asks (
+    id        TEXT PRIMARY KEY,
+    parent_id TEXT NOT NULL DEFAULT '',   -- the previous question in the same conversation
+    question  TEXT NOT NULL,
+    status    TEXT NOT NULL,              -- running, done, failed
+    steps     TEXT NOT NULL DEFAULT '[]', -- [{thought, tool, args, summary}]
+    answer    TEXT NOT NULL DEFAULT '',
+    sources   TEXT NOT NULL DEFAULT '{}', -- label -> source
+    error     TEXT NOT NULL DEFAULT '',
+    model     TEXT NOT NULL DEFAULT '',
+    rating    TEXT,
+    rating_note TEXT NOT NULL DEFAULT '',
+    created   REAL NOT NULL,
+    finished  REAL
+);
+"""
+# added after the first version (added on start-up when missing)
+ASK_COLUMNS = {"review_id": "TEXT NOT NULL DEFAULT ''",  # a question about a PR review
+               "scope": "TEXT NOT NULL DEFAULT ''"}      # or about the Focus list ("focus") or to-dos ("todos")
+SCOPES = ("focus", "todos")
+
+TOOLS = {
+    "search_notes": "Search notes, meeting transcripts, emails, chats, Confluence pages, work items and PRs. args: "
+                    "query (words; may be empty when filtering), person, on (YYYY-MM-DD), after, before, kind (note, "
+                    "one_on_one, todo, email, chat, meeting, transcript, page, work_item, pull_request), limit (<= 10)",
+    "read_note": "Read a whole note/document or one section of it. args: note_id, section_id (optional)",
+    "notes_on_date": "List every note and section from one day. args: date (YYYY-MM-DD)",
+    "open_todos": "The user's open to-dos (unchecked checkboxes, Note Station to-dos). args: days (default 30), person",
+    "meeting_next_steps": "Next steps agreed in meetings, with owners and due dates. args: days (default 30), owner",
+    "whats_next": "The user's prioritized Focus list (what is waiting on them). args: limit (default 15)",
+    "search_code": "Search indexed code for files containing all terms (exact identifiers or text). args: query, "
+                   "repo (name/alias/project), path, language",
+    "read_code_file": "Read a code file. args: repo, path, start_line, end_line",
+    "list_repos": "The user's repositories with aliases, projects, versions and descriptions. args: none",
+    "list_people": "People mentioned in notes, most frequent first. args: none",
+}
+REVIEW_TOOLS = {
+    "pr_overview": "The pull request under review: title, description, author, branches, changed files, the review's "
+                   "summary and findings, and the discussion on the PR. args: none",
+    "pr_diff": "The diff of one changed file, with line numbers. args: path",
+    "pr_file": "Read any file of the repository at the PR's latest commit. args: path, start_line, end_line "
+               "(default the first 200 lines; at most 400 at a time)",
+    "pr_search": "Find lines containing some text across the PR's changed files (at its latest commit). args: query",
+    "finding": "One finding of the review in full: comment, private reasoning, impact, evidence, the check against "
+               "the code and any duplicate. args: n (the finding's number, F1, F2, …)",
+}
+FOCUS_TOOLS = {
+    "focus_item": "One item of the Focus list in full: what it is, where it came from, why it's ranked there, and for a "
+                  "chat or email the conversation since the user's last reply. args: n (Q1, Q2, …)",
+}
+FOCUS_GUIDE = """
+This conversation is about the user's Focus list: what is waiting on them, ranked. They may ask what to do first,
+what can wait, what relates to a project or person, what's overdue, or how to group or plan the work. Read items with
+focus_item (and their notes or chats with the other tools) before advising on them. Refer to items by their number and
+title. You can't change the list; say what they could do instead. The list now (top first):
+%s"""
+TODOS_GUIDE = """
+This conversation is about the user's open to-dos: checkboxes in their notes and next steps assigned to them in
+meetings. They may ask what's overdue, what relates to a project or person, what's done elsewhere, or how to plan them.
+Read the note or meeting behind an item (read_note) before saying what it involves. Refer to items by number and
+text. You can't tick anything; say what they could do instead. Their open items now:
+%s"""
+MESSAGE_GUIDE = """
+This conversation is about one Teams chat or email in the user's Focus list. They may ask what is being asked of them
+and by when, what the background is, who is involved, or for a draft reply. Use the other tools to look up the
+background (notes, meetings, other chats, work items, code). A draft reply is for the user to send themselves: keep it
+short and in their voice. Cite the message itself as [S1]. The message, with the messages since their last reply
+marked with *:
+%s"""
+REVIEW_GUIDE = """
+This conversation is about the user's code review of a pull request. They may ask whether a finding is right, what
+the change does, where something is used, how it relates to their notes or other code, or what to say to the author.
+Read the code before you claim anything about it (pr_file, pr_diff, pr_search); never infer what code does from names.
+Cite PR files with their labels like other sources. The review so far:
+%s"""
+
+SYSTEM = """You are the user's research assistant. They are a senior engineering leader; their notes, meeting
+transcripts, work messages, to-dos and code are available through tools. Answer their question accurately and
+concisely using only what the tools return.
+
+Each step, return JSON only, one of:
+{"thought": "what you'll do next and why (one sentence)", "tool": "<tool name>", "args": {...}}
+{"thought": "why you can answer now", "answer": "the answer in Markdown"}
+
+Tools:
+%s
+
+How to work:
+- Plan briefly, then search. Prefer specific searches (names, systems, dates, filters) over broad ones; try a
+  different wording or a filter when a search finds nothing. Read a note or section when a snippet isn't enough.
+- The user is %s. "I", "me" and "my" in questions mean them; in notes and transcripts they appear under those
+  names. Never mistake another person for the user.
+- Resolve relative dates against today's date. For "who said X" or "what did we decide", look at meeting notes and
+  transcripts. For anything "open", "on my plate" or "still to do" for the user, check meeting_next_steps with the
+  user's name as owner and open_todos (and whats_next for priorities) before saying nothing is open.
+- Stop as soon as you can answer; don't use more than %d steps.
+- In the answer, cite sources with their labels exactly as given, like [S3] or [S3][S7], after the statements they
+  support: only the few that actually support that statement, never a long list. Only cite labels you were given. Say plainly when the sources don't answer the question, and what you
+  found instead. Use short paragraphs or bullets; include dates and names."""
+
+
+def _objects(text: str) -> list[dict]:
+    """Every complete JSON object in a reply, in order (a model sometimes writes two, or wraps them in prose)."""
+    decoder, found, i = json.JSONDecoder(), [], 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            return found
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        i = end
+
+
+def _step(obj: dict) -> dict:
+    """A reply in the shape the loop expects: {"thought", "tool", "args"} or {"thought", "answer"}. Models sometimes
+    use other names for a tool call (name/arguments, action/action_input, function_call, tool_call)."""
+    for key in ("tool_call", "function_call", "call", "action") if isinstance(obj, dict) else ():
+        inner = obj.get(key)
+        if isinstance(inner, dict) and not obj.get("tool"):
+            obj = {**obj, **inner}
+    tool = next((obj[k] for k in ("tool", "tool_name", "name", "function", "action")
+                 if isinstance(obj.get(k), str) and obj[k].strip()), "")
+    args = next((obj[k] for k in ("args", "arguments", "parameters", "action_input", "input")
+                 if k in obj), {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {"query": args}
+    out = {"thought": str(obj.get("thought") or obj.get("reasoning") or "")}
+    if obj.get("answer") or obj.get("final_answer"):
+        out["answer"] = obj.get("answer") or obj.get("final_answer")
+    elif tool:
+        out["tool"], out["args"] = tool.strip(), args if isinstance(args, dict) else {}
+    return out
+
+
+def _fmt_list(items, fmt, limit=None):
+    return "\n".join(fmt(i) for i in items[:limit] if i) or "(nothing found)"
+
+
+class Ask:
+    def __init__(self, db, settings_fn, search_url, search_token, enricher_url, admin_token, priorities=None,
+                 today=None, owner_names=None):
+        self.db, self.settings_fn, self.priorities = db, settings_fn, priorities
+        self.owner_names = list(owner_names or [])
+        self.search_url, self.search_token = search_url.rstrip("/"), search_token
+        self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        self.today = today or (lambda: datetime.now().date())
+        self.reviews = None  # set by the hub: questions about a PR review use it
+        with db.lock:
+            db.conn.executescript(SCHEMA)
+            have = {r[1] for r in db.conn.execute("PRAGMA table_info(asks)")}
+            for col, decl in ASK_COLUMNS.items():
+                if col not in have:
+                    db.conn.execute(f"ALTER TABLE asks ADD COLUMN {col} {decl}")
+            db.conn.commit()
+
+    # ------------------------------------------------------------ storage
+
+    def get(self, ask_id: str) -> dict:
+        with self.db.lock:
+            r = self.db.conn.execute("SELECT * FROM asks WHERE id = ?", (ask_id,)).fetchone()
+        if not r:
+            raise ValueError("no such question")
+        d = dict(r)
+        d["steps"], d["sources"] = json.loads(d["steps"]), json.loads(d["sources"])
+        return d
+
+    def thread(self, ask_id: str) -> list[dict]:
+        """The conversation ending at ask_id, oldest first."""
+        out, seen = [], set()
+        cur = ask_id
+        while cur and cur not in seen:
+            seen.add(cur)
+            a = self.get(cur)
+            out.append(a)
+            cur = a["parent_id"]
+        return list(reversed(out))
+
+    def history(self, limit: int = 40, review_id: str = "", scope: str = "", q: str = "", offset: int = 0,
+                with_total: bool = False):
+        """Saved conversations, newest first: the latest question of each (only those about one review, or one scope,
+        when given). With q, every question whose question or answer contains the words. With with_total, returns
+        (rows, total)."""
+        where, args = [], []
+        if review_id:
+            where.append("review_id = ?"); args.append(review_id)
+        elif scope:
+            where.append("scope = ?"); args.append(scope)
+        words = [w for w in (q or "").split() if w][:8]
+        if words:
+            for w in words:
+                where.append("(question LIKE ? OR answer LIKE ?)"); args += [f"%{w}%", f"%{w}%"]
+        else:
+            where.append("id NOT IN (SELECT parent_id FROM asks WHERE parent_id != '')")
+        sql_where = " WHERE " + " AND ".join(where)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT id, parent_id, question, status, created, rating, review_id, scope, substr(answer, 1, 240) AS "
+                "preview FROM asks" + sql_where + " ORDER BY created DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset)).fetchall()
+            total = self.db.conn.execute("SELECT count(*) FROM asks" + sql_where, args).fetchone()[0] if with_total else None
+        out = [dict(r) for r in rows]
+        return (out, total) if with_total else out
+
+    def _update(self, ask_id: str, **fields) -> None:
+        for k in ("steps", "sources"):
+            if k in fields:
+                fields[k] = json.dumps(fields[k])
+        with self.db.lock:
+            self.db.conn.execute(f"UPDATE asks SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                                 (*fields.values(), ask_id))
+            self.db.conn.commit()
+
+    def rate(self, ask_id: str, rating: str | None, note: str = "") -> None:
+        if rating not in ("up", "down", None):
+            raise ValueError("rating must be up, down or empty")
+        self.get(ask_id)
+        self._update(ask_id, rating=rating, rating_note=(note or "")[:2000])
+
+    def start(self, question: str, parent_id: str = "", review_id: str = "", scope: str = "") -> dict:
+        question = (question or "").strip()
+        if not question:
+            raise ValueError("ask a question")
+        if scope and scope not in SCOPES and not scope.startswith("msg:item:"):
+            raise ValueError(f"scope must be one of {', '.join(SCOPES)}, or msg:<a Focus chat or email>")
+        if parent_id:
+            parent = self.get(parent_id)  # a follow-up stays on the same review or list
+            review_id, scope = parent.get("review_id") or review_id, parent.get("scope") or scope
+        if scope and not self.priorities:
+            raise ValueError("Focus is not available")
+        if review_id:
+            if not self.reviews:
+                raise ValueError("PR reviews are not configured")
+            if self.reviews.get(review_id)["status"] != "done":
+                raise ValueError("the review hasn't finished")
+        ask_id = uuid.uuid4().hex[:12]
+        model = self.settings_fn().get("ask_model", "")
+        with self.db.lock:
+            self.db.conn.execute("INSERT INTO asks (id, parent_id, question, status, model, created, review_id, scope) "
+                                 "VALUES (?, ?, ?, 'running', ?, ?, ?, ?)",
+                                 (ask_id, parent_id or "", question[:4000], model, time.time(), review_id or "",
+                                  "" if review_id else scope or ""))
+            self.db.conn.commit()
+        threading.Thread(target=self._run, args=(ask_id,), name=f"ask-{ask_id}", daemon=True).start()
+        return self.get(ask_id)
+
+    def export(self):
+        with self.db.lock:
+            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM asks WHERE status = 'done' ORDER BY created")]
+        for i in ids:
+            a = self.get(i)
+            yield json.dumps({k: a.get(k) for k in ("id", "parent_id", "question", "steps", "answer", "sources", "model",
+                                                    "rating", "rating_note", "created", "review_id", "scope")},
+                             ensure_ascii=False) + "\n"
+
+    # ------------------------------------------------------------ the loop
+
+    def _llm(self, client, prompt: str, brief: str = "", kind: str = "") -> dict:
+        """One step. Gemini Flash sometimes returns nothing for this kind of prompt (Google's filter drops a malformed
+        native function call it attempted: finish_reason MALFORMED_FUNCTION_CALL); that step is then retried on the
+        planner model, which doesn't do this."""
+        reply = self._llm_once(client, prompt, brief, kind, "")
+        fallback = self.settings_fn().get("planner_model", "")
+        if not reply.get("tool") and not reply.get("answer") and fallback and fallback != self.settings_fn().get("ask_model"):
+            log.info("ask: empty reply from the ask model; retrying this step on %s", fallback)
+            retry = self._llm_once(client, prompt, brief, kind, fallback)
+            if retry.get("tool") or retry.get("answer"):
+                return retry
+        return reply
+
+    def _llm_once(self, client, prompt: str, brief: str, kind: str, model: str) -> dict:
+        s = self.settings_fn()
+        extra, guide = {"review": (REVIEW_TOOLS, REVIEW_GUIDE), "focus": (FOCUS_TOOLS, FOCUS_GUIDE),
+                        "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE)}.get(kind, ({}, ""))
+        tools = {**TOOLS, **extra}
+        system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
+                           int(s.get("ask_max_steps", 8))) + (guide % brief if guide else "")
+        for attempt in range(4):
+            r = client.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
+                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": model or s.get("ask_model", ""),
+                                  "prompt": prompt, "system": system,
+                                  "max_tokens": 8000, "purpose": "ask", "json": True}, timeout=300)
+            if r.status_code < 400:
+                text = r.json()["text"]
+                objs = [_step(o) for o in _objects(text)]
+                usable = [o for o in objs if o.get("tool") or o.get("answer")]
+                if usable:
+                    return usable[-1]  # the model's last complete step is its final word
+                if not objs and text.strip() and not text.strip().startswith(("{", "[")):
+                    return {"answer": text.strip()}  # a plain-text answer is still an answer
+                return {"raw": text[:1500]}  # nothing usable: the loop asks again, showing this
+            error = r.json().get("error", r.text) if r.headers.get("content-type", "").startswith("application/json") else r.text
+            if attempt < 3 and any(c in error for c in ("HTTP 429", "HTTP 503", "HTTP 500", "ReadTimeout")):
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"the AI model is not available: {error[:300]}")
+        raise RuntimeError("the AI model is not available")
+
+    def _who(self) -> str:
+        names = [n for n in self.settings_fn().get("my_names") or [] if n.strip()] or self.owner_names
+        return " / ".join(names) if names else "the person whose notes these are"
+
+    def _run(self, ask_id: str) -> None:
+        s = self.settings_fn()
+        max_steps = int(s.get("ask_max_steps", 8))
+        a = self.get(ask_id)
+        earlier = self.thread(ask_id)[:-1]
+        sources: dict[str, dict] = {}
+        for prev in earlier:
+            sources.update(prev["sources"])
+        steps: list[dict] = []
+        observations: list[str] = []
+        try:
+            snap = self.reviews.snapshot(a["review_id"]) if a.get("review_id") and self.reviews else None
+            kind = "review" if snap else ("message" if (a.get("scope") or "").startswith("msg:") else a.get("scope") or "")
+            focus_items: list[dict] = []
+            with httpx.Client(timeout=60, trust_env=False) as client:
+                if snap:
+                    brief = self._review_brief(snap)
+                elif kind == "focus":
+                    focus_items = self.priorities.list("open", limit=40)["items"]
+                    brief = self._focus_brief(focus_items)
+                elif kind == "todos":
+                    brief = self._todos_brief(client)
+                elif kind == "message":
+                    brief = self._message_brief(a["scope"][4:], sources)
+                else:
+                    brief = ""
+                n, nudges = 0, 0
+                while True:
+                    prompt = self._prompt(a["question"], earlier, steps, observations, final=n >= max_steps)
+                    reply = self._llm(client, prompt, brief, kind)
+                    if not reply.get("answer") and not reply.get("tool"):
+                        log.warning("ask %s: a reply with no tool call or answer: %r", ask_id, reply.get("raw", "")[:600])
+                    if not reply.get("answer") and not reply.get("tool") and nudges < 3 and n < max_steps:
+                        # neither a tool call nor an answer: ask again without spending a step, showing what came back
+                        nudges += 1
+                        a = {**a, "question": a["question"].split("\n\n(Your last reply")[0]
+                             + f"\n\n(Your last reply couldn't be used: {reply.get('raw', '')[:300]!r}. Reply with exactly one "
+                               'JSON object: {"thought": ..., "tool": ..., "args": {...}} or {"thought": ..., "answer": ...}.)'}
+                        continue
+                    a = {**a, "question": a["question"].split("\n\n(Your last reply")[0]}
+                    n += 1
+                    if reply.get("answer") or n > max_steps:
+                        answer = str(reply.get("answer") or "I couldn't find enough to answer that.").strip()
+                        cited = sorted(set(re.findall(r"\[(S\d+)\]", answer)), key=lambda x: int(x[1:]))
+                        self._update(ask_id, steps=steps, answer=answer,
+                                     sources={k: sources[k] for k in cited if k in sources}, status="done",
+                                     finished=time.time())
+                        return
+                    tool, args = str(reply.get("tool") or ""), reply.get("args") or {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    try:
+                        if snap and tool in REVIEW_TOOLS:
+                            obs, summary = self._review_tool(snap, tool, args, sources)
+                        elif kind == "focus" and tool in FOCUS_TOOLS:
+                            obs, summary = self._focus_tool(focus_items, tool, args, sources)
+                        else:
+                            obs, summary = self._tool(client, tool, args, sources)
+                    except Exception as e:
+                        obs, summary = f"error: {e}", f"error: {str(e)[:120]}"
+                    steps.append({"thought": str(reply.get("thought") or "")[:500], "tool": tool, "args": args,
+                                  "summary": summary})
+                    observations.append(obs[:MAX_OBSERVATION])
+                    self._update(ask_id, steps=steps)
+        except Exception as e:
+            if not isinstance(e, RuntimeError):
+                log.error("ask %s failed:\n%s", ask_id, traceback.format_exc())
+            self._update(ask_id, steps=steps, status="failed", error=str(e)[:1000], finished=time.time())
+
+    def _prompt(self, question, earlier, steps, observations, final) -> str:
+        parts = [f"Today is {self.today():%A, %B %d, %Y}."]
+        if earlier:
+            parts.append("Earlier in this conversation:")
+            for e in earlier[-4:]:
+                parts.append(f"Q: {e['question']}\nA: {e['answer'][:3000]}")
+        parts.append(f"Question: {question}")
+        trail = []
+        for st, obs in zip(steps, observations):
+            trail.append(f"Step: {st['tool']} {json.dumps(st['args'])}\nResult:\n{obs}")
+        text = "\n\n".join(trail)
+        if len(text) > MAX_TRANSCRIPT:  # keep the newest results when it gets long
+            text = "… (earlier results trimmed)\n" + text[-MAX_TRANSCRIPT:]
+        if text:
+            parts.append("Steps so far:\n" + text)
+        if final:
+            parts.append("You have used all your steps: give the final answer now from what you found.")
+        return "\n\n".join(parts)
+
+    # ------------------------------------------------------------ questions about Focus and to-dos
+
+    @staticmethod
+    def _focus_brief(items: list[dict]) -> str:
+        if not items:
+            return "(nothing is waiting on them)"
+        return "\n".join(f"Q{n + 1} [{i['band']}] {i['title'][:160]} ({i['kind']}: {i.get('detail', '')[:100]})"
+                         + (f" due {i['due']}" if i.get("due") else "") + f" | {i.get('date') or ''}"
+                         + (f" | why: {'; '.join(i['reasons'][:4])}" if i.get("reasons") else "")
+                         + (" | pinned" if i.get("pinned") else "")
+                         for n, i in enumerate(items))
+
+    def _focus_tool(self, items: list[dict], tool: str, a: dict, sources: dict) -> tuple[str, str]:
+        m = re.match(r"Q?(\d+)$", str(a.get("n") or "").strip(), re.I)
+        if not m or not 1 <= int(m.group(1)) <= len(items):
+            raise RuntimeError(f"no such item; the list has Q1-Q{len(items)}")
+        i = items[int(m.group(1)) - 1]
+        src = {"type": "focus", "title": i["title"][:200], "note_id": i.get("note_id") or "",
+               "section_id": i.get("section_id") or "", "url": i.get("url") or "", "date": i.get("date") or ""}
+        lab = self._label(sources, src)
+        lines = [f"[{lab}] Q{m.group(1)} [{i['band']}] {i['title']}", f"kind: {i['kind']} | {i.get('detail', '')}",
+                 f"date: {i.get('date') or '-'}" + (f" | due {i['due']}" if i.get("due") else ""),
+                 f"why it's ranked here: {'; '.join(i.get('reasons') or []) or '-'}"]
+        if i.get("note_id"):
+            lines.append(f"note_id {i['note_id']}" + (f" | section_id {i['section_id']}" if i.get("section_id") else "")
+                         + " (read it with read_note)")
+        if i["kind"] in ("chat", "email") and self.priorities:
+            try:
+                c = self.priorities.context(i["key"])
+                if c.get("lines"):
+                    lines.append("Conversation (newest last; * = since your last reply):\n" + "\n".join(
+                        f"{'*' if l['waiting'] else ' '} {l['time']} {'You' if l['mine'] else l['who']}: {l['text'][:400]}"
+                        for l in c["lines"][-30:]))
+                else:
+                    lines.append(f"Message:\n{c.get('text', '')[:3000]}")
+            except Exception as e:  # the preview is best-effort
+                lines.append(f"(couldn't read the conversation: {e})")
+        if i.get("extra", {}).get("reason"):
+            lines.append(f"review thread: {i['extra'].get('verdict')}: {i['extra']['reason']}")
+        return "\n".join(lines)[:MAX_OBSERVATION], f"read Q{m.group(1)}"
+
+    def _message_brief(self, key: str, sources: dict | None = None) -> str:
+        c = self.priorities.context(key)
+        if sources is not None and "S1" not in sources:
+            # the conversation itself is source S1, so a citation of it links to it (Teams or Outlook)
+            sources["S1"] = {"type": "message", "title": c["title"], "url": c.get("url") or "", "date": ""}
+        when = datetime.fromtimestamp(c["occurred"]).strftime("%Y-%m-%d") if c.get("occurred") else ""
+        head = [f"{'Teams chat' if c['kind'] == 'chat' else 'Email'}: {c['title']} ({c.get('container') or ''}, {when})",
+                f"People: {', '.join(c.get('people') or []) or '-'}"]
+        if c.get("summary"):
+            head.append(f"Summary made earlier: {c['summary'].get('summary', '')}"
+                        + (f" Asked of you: {c['summary']['ask']}" if c["summary"].get("ask") else ""))
+        rep = c.get("report")
+        if rep and not rep.get("pending"):
+            head.append(f"This is about the automated report posted at {c.get('report_time')}: \"{rep['report']}\" "
+                        f"({rep['day']}), status {rep['status']}. {rep.get('summary', '')}")
+            for m in rep.get("metrics", [])[:40]:
+                head.append(f"  {m['name']}: {m['value']} {m.get('unit') or ''}"
+                            + (f" | prior day ({rep['compared_day']}) {m['day_prev']}, {m['day_pct']:+.1f}%" if m.get("day_pct") is not None and m.get("day_prev") is not None else "")
+                            + (f" | week earlier ({rep['compared_week']}) {m['week_prev']}, {m['week_pct']:+.1f}%" if m.get("week_pct") is not None and m.get("week_prev") is not None else ""))
+        if c["kind"] == "chat":
+            if c.get("earlier"):
+                head.append(f"({c['earlier']} earlier messages that day not shown)")
+            body = "\n".join(f"{'*' if l['waiting'] else ' '} {l['time']} {'You' if l['mine'] else l['who']}"
+                              f"{' [tags you]' if l.get('tagged') else ''}: {l['text'][:1500]}" for l in c["lines"])
+        else:
+            body = (c.get("headers", "") + "\n\n" + c.get("text", ""))[:8000]
+        return "\n".join(head) + "\n\n" + body
+
+    def _todos_brief(self, client) -> str:
+        out = []
+        try:
+            r = self._get(client, "todos", days=30)
+            for i in r.get("items", [])[:40]:
+                out.append(f"{i['date']} [ ] {i['text'][:160]} | in {i['title']}{' › ' + i['heading'] if i.get('heading') else ''}"
+                           f" | note_id {i['note_id']} section_id {i['section_id']}")
+            for t in r.get("todos", [])[:10]:
+                out.append(f"Note Station to-do: {t['title'][:160]}" + (f" (due {t['due']})" if t.get("due") else ""))
+        except RuntimeError as e:
+            out.append(f"(couldn't read to-dos: {e})")
+        if self.priorities:
+            steps = [s for s in self.priorities.next_steps(30, mine_only=True)["items"] if not s.get("done")][:30]
+            out += [f"{s['date']} next step: {s['text'][:160]} | owner {s.get('owner') or '-'}"
+                    + (f" | due {s['due']}" if s.get("due") else "") + f" | from {s['meeting']} | note_id {s['note_id']}"
+                    for s in steps]
+        return "\n".join(f"T{n + 1} {line}" for n, line in enumerate(out)) or "(nothing open)"
+
+    # ------------------------------------------------------------ questions about a PR review
+
+    @staticmethod
+    def _findings(review: dict) -> list[dict]:
+        res = review.get("result") or {}
+        return list(res.get("findings") or []) + [dict(f, dropped=True) for f in res.get("dropped") or []]
+
+    def _review_brief(self, snap: dict) -> str:
+        review, pr = snap["review"], snap["pr"]
+        res = review.get("result") or {}
+        lines = [f"PR: {pr.get('title', '')} by {pr.get('author', '')} ({pr.get('source_branch', '')} -> "
+                 f"{pr.get('target_branch', '')}), {len(pr.get('files', []))} files changed. {review['pr_url']}",
+                 f"Review summary ({res.get('risk', '?')} risk): {res.get('summary', '')}"]
+        for i, f in enumerate(self._findings(review)):
+            v = (f.get("verification") or {}).get("verdict", "")
+            lines.append(f"F{i + 1} [{f['severity']}] {f.get('file') or 'general'}{':' + str(f['line']) if f.get('line') else ''}"
+                         f" {f.get('title', '')}" + (f" (check: {v})" if v else "")
+                         + (" (dropped by the check)" if f.get("dropped") else "")
+                         + (f" (already raised by {f['already_raised_by']})" if f.get("already_raised_by") else ""))
+        if len(lines) == 2:
+            lines.append("No findings.")
+        return "\n".join(lines)
+
+    def _pr_source(self, sources, snap, path, start=None, end=None):
+        return self._label(sources, {"type": "pr_file", "title": f"{path}{f':{start}-{end}' if start else ''}",
+                                     "path": path, "url": self.reviews.pr_file_url(snap, path, start, end)})
+
+    def _review_tool(self, snap: dict, tool: str, a: dict, sources: dict) -> tuple[str, str]:
+        pr, review = snap["pr"], snap["review"]
+        if tool == "pr_overview":
+            files = "\n".join(f"- {f['path']} ({f['status']})" for f in pr.get("files", []))
+            disc = "\n".join(pr.get("discussion") or [])[-6000:] or "(no comments)"
+            return (f"{self._review_brief(snap)}\n\nDescription:\n{pr.get('description', '')[:4000]}\n\nChanged files:\n"
+                    f"{files}\n\nDiscussion on the PR (newest last):\n{disc}"), "read the PR overview"
+        if tool == "pr_diff":
+            path = str(a.get("path") or "").lstrip("/")
+            f = next((x for x in pr.get("files", []) if x["path"] == path), None)
+            if not f:
+                raise RuntimeError(f"{path} isn't one of the changed files; pr_overview lists them")
+            from .review import number_patch
+            numbered, _ = number_patch(f.get("patch") or "")
+            lab = self._pr_source(sources, snap, path)
+            return f"[{lab}] diff of {path} ({f['status']}):\n{numbered[:12000] or '(no text diff)'}", f"read the diff of {path}"
+        if tool == "pr_file":
+            path = str(a.get("path") or "").lstrip("/")
+            lines = self.reviews.pr_file_text(snap, path).splitlines()
+            if not lines:
+                raise RuntimeError(f"{path} doesn't exist at the PR's latest commit (or isn't text)")
+            start = max(1, int(a.get("start_line") or 1))
+            end = min(len(lines), int(a.get("end_line") or start + 199), start + 399)
+            lab = self._pr_source(sources, snap, path, start, end)
+            body = "\n".join(f"{n:>6}  {lines[n - 1]}" for n in range(start, end + 1))
+            return f"[{lab}] {path} lines {start}-{end} of {len(lines)}:\n{body}", f"read {path} {start}-{end}"
+        if tool == "pr_search":
+            q = str(a.get("query") or "").strip()
+            if len(q) < 2:
+                raise RuntimeError("give some text to find")
+            out, hits = [], 0
+            for f in pr.get("files", []):
+                if f.get("status") in ("removed", "deleted", "delete"):
+                    continue
+                lines = self.reviews.pr_file_text(snap, f["path"]).splitlines()
+                found = [n + 1 for n, l in enumerate(lines) if q.lower() in l.lower()]
+                if not found:
+                    continue
+                hits += len(found)
+                lab = self._pr_source(sources, snap, f["path"])
+                out.append(f"[{lab}] {f['path']}:\n" + "\n".join(f"{n:>6}  {lines[n - 1].strip()[:200]}" for n in found[:15]))
+            return "\n\n".join(out)[:MAX_OBSERVATION] or "(not found in the changed files)", f"{hits} line(s) with “{q}”"
+        if tool == "finding":
+            m = re.match(r"F?(\d+)$", str(a.get("n") or "").strip(), re.I)
+            items = self._findings(review)
+            if not m or not 1 <= int(m.group(1)) <= len(items):
+                raise RuntimeError(f"no such finding; there are {len(items)} (F1-F{len(items)})")
+            f = items[int(m.group(1)) - 1]
+            keep = ("severity", "file", "line", "title", "comment", "rationale", "impact", "evidence", "verification",
+                    "duplicate", "already_raised_by", "decision", "final_comment", "rating", "rating_note", "dropped")
+            return json.dumps({k: f.get(k) for k in keep if f.get(k) not in (None, "", [])}, indent=1)[:MAX_OBSERVATION], \
+                f"read finding F{m.group(1)}"
+        raise RuntimeError(f"unknown tool {tool!r}")
+
+    # ------------------------------------------------------------ tools
+
+    def _get(self, client, path: str, **params) -> dict | list:
+        headers = {"Authorization": f"Bearer {self.search_token}"} if self.search_token else {}
+        r = client.get(f"{self.search_url}/api/v1/{path}",
+                       params={k: v for k, v in params.items() if v not in (None, "")}, headers=headers, timeout=60)
+        if r.status_code >= 400:
+            try:
+                msg = r.json().get("error", r.text)
+            except ValueError:
+                msg = r.text
+            raise RuntimeError(msg[:300])
+        return r.json()
+
+    @staticmethod
+    def _label(sources: dict, src: dict) -> str:
+        for k, v in sources.items():
+            if v == src:
+                return k
+        label = f"S{len(sources) + 1}"
+        sources[label] = src
+        return label
+
+    def _tool(self, client, tool: str, a: dict, sources: dict) -> tuple[str, str]:
+        if tool == "search_notes":
+            r = self._get(client, "search", q=a.get("query", ""), person=a.get("person"), on=a.get("on"),
+                          after=a.get("after"), before=a.get("before"), kind=a.get("kind"),
+                          limit=min(int(a.get("limit") or 8), 10))
+            lines = []
+            for h in r.get("results", []):
+                lab = self._label(sources, {"type": "note", "note_id": h["note_id"], "section_id": h["section_id"],
+                                            "title": h["title"], "heading": h["heading"], "date": h["date"],
+                                            "kind": h["kind"]})
+                lines.append(f"[{lab}] {h['title']}{' › ' + h['heading'] if h['heading'] else ''} | {h['date']} | "
+                             f"{h['kind']} | people: {', '.join(h['people']) or '-'} | note_id {h['note_id']} | "
+                             f"section_id {h['section_id']}\n    {h['snippet'][:400]}"
+                             + (f"\n    summary: {h['summary'][:300]}" if h.get("summary") else ""))
+            return _fmt_list(lines, str), f"{len(lines)} result(s) for “{a.get('query', '')}”" + \
+                (f" ({', '.join(f'{k}: {a[k]}' for k in ('person', 'on', 'after', 'before', 'kind') if a.get(k))})"
+                 if any(a.get(k) for k in ('person', 'on', 'after', 'before', 'kind')) else "")
+        if tool == "read_note":
+            nid = str(a.get("note_id") or "")
+            n = self._get(client, f"notes/{urllib.parse.quote(nid, safe='')}")
+            sid = a.get("section_id")
+            base = {"type": "note", "note_id": nid, "title": n["title"], "date": n["date"], "kind": n["kind"]}
+            if sid:
+                sec = next((x for x in n["sections"] if x["section_id"] == sid), None)
+                if not sec:
+                    raise RuntimeError(f"no section {sid} in that note")
+                lab = self._label(sources, {**base, "section_id": sid, "heading": sec["heading"]})
+                extra = [f"{e['label']}: {e['text'][:1500]}" for e in n["enrichment"]
+                         if e["section_id"] == sid and e["enricher"] in ("summaries", "ocr", "next_steps")]
+                links = [f"linked transcript: {l.get('transcript_title') or l.get('note_title')} (note_id "
+                         f"{l.get('transcript_id') if l.get('transcript_title') else l.get('note_id')})"
+                         for l in n.get("transcript_links") or [] if l["section_id"] == sid]
+                body = f"[{lab}] {n['title']} › {sec['heading']} | {sec['date']} | people: {', '.join(sec['people'])}\n" \
+                       f"{sec['text'][:5000]}\n" + "\n".join(extra + links)
+                return body, f"read {n['title']} › {sec['heading'] or 'start'}"
+            lab = self._label(sources, {**base, "section_id": "", "heading": ""})
+            secs = "\n".join(f"  - {x['heading'] or '(start)'} | section_id {x['section_id']}" for x in n["sections"])
+            return (f"[{lab}] {n['title']} | {n['date']} | {n['kind']} | people: {', '.join(n['people'])}\n"
+                    f"Sections:\n{secs}\n\n{n['text'][:5000]}"), f"read {n['title']}"
+        if tool == "notes_on_date":
+            r = self._get(client, f"dates/{a.get('date', '')}")
+            lines = []
+            for note in r.get("notes", []):
+                for sec in note["sections"]:
+                    lab = self._label(sources, {"type": "note", "note_id": note["note_id"], "section_id": sec["section_id"],
+                                                "title": note["title"], "heading": sec["heading"], "date": r["date"],
+                                                "kind": sec["kind"]})
+                    lines.append(f"[{lab}] {note['title']} › {sec['heading'] or '(start)'} | people: "
+                                 f"{', '.join(sec['people']) or '-'} | note_id {note['note_id']} | section_id {sec['section_id']}")
+            return _fmt_list(lines, str), f"{len(lines)} section(s) on {a.get('date')}"
+        if tool == "open_todos":
+            r = self._get(client, "todos", days=a.get("days") or 30, person=a.get("person"))
+            lines = []
+            for i in r.get("items", []):
+                lab = self._label(sources, {"type": "note", "note_id": i["note_id"], "section_id": i["section_id"],
+                                            "title": i["title"], "heading": i["heading"], "date": i["date"], "kind": "todo"})
+                lines.append(f"[{lab}] [ ] {i['text']} | {i['date']} | {i['title']}")
+            for t in r.get("todos", []):
+                lab = self._label(sources, {"type": "note", "note_id": t["note_id"], "section_id": "", "title": t["title"],
+                                            "heading": "", "date": t["created"], "kind": "todo"})
+                lines.append(f"[{lab}] Note Station to-do: {t['title']}" + (f" (due {t['due']})" if t.get("due") else ""))
+            return _fmt_list(lines, str, 60), f"{len(lines)} open to-do(s)"
+        if tool == "meeting_next_steps":
+            r = self._get(client, "action-items", days=a.get("days") or 30, owner=a.get("owner"))
+            lines = []
+            for i in r.get("items", []):
+                lab = self._label(sources, {"type": "note", "note_id": i["note_id"], "section_id": i.get("section_id") or "",
+                                            "title": i["meeting"], "heading": "", "date": i["date"], "kind": i["kind"]})
+                lines.append(f"[{lab}] {i['text']} | owner {i['owner'] or 'unassigned'}" +
+                             (f" | due {i['due']}" if i.get("due") else "") + f" | {i['meeting']} ({i['date']})")
+            return _fmt_list(lines, str, 60), f"{len(lines)} next step(s) from meetings"
+        if tool == "whats_next":
+            if not self.priorities:
+                raise RuntimeError("Focus is not available")
+            items = self.priorities.list("open")["items"][:min(int(a.get("limit") or 15), 30)]
+            lines = []
+            for i in items:
+                src = {"type": "focus", "title": i["title"][:200], "note_id": i.get("note_id") or "",
+                       "section_id": i.get("section_id") or "", "url": i.get("url") or "", "date": i.get("date") or ""}
+                lab = self._label(sources, src)
+                lines.append(f"[{lab}] {i['band']} {i['title'][:200]} ({i['kind']}: {i['detail']})" +
+                             (f" | due {i['due']}" if i.get("due") else "") + f" | why: {'; '.join(i['reasons'])}")
+            return _fmt_list(lines, str), f"top {len(lines)} Focus item(s)"
+        if tool == "search_code":
+            r = self._get(client, "code/search", q=a.get("query", ""), repo=a.get("repo"), path=a.get("path"),
+                          language=a.get("language"), limit=8)
+            lines = []
+            for f in r.get("results", []):
+                lab = self._label(sources, {"type": "code", "repo": f["repo"], "repo_label": f["repo_label"],
+                                            "path": f["path"], "url": f["url"], "title": f"{f['repo_label']}: {f['path']}"})
+                snip = "\n".join(f"      {sn['line']}: " + sn["text"].replace("\n", "\n      ") for sn in f["snippets"][:2])
+                lines.append(f"[{lab}] {f['repo_label']}: {f['path']} ({f['language']})\n{snip[:1200]}")
+            return _fmt_list(lines, str), f"{len(lines)} file(s) for “{a.get('query', '')}”"
+        if tool == "read_code_file":
+            f = self._get(client, "code/file", repo=a.get("repo"), path=a.get("path"), start=a.get("start_line"),
+                          end=a.get("end_line"))
+            lab = self._label(sources, {"type": "code", "repo": f["repo"], "repo_label": f["repo_label"], "path": f["path"],
+                                        "url": f["url"], "title": f"{f['repo_label']}: {f['path']}"})
+            return (f"[{lab}] {f['repo_label']}: {f['path']} lines {f['start']}-{f['end']} of {f['lines']}\n"
+                    f"{f['text'][:5500]}"), f"read {f['path']}"
+        if tool == "list_repos":
+            r = self._get(client, "repos")
+            lines = [f"- {x['label']} [{x['key']}] project {x['project']} {x['version']} status {x['status']}"
+                     f"{' aka ' + ', '.join(x['aliases']) if x['aliases'] else ''}: {x['description'] or x['source_description']}"
+                     for x in r.get("repos", [])]
+            return _fmt_list(lines, str), f"{len(lines)} repositories"
+        if tool == "list_people":
+            r = self._get(client, "people", limit=150)
+            return ", ".join(f"{p['name']} ({p['sections']})" for p in r.get("people", [])), "people list"
+        raise RuntimeError(f"unknown tool {tool!r}; use one of: {', '.join(TOOLS)}")

@@ -1,0 +1,2805 @@
+// NoteSearch web UI: a small single-page app over /api/v1. No build step and no dependencies.
+// Every piece of note text is inserted as text nodes (never as HTML), so note content cannot inject markup.
+"use strict";
+
+const API = "api/v1";
+
+// Tables stack into cards on a phone (style.css): each cell gets its column's name, from the table's header row
+function labelTableCells(root) {
+  const tables = root.matches && root.matches("table.grid") ? [root] : root.querySelectorAll ? root.querySelectorAll("table.grid") : [];
+  for (const t of tables) {
+    const heads = [...t.querySelectorAll("thead th")].map(th => th.textContent.trim());
+    if (!heads.length) continue;
+    for (const tr of t.querySelectorAll("tbody tr")) {
+      [...tr.children].forEach((td, i) => { if (heads[i] && !td.hasAttribute("data-label")) td.setAttribute("data-label", heads[i]); });
+    }
+  }
+}
+new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) labelTableCells(n); })
+  .observe(document.documentElement, { childList: true, subtree: true });
+const HUB = "/hub";  // the hub's routes, through the server (defined first: used by code that runs at load)
+const listPane = document.getElementById("list-pane");
+const notePane = document.getElementById("note-pane");
+const layout = document.getElementById("layout");
+const STOP = new Set("a about an and are as at be by for from has have in is it of on or that the this to was were with".split(" "));
+
+// ---------------------------------------------------------------- helpers
+
+// replaceChildren skips empty parts (null, undefined, false) and flattens arrays, like h() below. The browser's own
+// version writes null out as the text "null", and sections that don't apply are passed as null throughout.
+for (const proto of [Element.prototype, DocumentFragment.prototype]) {
+  const native = proto.replaceChildren;
+  proto.replaceChildren = function (...kids) {
+    return native.apply(this, kids.flat(Infinity).filter(k => k !== null && k !== undefined && k !== false));
+  };
+}
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+async function api(path, params) {
+  const qs = params ? "?" + new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null)) : "";
+  const res = await fetch(`${API}${path}${qs}`, { headers: { Accept: "application/json" } });
+  let body;
+  try { body = await res.json(); } catch { body = {}; }
+  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  return body;
+}
+
+// How times and dates are shown (Settings › Display; the same on every device)
+let DISPLAY = { time: "12h", date: "short" };
+const TIME_FORMATS = [["12h", "9:10 PM"], ["12h_pad", "09:10 PM"], ["24h", "21:10"]];
+const DATE_FORMATS = [["short", "Sat, Dec 5, 2026"], ["medium", "Dec 5, 2026"], ["us", "12/5/2026"], ["eu", "5 Dec 2026"], ["iso", "2026-12-05"]];
+
+function fmtDate(iso, withYear = true) {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  const mon = dt.toLocaleDateString("en-US", { month: "short" });
+  switch (DISPLAY.date) {
+    case "medium": return `${mon} ${d}${withYear ? ", " + y : ""}`;
+    case "us": return withYear ? `${m}/${d}/${y}` : `${m}/${d}`;
+    case "eu": return `${d} ${mon}${withYear ? " " + y : ""}`;
+    case "iso": return withYear ? iso.slice(0, 10) : iso.slice(5, 10);
+    default: return dt.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", ...(withYear ? { year: "numeric" } : {}) });
+  }
+}
+
+// "HH:MM" (24-hour, as stored) in the chosen time format
+function clock(hhmm) {
+  const m = /^(\d{1,2}):(\d{2})/.exec(hhmm || "");
+  if (!m) return hhmm || "";
+  const hr = Number(m[1]), min = m[2];
+  if (DISPLAY.time === "24h") return `${String(hr).padStart(2, "0")}:${min}`;
+  const h12 = hr % 12 || 12;
+  return `${DISPLAY.time === "12h_pad" ? String(h12).padStart(2, "0") : h12}:${min} ${hr < 12 ? "AM" : "PM"}`;
+}
+
+function fmtTime(when) {
+  const d = when instanceof Date ? when : new Date(when);
+  return clock(`${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`);
+}
+
+// a moment (epoch seconds, or a date string) as date and time in the chosen formats
+function fmtDateTime(when) {
+  if (when === null || when === undefined || when === "") return "";
+  const d = typeof when === "number" ? new Date(when * 1000) : new Date(when);
+  if (isNaN(d)) return String(when);
+  return `${fmtDate(isoDay(d), d.getFullYear() !== new Date().getFullYear() || DISPLAY.date === "us" || DISPLAY.date === "iso")} ${fmtTime(d)}`;
+}
+
+function isoDay(dt) {
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+function kindLabel(kind) {
+  return { note: "note", one_on_one: "1:1", todo: "to-do", email: "email", chat: "Teams chat", meeting: "meeting",
+    transcript: "transcript", page: "Confluence", work_item: "work item", pull_request: "pull request",
+    document: "document" }[kind] || kind;
+}
+
+function terms(query) {
+  return (query || "").toLowerCase().match(/[\w']+/g)?.filter(w => w.length > 2 && !STOP.has(w)) || [];
+}
+
+// Make one-line extracts readable: checkboxes as symbols, image markers as a short label, no "(url)" repeats
+function tidy(text) {
+  return text
+    .replace(/\[image:[^\]]*(\]|$)/g, "[image]")
+    .replace(/\[x\]\s*/g, "☑ ").replace(/\[ \]\s*/g, "☐ ")
+    .replace(/(https?:\/\/\S+) \(\1\)/g, "$1");
+}
+
+// Text with **marked** words (search snippets) -> nodes with <mark>
+function marked(text) {
+  // a URL can contain marked words, so mark-up is dropped inside URLs before splitting
+  const t = tidy(text).replace(/https?:\/\/[^\s<>"')\]]+/g, u => u.replace(/\*\*/g, ""));
+  return t.split(/\*\*(.+?)\*\*/g).flatMap((part, i) => i % 2 ? [h("mark", null, part)] : inline(part));
+}
+
+// Plain text -> nodes with clickable http(s) links and highlighted search words
+function inline(text, highlight) {
+  const nodes = [];
+  const urlRe = /https?:\/\/[^\s<>"')\]]+/g;
+  let last = 0, m;
+  while ((m = urlRe.exec(text))) {
+    nodes.push(...hl(text.slice(last, m.index), highlight));
+    const url = m[0].replace(/[.,;:]+$/, "");
+    nodes.push(h("a", { href: url, target: "_blank", rel: "noopener noreferrer", onclick: e => e.stopPropagation() }, url));
+    last = m.index + url.length;
+  }
+  nodes.push(...hl(text.slice(last), highlight));
+  return nodes;
+}
+
+function hl(text, words) {
+  if (!text || !words || !words.length) return [text];
+  const re = new RegExp(`\\b(${words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\w*`, "gi");
+  return text.split(re).map((part, i) => (i % 2 ? h("mark", null, part) : part)).filter(p => p !== "");
+}
+
+function loading(el, text = "Loading…") { el.replaceChildren(h("div", { class: "loading" }, text)); }
+function failed(el, err) { el.replaceChildren(h("div", { class: "error" }, err.message || String(err))); }
+
+// ---------------------------------------------------------------- routing
+// #/<view>?<params>; the "note" and "s" params open a note (and section) in the reading pane on any view.
+
+function route() {
+  const raw = location.hash.replace(/^#\/?/, "");
+  const [view, qs] = raw.split("?");
+  return { view: view || "search", params: new URLSearchParams(qs || "") };
+}
+
+function go(view, params, replace = false) {
+  const p = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null && v !== false));
+  const hash = `#/${view}${p.toString() ? "?" + p : ""}`;
+  if (replace) history.replaceState(null, "", hash), render();
+  else location.hash = hash;
+}
+
+function withParams(changes) {
+  const { view, params } = route();
+  const p = Object.fromEntries(params);
+  for (const [k, v] of Object.entries(changes)) {
+    if (v === null || v === undefined || v === "") delete p[k]; else p[k] = v;
+  }
+  return { view, p };
+}
+
+function openNote(noteId, sectionId) {
+  const { view, p } = withParams({ note: noteId, s: sectionId || null });
+  go(view, p);
+}
+
+// An item opened in the reading pane without changing the address (a Focus item, an Ask source, review context,
+// a code file) adds a step to the browser history, so Back closes it rather than leaving the page.
+let peekOpen = false;
+function openPeek() {
+  if (!peekOpen) { history.pushState({ peek: true }, "", location.href); peekOpen = true; }
+}
+function hidePane() {
+  notePane.hidden = true;
+  layout.classList.remove("reading");
+  document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
+}
+window.addEventListener("popstate", () => { if (peekOpen) { peekOpen = false; hidePane(); } });
+
+function closeNote() {
+  if (!route().params.get("note")) {
+    // opened directly, not through the address: step back over the history entry it added (that hides it)
+    if (peekOpen) return history.back();
+    return hidePane();
+  }
+  const { view, p } = withParams({ note: null, s: null });
+  go(view, p);
+}
+
+// ---------------------------------------------------------------- menu (the ☰ drawer)
+
+const drawer = document.getElementById("drawer");
+const scrim = document.getElementById("scrim");
+const menuBtn = document.getElementById("menu-btn");
+
+function setMenu(open) {
+  drawer.hidden = scrim.hidden = !open;
+  document.body.classList.toggle("menu-open", open);
+  menuBtn.setAttribute("aria-expanded", String(open));
+  if (open) (drawer.querySelector("a.active") || drawer.querySelector("a"))?.focus();
+  else if (drawer.contains(document.activeElement)) menuBtn.focus();
+}
+menuBtn.addEventListener("click", () => setMenu(drawer.hidden));
+document.getElementById("menu-close").addEventListener("click", () => setMenu(false));
+scrim.addEventListener("click", () => setMenu(false));
+drawer.addEventListener("click", e => { if (e.target.closest("a")) setMenu(false); });
+
+function markMenu(view, params) {
+  const section = params.get("section") || "sources";
+  let current = null;
+  drawer.querySelectorAll("a[data-view]").forEach(a => {
+    const on = a.dataset.view === view && (!a.dataset.section || a.dataset.section === section);
+    a.classList.toggle("active", on);
+    if (on) current = a;
+  });
+  const name = current ? current.childNodes[0].textContent.trim() : "";
+  document.getElementById("page-name").textContent = name;
+  document.title = name ? `${name} · NoteSearch` : "NoteSearch";
+}
+
+let lastListKey = null;
+let lastNoteKey = null;
+
+function render() {
+  const { view, params } = route();
+  // moved to another page while an item was open: close it, and forget its history step
+  if (peekOpen && !(history.state && history.state.peek)) { peekOpen = false; if (!params.get("note")) hidePane(); }
+  markMenu(view, params);
+  const listParams = new URLSearchParams(params);
+  listParams.delete("note"); listParams.delete("s");
+  const listKey = `${view}?${listParams}`;
+  if (listKey !== lastListKey) {
+    lastListKey = listKey;
+    if (view !== "notes") window.onbeforeunload = null;
+    const views = { search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk };
+    (views[view] || viewSearch)(listParams);
+  }
+  const noteKey = params.get("note") ? `${params.get("note")}|${params.get("s") || ""}|${params.get("q") || ""}` : "";
+  if (noteKey !== lastNoteKey) {
+    const sameNote = lastNoteKey && noteKey && lastNoteKey.split("|")[0] === noteKey.split("|")[0]
+      && lastNoteKey.split("|")[2] === noteKey.split("|")[2];
+    lastNoteKey = noteKey;
+    if (!noteKey) {
+      notePane.hidden = true;
+      layout.classList.remove("reading");
+    } else if (sameNote) {
+      scrollToSection(params.get("s"));
+    } else {
+      showNote(params.get("note"), params.get("s"), params.get("q"));
+    }
+  }
+  document.querySelectorAll(".card[data-sid], .todo[data-sid]").forEach(c =>
+    c.classList.toggle("selected", !!params.get("note") && c.dataset.sid === (params.get("s") || "")));
+}
+
+// ---------------------------------------------------------------- search
+
+let peopleCache = null, notebookCache = null;
+async function lookups() {
+  if (!peopleCache) {
+    [peopleCache, notebookCache] = await Promise.all([
+      api("/people").then(r => r.people).catch(() => []),
+      api("/notebooks").then(r => r.notebooks).catch(() => []),
+    ]);
+  }
+  return { people: peopleCache, notebooks: notebookCache };
+}
+
+async function viewSearch(params) {
+  const q = params.get("q") || "";
+  const f = {
+    person: params.get("person") || "", notebook: params.get("notebook") || "",
+    after: params.get("after") || "", before: params.get("before") || "", kind: params.get("kind") || "",
+  };
+  const { people, notebooks } = await lookups();
+
+  const input = h("input", { type: "search", name: "q", value: q, placeholder: "Search your notes…  (words, \"exact phrase\", name)", autocomplete: "off", "aria-label": "Search" });
+  const sel = (name, options, value) => h("select", { name },
+    options.map(([v, label]) => h("option", { value: v, selected: v === value }, label)));
+  const form = h("form", { class: "search-form", onsubmit: e => {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(form));
+      go("search", data);
+    } },
+    h("div", { class: "searchbar" }, input, h("button", { class: "btn primary", type: "submit" }, "Search")),
+    h("div", { class: "filters" },
+      h("label", null, "Person", h("input", { name: "person", list: "people-list", value: f.person, placeholder: "Anyone" })),
+      h("datalist", { id: "people-list" }, people.map(p => h("option", { value: p.name }))),
+      h("label", null, "Notebook", sel("notebook", [["", "All notebooks"], ...notebooks.map(n => [n.name, `${n.name} (${n.notes})`])], f.notebook)),
+      h("label", null, "From", h("input", { type: "date", name: "after", value: f.after })),
+      h("label", null, "Before", h("input", { type: "date", name: "before", value: f.before })),
+      h("label", null, "Kind", sel("kind", [["", "Any"], ["note", "Note"], ["one_on_one", "1:1"], ["todo", "To-do"], ["email", "Email"], ["meeting", "Meeting"], ["chat", "Teams chat"], ["transcript", "Transcript"], ["page", "Confluence"], ["work_item", "Work item"], ["pull_request", "Pull request"], ["document", "Document"]], f.kind)),
+      Object.values(f).some(Boolean) ? h("a", { class: "clear", href: `#/search${q ? "?q=" + encodeURIComponent(q) : ""}` }, "Clear filters") : null,
+    ));
+  form.querySelectorAll("select, input[type=date]").forEach(el => el.addEventListener("change", () => form.requestSubmit()));
+  const results = h("div", { class: "results-wrap" });
+  listPane.replaceChildren(h("div", { class: "list-inner" }, form, results));
+  if (!q && !Object.values(f).some(Boolean)) {
+    input.focus();
+    return showRecent(results, "Recently changed notes");
+  }
+
+  let offset = 0;
+  const list = h("ul", { class: "results" });
+  const more = h("div", { class: "more" });
+  loading(results, "Searching…");
+  async function page() {
+    const r = await api("/search", { q, ...f, limit: 20, offset });
+    if (offset === 0) {
+      results.replaceChildren(
+        h("div", { class: "summary-line" }, r.results.length
+          ? `${r.total} matching section${r.total === 1 ? "" : "s"}${r.more ? ", best first" : ""}` : ""),
+        list, more);
+      if (!r.results.length) results.replaceChildren(h("div", { class: "empty" }, "No sections matched. Try fewer or different words, or only filters."));
+    }
+    const words = terms(q);
+    for (const hit of r.results) list.append(resultCard(hit, words));
+    more.replaceChildren(r.more ? h("button", { class: "btn", onclick: async e => {
+      e.target.disabled = true; offset += 20; await page().catch(err => failed(more, err));
+    } }, "Load more") : "");
+    render();
+  }
+  await page().catch(err => failed(results, err));
+}
+
+function resultCard(hit, words) {
+  const badges = [];
+  if (hit.match === "related meaning") badges.push(h("span", { class: "badge meaning", title: "Matched by meaning, not exact words" }, "related"));
+  if (hit.match === "close spelling") badges.push(h("span", { class: "badge", title: "Matched a close spelling" }, "close spelling"));
+  return h("li", { class: "card", "data-sid": hit.section_id, tabindex: 0,
+      onclick: () => openNote(hit.note_id, hit.section_id),
+      onkeydown: e => { if (e.key === "Enter") openNote(hit.note_id, hit.section_id); } },
+    h("div", { class: "card-title" }, hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""),
+    h("div", { class: "meta" },
+      h("span", null, fmtDate(hit.date)), h("span", null, hit.notebook || "No notebook"),
+      hit.kind !== "note" ? h("span", { class: "badge" }, kindLabel(hit.kind)) : null, ...badges,
+      hit.more_parts ? h("span", null, `+${hit.more_parts} more part${hit.more_parts > 1 ? "s" : ""}`) : null),
+    hit.snippet ? h("div", { class: "snippet" },
+      hit.snippet_source === "enrichment" ? h("span", { class: "badge", title: "The words matched text read from an image or a linked page" }, "in image / link") : null,
+      hit.snippet_source === "enrichment" ? " " : null,
+      marked(hit.snippet)) : null,
+    hit.people.length ? h("div", { class: "meta" }, hit.people.map(p => personChip(p))) : null,
+    hit.summary ? h("div", { class: "ai-summary", title: "Generated locally; may contain errors" },
+      hit.summary.length > 240 ? hit.summary.slice(0, 240) + "…" : hit.summary) : null,
+  );
+}
+
+function personChip(name) {
+  return h("button", { class: "chip", type: "button", title: `Search notes involving ${name}`,
+    onclick: e => { e.stopPropagation(); go("search", { person: name }); } }, name);
+}
+
+async function showRecent(el, title) {
+  loading(el);
+  try {
+    const r = await api("/notes/recent", { limit: 20 });
+    el.replaceChildren(h("div", { class: "panel-title" }, title),
+      h("ul", { class: "results" }, r.notes.map(n => h("li", { class: "card", tabindex: 0, onclick: () => openNote(n.note_id) },
+        h("div", { class: "card-title" }, n.title || "(untitled)"),
+        h("div", { class: "meta" }, h("span", null, fmtDate(n.date)), h("span", null, n.notebook || "No notebook"),
+          n.kind !== "note" ? h("span", { class: "badge" }, kindLabel(n.kind)) : null,
+          h("span", null, `changed ${n.modified}`)),
+        n.preview ? h("div", { class: "snippet" }, tidy(n.preview)) : null))));
+  } catch (err) { failed(el, err); }
+}
+
+// ---------------------------------------------------------------- note reader
+
+const IMAGE_RE = /\[image: (.*?), attachment_id=([\w\-]+)\]/g;
+const BOX_START = /^\s*(?:- )?\[( |x)\]\s*(.*)$/;
+const BOX_END = /^(.*?)\s*\[( |x)\]\s*$/;
+
+async function showNote(noteId, sectionId, query) {
+  if (!route().params.get("note")) openPeek();
+  notePane.hidden = false;
+  layout.classList.add("reading");
+  loading(notePane);
+  let n;
+  try { n = await api(`/notes/${encodeURIComponent(noteId)}`); }
+  catch (err) { return notePane.replaceChildren(closeBar(), h("div", { class: "error" }, err.message)); }
+  const words = terms(query);
+  const head = h("header", { class: "note-head" },
+    h("h1", null, n.title || "(untitled)"),
+    h("div", { class: "note-meta" },
+      h("span", null, fmtDate(n.date)), h("span", null, n.notebook || "No notebook"),
+      n.kind !== "note" ? h("span", { class: "badge" }, kindLabel(n.kind)) : null,
+      h("span", { title: `Created ${n.created}` }, `Changed ${n.modified}`),
+      n.url ? h("a", { href: n.url, target: "_blank", rel: "noopener noreferrer" }, "Open original ↗") : null,
+      n.tags.length ? h("span", null, `Tags: ${n.tags.join(", ")}`) : null),
+    n.todo ? h("div", { class: "note-meta" }, h("span", { class: "badge " + (n.todo.done ? "" : "warn") }, n.todo.done ? "done" : "open"),
+      n.todo.due ? h("span", null, `Due ${fmtDate(n.todo.due)}`) : null,
+      n.todo.linked_note ? h("a", { href: "#", onclick: e => { e.preventDefault(); openNote(n.todo.linked_note.note_id); } }, `For: ${n.todo.linked_note.title}`) : null) : null,
+    n.people.length ? h("div", { class: "note-people" }, n.people.map(p => personChip(p))) : null,
+  );
+  if (n.encrypted) {
+    return notePane.replaceChildren(closeBar(n), head, h("div", { class: "empty" }, "This note is encrypted; its content can't be shown."));
+  }
+  const enrichBySection = {};
+  for (const e of n.enrichment) (enrichBySection[e.section_id] ||= []).push(e);
+  const body = h("div", { class: "note-body" });
+  const names = n.kind === "chat" ? await myNames() : null;  // chats: highlight tags and convert message times
+  for (const s of n.sections) {
+    const lines = s.text.split("\n");
+    if (s.heading && lines[0].trim() === s.heading.trim()) lines.shift();
+    body.append(h("section", { class: "section", "data-sid": s.section_id },
+      s.heading ? h("h2", null, hl(s.heading, words)) : null,
+      s.people.length && s.heading ? h("div", { class: "section-people" }, s.people.join(" · ")) : null,
+      n.kind !== "transcript" ? sectionTranscripts(n, s.section_id) : null,
+      renderLines(lines, n.note_id, words, names),
+      enrichment(enrichBySection[s.section_id] || []),
+    ));
+  }
+  const imageIds = new Set([...n.text.matchAll(IMAGE_RE)].map(m => m[2]));
+  const others = n.attachments.filter(a => !imageIds.has(a.attachment_id));
+  const extras = [];
+  if (others.length) {
+    extras.push(h("div", { class: "note-links attachments" }, h("h3", null, "Attachments"),
+      h("ul", null, others.map(a => h("li", null,
+        a.type === "image"
+          ? h("a", { href: imgUrl(n.note_id, a.attachment_id, true), target: "_blank" }, a.name)
+          : `${a.name} (${a.type}, ${Math.round(a.size / 1024)} KB)`)))));
+  }
+  if (n.links.length) {
+    extras.push(h("div", { class: "note-links" }, h("h3", null, "Links"),
+      h("ul", null, n.links.map(l => h("li", null, l.label && l.label !== l.url ? `${l.label}: ` : "",
+        h("a", { href: l.url, target: "_blank", rel: "noopener noreferrer" }, l.url))))));
+  }
+  notePane.replaceChildren(closeBar(n), head, n.kind === "transcript" ? transcriptNotes(n) : null, body, ...extras);
+  notePane.scrollTop = 0;
+  scrollToSection(sectionId);
+}
+
+function closeBar(n) {
+  return h("div", { class: "note-tools" },
+    h("button", { class: "btn small", type: "button", onclick: closeNote, title: "Close (Esc)" }, "✕ Close"),
+    n ? h("button", { class: "btn small", type: "button", title: "Copy a link to this note",
+      onclick: e => { navigator.clipboard?.writeText(location.href); e.target.textContent = "Link copied"; } }, "Copy link") : null);
+}
+
+function imgUrl(noteId, attId, full) {
+  return `${API}/notes/${encodeURIComponent(noteId)}/images/${encodeURIComponent(attId)}${full ? "?full=1" : ""}`;
+}
+
+let mePromise = null;
+function me() {
+  mePromise ||= api(`${HUB}/me`).catch(() => ({ names: [], display: DISPLAY }));
+  return mePromise;
+}
+async function myNames() { return (await me()).names || []; }
+
+// a chat line "HH:MM Sender: text" where someone else names you
+function taggedLine(line, names) {
+  if (!names || !names.length) return false;
+  const m = line.match(/^\d\d:\d\d ([^:]{1,80}): (.*)$/);
+  if (!m) return false;
+  const rx = new RegExp(`(^|[^\\w])(${names.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\w])`, "i");
+  return !rx.test(m[1]) && rx.test(m[2]);
+}
+
+function renderLines(lines, noteId, words, names) {
+  const out = [];
+  let list = null;
+  const flush = () => { if (list) { out.push(list); list = null; } };
+  for (const raw of lines) {
+    let line = raw.trimEnd();
+    if (!line.trim()) { flush(); continue; }
+    let content = lineContent(line, noteId, words);
+    if (content.check) { flush(); out.push(content.node); continue; }
+    if (/^\s*- /.test(line)) {
+      list ||= h("ul");
+      list.append(h("li", null, lineContent(line.replace(/^\s*- /, ""), noteId, words).node));
+      continue;
+    }
+    flush();
+    const tagged = taggedLine(line, names);
+    if (names && /^\d\d:\d\d [^:]{1,80}: /.test(line)) content = lineContent(line.replace(/^\d\d:\d\d/, t => clock(t)), noteId, words);  // a chat line's time
+    out.push(h("p", { class: tagged ? "tagged-line" : null }, tagged ? h("span", { class: "badge tag-you" }, "@ you") : null, tagged ? " " : null, content.node));
+  }
+  flush();
+  return out;
+}
+
+function lineContent(line, noteId, words) {
+  let m = line.match(BOX_START);
+  let done, text;
+  if (m) { done = m[1] === "x"; text = m[2]; }
+  else if ((m = line.match(BOX_END)) && m[1].trim()) { done = m[2] === "x"; text = m[1]; }
+  if (done !== undefined) {
+    return { check: true, node: h("div", { class: "check" + (done ? " done" : "") },
+      h("span", { class: "box", "aria-label": done ? "done" : "open" }, done ? "✓" : ""),
+      h("span", { class: "text" }, withImages(text, noteId, words))) };
+  }
+  return { check: false, node: h("span", null, withImages(line, noteId, words)) };
+}
+
+function withImages(text, noteId, words) {
+  const nodes = [];
+  let last = 0;
+  for (const m of text.matchAll(IMAGE_RE)) {
+    nodes.push(...inline(text.slice(last, m.index), words));
+    const full = imgUrl(noteId, m[2], true);
+    nodes.push(h("img", { class: "note-img", src: imgUrl(noteId, m[2], false), alt: m[1], loading: "lazy",
+      onclick: () => lightbox(full) }));
+    last = m.index + m[0].length;
+  }
+  nodes.push(...inline(text.slice(last), words));
+  return nodes;
+}
+
+function enrichment(rows) {
+  const shown = rows.filter(r => r.enricher !== "entities");
+  if (!shown.length) return null;
+  const names = { summaries: "Summary", ocr: "Text in image", links: "Linked page", image_descriptions: "Image description" };
+  return shown.map(r => {
+    const label = r.enricher === "summaries" ? "Summary" : r.label.replace(/^Text in image .*$/, "Text read from image")
+      .replace(/^Linked page /, "Linked page: ");
+    return h("details", { class: "enrich" + (r.enricher === "next_steps" ? " steps" : ""), open: r.enricher === "next_steps" },
+      h("summary", null, names[r.enricher] === "Summary" ? "AI summary" : r.enricher === "next_steps" ? "Next steps (extracted)" : label),
+      h("div", { class: "enrich-text" }, r.text),
+      h("div", { class: "generated" }, "Generated locally; may contain errors."));
+  });
+}
+
+function scrollToSection(sectionId) {
+  if (!sectionId) return;
+  const el = [...notePane.querySelectorAll(".section")].find(s => s.dataset.sid === sectionId);
+  if (!el) return;
+  el.scrollIntoView({ behavior: "smooth", block: "start" });
+  el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
+}
+
+function lightbox(src) {
+  const box = h("div", { class: "lightbox", onclick: () => box.remove() }, h("img", { src, alt: "" }));
+  document.body.append(box);
+}
+
+// ---------------------------------------------------------------- transcripts <-> notes
+
+async function setLink(transcriptId, sectionId, action) {
+  try {
+    await send("POST", `${HUB}/links`, { transcript_id: transcriptId, section_id: sectionId, action });
+    const msg = { confirm: "Linked", reject: "Unlinked", clear: "Cleared" }[action];
+    // the indexer applies it within ~20 seconds; reopen the note then
+    notePane.querySelectorAll(".link-msg").forEach(el => { el.textContent = `${msg}. Updating within a few seconds…`; });
+    setTimeout(() => { const p = route().params; if (p.get("note")) showNote(p.get("note"), p.get("s"), p.get("q")); }, 20000);
+  } catch (err) { alert(err.message); }
+}
+
+function linkStatus(l) {
+  if (l.status === "confirmed") return h("span", { class: "badge okb" }, "confirmed by you");
+  if (l.status === "suggested") return h("span", { class: "badge meaning" }, `possible match · ${Math.round(l.score * 100)}%`);
+  return h("span", { class: "badge", title: Object.entries(l.features).map(([k, v]) => `${k} ${v}`).join(", ") },
+    `${l.method === "attached" ? "attached to this note" : "matched"} · ${Math.round(l.score * 100)}%`);
+}
+
+function missingSteps(l) {
+  if (!l.missing_steps.length) return null;
+  return h("div", { class: "gap" }, h("b", null, "In the transcript but not in your notes (assigned to you):"),
+    h("ul", null, l.missing_steps.map(m => h("li", null, m.text, m.due ? ` (due ${fmtDate(m.due, false)})` : ""))));
+}
+
+function sectionTranscripts(n, sectionId) {
+  const links = (n.transcript_links || []).filter(l => l.section_id === sectionId);
+  if (!links.length) return null;
+  return h("div", { class: "tlinks" }, links.map(l => h("div", { class: "tlink" + (l.status === "suggested" ? " suggested" : "") },
+    h("span", null, "🎙 "),
+    h("a", { href: "#", onclick: e => { e.preventDefault(); openNote(l.transcript_id); } }, l.status === "suggested" ? `Possible transcript: ${l.transcript_title}` : `Transcript: ${l.transcript_title}`),
+    " ", linkStatus(l), " ",
+    l.status === "suggested" ? h("button", { class: "btn small", onclick: () => setLink(l.transcript_id, sectionId, "confirm") }, "Confirm") : null,
+    h("button", { class: "btn small", title: "This transcript is not this meeting", onclick: () => setLink(l.transcript_id, sectionId, "reject") }, "Not this meeting"),
+    h("span", { class: "link-msg muted small" }),
+    missingSteps(l))));
+}
+
+function transcriptNotes(n) {
+  const links = n.transcript_links || [];
+  const box = h("div", { class: "tlinks transcript-notes" });
+  const moveSel = h("select", null, h("option", { value: "" }, "Link to a different note section…"));
+  moveSel.addEventListener("focus", async () => {
+    if (moveSel.options.length > 1) return;
+    try {
+      const r = await api(`/transcripts/${encodeURIComponent(n.note_id)}/candidates`);
+      r.candidates.forEach(c => moveSel.append(h("option", { value: c.section_id }, `${fmtDate(c.date, false)} · ${c.title}${c.heading ? " › " + c.heading : ""}`)));
+    } catch (err) { moveSel.append(h("option", { value: "" }, err.message)); }
+  }, { once: true });
+  moveSel.addEventListener("change", () => moveSel.value && setLink(n.note_id, moveSel.value, "confirm"));
+  if (!links.length) box.append(h("div", null, "📝 Not linked to any of your notes yet."));
+  links.forEach(l => box.append(h("div", { class: "tlink" + (l.status === "suggested" ? " suggested" : "") },
+    h("span", null, "📝 "),
+    h("a", { href: "#", onclick: e => { e.preventDefault(); openNote(l.note_id, l.section_id); } },
+      `${l.status === "suggested" ? "Possibly your notes" : "Your notes"}: ${l.note_title}${l.heading ? " › " + l.heading : ""}`),
+    " ", linkStatus(l), " ",
+    l.status !== "confirmed" ? h("button", { class: "btn small", onclick: () => setLink(n.note_id, l.section_id, "confirm") }, l.status === "suggested" ? "Confirm" : "Confirm") : null,
+    h("button", { class: "btn small", onclick: () => setLink(n.note_id, l.section_id, "reject") }, "Not this meeting"),
+    l.alternatives.length ? h("div", { class: "muted small" }, "Other candidates: ",
+      l.alternatives.map((a, i) => [i ? " · " : "", h("a", { href: "#", title: `score ${Math.round(a.score * 100)}%`, onclick: e => { e.preventDefault(); setLink(n.note_id, a.section_id, "confirm"); } },
+        `${a.heading || a.title} (move here)`)])) : null,
+    missingSteps(l))));
+  box.append(h("div", { class: "row" }, moveSel, h("span", { class: "link-msg muted small" })));
+  return box;
+}
+
+// ---------------------------------------------------------------- to-dos
+
+async function viewTodos(params) {
+  if (params.get("view") === "meetings") return viewMeetingSteps(params);
+  const days = params.get("days") ?? "30";
+  const person = params.get("person") || "";
+  const carried = params.get("carried") === "1";
+  const set = changes => go("todos", Object.fromEntries(Object.entries({ days, person, carried: carried ? "1" : "", ...changes })));
+  const seg = h("div", { class: "seg", role: "group", "aria-label": "Period" },
+    [["7", "7 days"], ["14", "14 days"], ["30", "30 days"], ["90", "90 days"], ["all", "All"]].map(([v, label]) =>
+      h("button", { type: "button", class: v === days ? "on" : "", onclick: () => set({ days: v }) }, label)));
+  const { people } = await lookups();
+  const personInput = h("input", { list: "todo-people", value: person, placeholder: "Anyone",
+    onchange: e => set({ person: e.target.value }) });
+  const controls = h("div", { class: "filters" }, seg,
+    h("label", null, "Person", personInput), h("datalist", { id: "todo-people" }, people.map(p => h("option", { value: p.name }))),
+    h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: carried, onchange: e => set({ carried: e.target.checked ? "1" : "" }) }),
+      "Include items ticked in a later note"));
+  const out = h("div");
+  listPane.replaceChildren(h("div", { class: "list-inner" }, controls,
+    askPanel({ title: "Ask about your to-dos", extra: { scope: "todos" }, history: { scope: "todos" },
+      note: "knows your open to-dos and meeting next steps, and can read the notes behind them",
+      placeholder: "e.g. \"Which of these are overdue or blocking someone?\"",
+      examples: ["Which of these are overdue or blocking someone?", "Which are probably already done?", "Plan my week from these."] }),
+    out));
+  loading(out);
+  try {
+    const r = await api("/todos", { days: days === "all" ? "" : days, person, include_carried_over: carried ? "1" : "" });
+    const parts = [h("div", { class: "summary-line" },
+      `${r.total} open item${r.total === 1 ? "" : "s"}${r.since ? ` since ${fmtDate(r.since)}` : ""}`
+      + (r.carried_over ? ` · ${r.carried_over} hidden because they were ticked in a later note` : ""))];
+    let current = null, group = null;
+    for (const item of r.items) {
+      if (item.date !== current) {
+        current = item.date;
+        group = h("div", { class: "day-group" }, h("h3", null, fmtDate(item.date)));
+        parts.push(group);
+      }
+      group.append(h("div", { class: "todo", "data-sid": item.section_id, tabindex: 0,
+          onclick: e => { if (e.target.tagName !== "A") openNote(item.note_id, item.section_id); } },
+        h("span", { class: "box" }),
+        h("div", null, h("div", null, inline(item.text)),
+          h("div", { class: "where" }, item.title, item.heading ? ` › ${item.heading}` : "",
+            item.earlier_copies ? h("span", { class: "badge", style: "margin-left:8px" }, `also in ${item.earlier_copies} earlier note${item.earlier_copies > 1 ? "s" : ""}`) : null,
+            item.ticked_later ? h("span", { class: "badge", style: "margin-left:8px" }, "ticked later") : null))));
+    }
+    if (!r.items.length) parts.push(h("div", { class: "empty" }, "Nothing open in this period. 🎉"));
+    const steps = await api(`${HUB}/next-steps`, { mine: "1", days: days === "all" ? "all" : days }).catch(() => ({ items: [] }));
+    const open = steps.items.filter(s => !s.done);
+    parts.push(h("div", { class: "panel-title" }, `Assigned to you in meetings (${open.length})`,
+      h("a", { href: "#/todos?view=meetings", class: "small", style: "margin-left:10px;text-transform:none;letter-spacing:0" }, "all meeting next steps ›")));
+    if (!open.length) parts.push(h("p", { class: "muted small" }, steps.items.length ? "All done." : "None found yet. Next steps are extracted from meeting transcripts and summaries as they arrive."));
+    parts.push(...open.map(st => stepRow(st, true)));
+    if (r.todos.length) {
+      parts.push(h("div", { class: "panel-title" }, "Note Station to-dos"));
+      parts.push(...r.todos.map(t => h("div", { class: "todo", onclick: () => openNote(t.note_id) },
+        h("span", { class: "box" }),
+        h("div", null, h("div", null, t.title),
+          h("div", { class: "where" }, `Created ${fmtDate(t.created)}`, t.due ? ` · due ${fmtDate(t.due)}` : "")))));
+    }
+    out.replaceChildren(...parts);
+    render();
+  } catch (err) { failed(out, err); }
+}
+
+function stepRow(st, showMeeting) {
+  const done = async () => {
+    try { await send("POST", `${HUB}/priorities/state`, { key: st.key, changes: { done: !st.done }, title: st.text }); lastListKey = null; render(); }
+    catch (err) { alert(err.message); }
+  };
+  return h("div", { class: "todo" + (st.mine ? "" : " not-mine") + (st.done ? " is-done" : ""), "data-sid": st.section_id || "", tabindex: 0,
+      onclick: e => { if (!["A", "BUTTON"].includes(e.target.tagName)) openNote(st.note_id, st.section_id); } },
+    h("button", { class: "box clickable", title: st.done ? "Mark as not done" : "Mark as done", onclick: e => { e.stopPropagation(); done(); } }, st.done ? "✓" : ""),
+    h("div", null, h("div", null, st.text),
+      h("div", { class: "where" }, h("span", { class: "badge" + (st.mine ? " meaning" : "") }, st.owner || "unassigned"),
+        showMeeting ? ` ${st.meeting} · ${fmtDate(st.date, false)}` : "",
+        st.due ? h("span", { class: "badge sev-major", style: "margin-left:6px" }, `due ${fmtDate(st.due, false)}`) : null),
+      st.quote ? h("div", { class: "muted small quote" }, `"${st.quote}"`) : null));
+}
+
+async function viewMeetingSteps(params) {
+  const days = params.get("days") || "30";
+  const mineOnly = params.get("mine") === "1";
+  const root = h("div", { class: "list-inner" });
+  listPane.replaceChildren(root);
+  loading(root);
+  let r;
+  try { r = await api(`${HUB}/next-steps`, { days, ...(mineOnly ? { mine: "1" } : {}) }); } catch (err) { return failed(root, err); }
+  const seg = h("div", { class: "seg" }, [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["all", "All"]].map(([v, l]) =>
+    h("button", { type: "button", class: v === days ? "on" : "", onclick: () => go("todos", { view: "meetings", days: v, mine: mineOnly ? "1" : "" }) }, l)));
+  const parts = [h("div", { class: "row" }, h("a", { href: "#/todos", class: "btn small" }, "‹ To-dos"), h("h2", { class: "page-h grow" }, "Next steps from meetings"), seg,
+    h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: mineOnly, onchange: e => go("todos", { view: "meetings", days, mine: e.target.checked ? "1" : "" }) }), " Only mine")),
+    h("p", { class: "muted small" }, `Yours are matched by the names: ${r.my_names.join(", ") || "(none set)"} (change them in Focus › How priority is decided).`)];
+  let current = null, group = null;
+  for (const st of r.items) {
+    if (st.note_id !== current) {
+      current = st.note_id;
+      group = h("div", { class: "day-group" }, h("h3", null, h("a", { href: "#", onclick: e => { e.preventDefault(); openNote(st.note_id); } }, st.meeting), ` · ${fmtDate(st.date)}`));
+      parts.push(group);
+    }
+    group.append(stepRow(st, false));
+  }
+  if (!r.items.length) parts.push(h("div", { class: "empty" }, "No next steps found in meetings for this period."));
+  root.replaceChildren(...parts);
+  render();
+}
+
+// ---------------------------------------------------------------- browse by day
+
+async function viewBrowse(params) {
+  const dayIso = params.get("date") || isoDay(new Date());
+  const shift = n => { const [y, m, d] = dayIso.split("-").map(Number); go("browse", { date: isoDay(new Date(y, m - 1, d + n)) }); };
+  const nav = h("div", { class: "date-nav" },
+    h("button", { class: "btn small", onclick: () => shift(-1), title: "Previous day" }, "‹"),
+    h("input", { type: "date", value: dayIso, onchange: e => e.target.value && go("browse", { date: e.target.value }) }),
+    h("button", { class: "btn small", onclick: () => shift(1), title: "Next day" }, "›"),
+    h("button", { class: "btn small", onclick: () => go("browse", {}) }, "Today"));
+  const day = h("div"), recentEl = h("div");
+  listPane.replaceChildren(h("div", { class: "list-inner" }, nav, h("div", { class: "panel-title" }, fmtDate(dayIso)), day, recentEl));
+  loading(day);
+  try {
+    const r = await api(`/dates/${dayIso}`);
+    day.replaceChildren(r.notes.length
+      ? h("ul", { class: "results" }, r.notes.map(n => h("li", { class: "card", tabindex: 0, onclick: () => openNote(n.note_id) },
+          h("div", { class: "card-title" }, n.title || "(untitled)"),
+          h("div", { class: "meta" }, n.notebook || "No notebook"),
+          h("ul", { class: "sections-list" }, n.sections.filter(s => s.heading).map(s => h("li", null,
+            h("a", { href: "#", onclick: e => { e.preventDefault(); e.stopPropagation(); openNote(n.note_id, s.section_id); } }, s.heading),
+            s.people.length ? ` · ${s.people.join(", ")}` : ""))))))
+      : h("div", { class: "empty" }, "No notes on this day."));
+  } catch (err) { failed(day, err); }
+  showRecent(recentEl, "Recently changed notes");
+}
+
+// ---------------------------------------------------------------- people
+
+async function viewPeople() {
+  const filter = h("input", { type: "search", placeholder: "Filter names…", "aria-label": "Filter names" });
+  const grid = h("div", { class: "people-grid" });
+  listPane.replaceChildren(h("div", { class: "list-inner" }, h("div", { class: "searchbar" }, filter),
+    h("div", { class: "summary-line" }, "People mentioned in your notes, by number of sections. Choose one to see their notes."), grid));
+  loading(grid);
+  try {
+    const { people } = await api("/people");
+    const draw = () => {
+      const f = filter.value.toLowerCase();
+      grid.replaceChildren(...people.filter(p => p.name.toLowerCase().includes(f)).map(p =>
+        h("div", { class: "person", tabindex: 0, onclick: () => go("search", { person: p.name }) },
+          h("span", null, p.name), h("span", { class: "count" }, p.sections))));
+    };
+    filter.addEventListener("input", draw);
+    draw();
+    filter.focus();
+  } catch (err) { failed(grid, err); }
+}
+
+// ---------------------------------------------------------------- admin
+
+async function send(method, path, body) {
+  const res = await fetch(`${API}${path}`, { method, headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body) });
+  let data;
+  try { data = await res.json(); } catch { data = {}; }
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+function usd(v) {
+  v = v || 0;
+  if (v === 0) return "$0";
+  if (v < 0.01) return "$" + v.toFixed(4);
+  return "$" + v.toFixed(2);
+}
+const num = v => (v || 0).toLocaleString();
+const OPS = [
+  ["summaries", "Section summaries", true],
+  ["links", "Linked page summaries", true],
+  ["image_descriptions", "Image descriptions", true],
+  ["embeddings", "Meaning search (embeddings)", false],
+  ["entities", "Names and organizations", false],
+  ["ocr", "Text in images (OCR)", false],
+  ["next_steps", "Meeting next steps", "cloud"],
+];
+const SPEND_LABELS = { reviews: "PR reviews", review_planning: "PR review search planning", review_replies: "PR reply drafts", review_threads: "PR thread follow-up", review_verify: "PR finding checks",
+  next_steps: "Meeting next steps", priority: "Focus AI assessment", ask: "Ask" };
+
+function flash(el, text, ok = true) {
+  el.textContent = text;
+  el.className = "save-note " + (ok ? "ok" : "bad");
+  if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
+}
+
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"]];
+
+async function viewAdmin() {
+  const section = route().params.get("section") || "sources";
+  const root = h("div", { class: "list-inner admin" });
+  listPane.replaceChildren(root);
+  loading(root);
+  const nav = h("div", { class: "seg admin-nav" }, ADMIN_SECTIONS.map(([k, label]) =>
+    h("button", { type: "button", class: k === section ? "on" : "", onclick: () => go("admin", k === "sources" ? {} : { section: k }) }, label)));
+  if (section === "sources") return root.replaceChildren(nav, await sourcesCard());
+  if (section === "display") return root.replaceChildren(nav, displayCard());
+  if (section === "storage") return root.replaceChildren(nav, storageCard());
+  if (section === "agents") return root.replaceChildren(nav, ...(await agentsCards()));
+  let config, endpoints, cloud, status, models;
+  try {
+    [config, endpoints, cloud, status] = await Promise.all([
+      api("/admin/config"), api("/admin/config/ollama"), api("/admin/cloud"), api("/admin/status")]);
+    models = await api("/admin/cloud/models").catch(() => ({ models: [] }));
+  } catch (err) { return root.replaceChildren(nav, h("div", { class: "error" }, err.message)); }
+  const cloudEp = endpoints.endpoints.find(e => e.type === "openai");
+  const cloudList = models.models || [];
+  if (section === "ai") {
+    const hubCard = await hubAiCard(endpoints.endpoints, cloudList);
+    root.replaceChildren(nav, modelsCard(config, status, cloudEp, cloudList), hubCard, endpointsCard(endpoints.endpoints, cloudList));
+  }
+  else root.replaceChildren(nav, spendCard(cloud), pricesCard(cloud, cloudEp, cloudList));
+}
+
+// Copy text, also on a plain-http page (where the Clipboard API isn't available)
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fall back */ }
+  }
+  const ta = h("textarea", { style: "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0" });
+  ta.value = text;
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+function copyBtn(label, text, primary) {
+  const b = h("button", { class: "btn small" + (primary ? " primary" : ""), type: "button", onclick: async () => {
+    const ok = await copyText(typeof text === "function" ? text() : text);
+    b.textContent = ok ? "Copied ✓" : "Copy failed: select the text below";
+    setTimeout(() => { b.textContent = label; }, 2500);
+  } }, label);
+  return b;
+}
+
+// Settings › Push agents: the instructions for the Claude Code agents that push Zoom, Teams, artifacts ..., to copy one
+// by one or all together, and their push connectors made with one click
+async function agentsCards() {
+  let data;
+  try { data = await api(`${HUB}/admin/agents`); } catch (err) { return [h("div", { class: "error" }, err.message)]; }
+  const missing = data.agents.filter(a => a.connector && a.connector_state === "missing");
+  const note = h("span", { class: "save-note" });
+  const makeConnector = async (a, el) => {
+    try { await send("POST", `${HUB}/admin/agents/${a.id}/connector`, {}); return true; }
+    catch (err) { flash(el || note, err.message, false); return false; }
+  };
+  const all = data.combined;
+  const fallback = `${location.protocol}//${location.hostname}:8767`;
+  const hubUrl = h("input", { value: data.hub_url || fallback, size: 34, placeholder: "http://nas.local:8767" });
+  const fill = t => t.split("{HUB_URL}").join(hubUrl.value.trim().replace(/\/$/, "") || fallback);
+  const pres = [];
+  const pre = text => { const el = h("pre", { class: "agent-prompt" }, fill(text)); pres.push([el, text]); return el; };
+  const urlNote = h("span", { class: "save-note" });
+  hubUrl.addEventListener("input", () => pres.forEach(([el, text]) => { el.textContent = fill(text); }));
+  const top = card("Push agents", "Claude Code sessions on your work PC that copy what the server can't reach itself (Zoom, Teams, Claude artifacts) into NoteSearch. Each needs a push connector to receive its items, the collector token in %USERPROFILE%\\.notesearch\\token, and its prompt pasted into a Claude Code session. One session can run them all.",
+    h("div", { class: "row" }, h("label", { class: "grow" }, "Hub address the agents send to (as your work PC reaches the NAS)", hubUrl),
+      h("button", { class: "btn small", type: "button", onclick: async () => {
+        try { await send("PATCH", `${HUB}/admin/settings`, { agent_hub_url: hubUrl.value.trim().replace(/\/$/, "") }); flash(urlNote, "Saved"); }
+        catch (err) { flash(urlNote, err.message, false); }
+      } }, "Save address"), urlNote),
+    data.hub_url ? null : h("p", { class: "muted small" }, "Not saved yet: the prompts use the address of this page. Save the one your work PC uses (for example over the VPN)."),
+    h("div", { class: "row" },
+      copyBtn(`Copy all agents (with /loop ${all.every})`, () => `/loop ${all.every} ${fill(all.prompt)}`, true),
+      copyBtn("Copy all, prompt only", () => fill(all.prompt)),
+      missing.length ? h("button", { class: "btn small", type: "button", onclick: async e => {
+        e.target.disabled = true;
+        for (const a of missing) if (!(await makeConnector(a))) return;
+        flash(note, `Created ${missing.map(a => a.connector).join(", ")}`); setTimeout(render, 800);
+      } }, `Set up ${missing.length === 1 ? "the missing connector" : `all ${missing.length} missing connectors`}`) : h("span", { class: "muted small" }, "All push connectors are set up ✓"),
+      note),
+    h("p", { class: "muted small" }, `The combined prompt runs every agent in turn every ${all.every}, and skips one until its own interval has passed (${data.agents.map(a => `${a.title} every ${a.every}`).join(", ")}).`),
+    h("details", null, h("summary", null, "Show the combined prompt"), pre(all.prompt)));
+  const cards = data.agents.map(a => {
+    const st = a.connector_state;
+    const cnote = h("span", { class: "save-note" });
+    const status = !a.connector ? null
+      : st === "ready" ? h("span", { class: "badge ok" }, `connector ${a.connector} ready`, a.items ? ` · ${num(a.items)} items` : " · nothing received yet",
+          a.last_received ? ` · last ${fmtDateTime(a.last_received)}` : "")
+      : st === "missing" ? h("span", null, h("span", { class: "badge warn" }, `no ${a.connector} connector`), " ",
+          h("button", { class: "btn small primary", type: "button", onclick: async () => {
+            if (await makeConnector(a, cnote)) { flash(cnote, "Created"); setTimeout(render, 800); }
+          } }, `Create ${a.connector}`), cnote)
+      : h("span", { class: "badge sev-blocker" }, `${a.connector} exists but isn't a push connector`);
+    return h("section", { class: "admin-card agent-card", id: `agent-${a.id}` },
+      h("h2", null, a.title), a.subtitle ? h("div", { class: "muted" }, a.subtitle) : null,
+      h("div", { class: "row" }, status),
+      h("p", { class: "sub agent-text" }, inline(a.intro)),
+      h("div", { class: "row" },
+        copyBtn(`Copy with /loop ${a.every}`, () => `/loop ${a.every} ${fill(a.prompt)}`, true),
+        copyBtn("Copy prompt only", () => fill(a.prompt)),
+        h("span", { class: "muted small" }, `Runs every ${a.every}. From ${a.file} in the collector download.`)),
+      h("details", null, h("summary", null, "Setup steps"), h("div", { class: "agent-text" }, inline(fill(a.setup)))),
+      h("details", null, h("summary", null, "Show the prompt"), pre(a.prompt)),
+      a.running ? h("details", null, h("summary", null, "Running it without a session"), h("div", { class: "agent-text" }, inline(a.running))) : null,
+      a.checking ? h("details", null, h("summary", null, "Checking it works"), h("div", { class: "agent-text" }, inline(a.checking))) : null);
+  });
+  return [top, ...cards];
+}
+
+// Settings › Storage: database and folder sizes from each service, measured only when you click Measure
+const STORAGE_SOURCES = [["Hub", `${HUB}/admin/storage`], ["Search server", "/storage"], ["Enricher", "/admin/storage"]];
+
+function fmtBytes(n) {
+  if (n === null || n === undefined) return "–";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+function storageCard() {
+  const out = h("div");
+  const note = h("span", { class: "muted small" });
+  const draw = results => {
+    const measured = results.map(([, r]) => r && r.measured).filter(Boolean);
+    const missing = results.filter(([, r, err]) => !err && !(r && r.folders)).map(([name]) => name);
+    note.textContent = !measured.length ? "Not measured yet since the services last started."
+      : `Measured ${fmtDateTime(Math.min(...measured))}` + (missing.length ? ` · not yet: ${missing.join(", ")}` : "");
+    out.replaceChildren(...results.map(([name, r, err]) => {
+      if (err) return h("div", { class: "alert" }, `${name}: ${err}`);
+      // each service keeps its last measurement only until it restarts: say so rather than leave it out
+      if (!r || !r.folders) return h("div", { class: "storage-service" }, h("h3", { class: "sub-h" }, name),
+        h("p", { class: "muted small" }, "Not measured since this service last started (for example after an update). Click Measure now to include its databases."));
+      return h("div", { class: "storage-service" }, h("h3", { class: "sub-h" }, name),
+        Object.entries(r.folders).map(([label, f]) => h("div", { class: "storage-folder" },
+          h("div", { class: "row" }, h("b", { class: "grow" }, label), h("span", null, `${fmtBytes(f.bytes)} · ${num(f.files)} files`
+            + (f.snapshots ? ` · ${f.snapshots} snapshots kept` : ""))),
+          f.databases.map(d => h("details", { class: "storage-db" },
+            h("summary", null, h("code", { class: "code" }, d.name), ` ${fmtBytes(d.file)}`, d.wal ? h("span", { class: "muted small" }, ` + ${fmtBytes(d.wal)} working files`) : null,
+              d.error ? h("span", { class: "badge warn" }, d.error) : null,
+              h("span", { class: "muted small" }, ` · ${d.tables.length} tables, ${num(d.tables.reduce((a, t) => a + (t.rows || 0), 0))} rows`)),
+            h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Table", "Rows", "Space"].map(t => h("th", null, t)))),
+              h("tbody", null, d.tables.map(t => h("tr", null, h("td", null, t.name, t.virtual ? h("span", { class: "muted small" }, " (search index)") : null),
+                h("td", { class: "num" }, t.rows === null ? "–" : num(t.rows)), h("td", { class: "num" }, fmtBytes(t.bytes)))))))))));
+    }));
+  };
+  const load = measure => Promise.all(STORAGE_SOURCES.map(async ([name, path]) => {
+    try { return [name, await api(path, measure ? { measure: 1 } : {})]; } catch (err) { return [name, null, err.message]; }
+  })).then(draw);
+  const btn = h("button", { class: "btn primary small", onclick: async () => {
+    btn.disabled = true; btn.textContent = "Measuring…";
+    try { await load(true); } finally { btn.disabled = false; btn.textContent = "Measure now"; }
+  } }, "Measure now");
+  load(false);
+  return card("Storage", "How much space NoteSearch's databases and folders use, with rows and space per table. Measured only when you click Measure now: databases are opened read-only in the background, one at a time, and a result is reused for 10 minutes or until the file changes, so measuring doesn't slow the services. Older snapshots count toward their folder's size but aren't opened. Not included: the indexer's working copy (its published snapshot is) and the NAS's AI models.",
+    h("div", { class: "row" }, btn, note), out);
+}
+
+function displayCard() {
+  const note = h("span", { class: "save-note" });
+  const now = new Date();
+  const sample = h("p", { class: "muted" });
+  const showSample = () => { sample.textContent = `Example: ${fmtDateTime(now.getTime() / 1000)} · a Teams message at ${clock("21:10")}`; };
+  const pick = (key, options) => h("select", { onchange: async e => {
+    const before = DISPLAY[key];
+    DISPLAY = { ...DISPLAY, [key]: e.target.value };
+    showSample();
+    try { await send("PATCH", `${HUB}/admin/settings`, { display: { [key]: e.target.value } }); mePromise = null; flash(note, "Saved"); }
+    catch (err) { DISPLAY = { ...DISPLAY, [key]: before }; e.target.value = before; showSample(); flash(note, err.message, false); }
+  } }, options.map(([v, label]) => h("option", { value: v, selected: DISPLAY[key] === v }, label)));
+  showSample();
+  return card("Display", "How times and dates are shown everywhere in NoteSearch, on every device. Times of Teams messages, reviews, questions and saves follow it; transcript timestamps (positions in a recording) don't change.",
+    h("div", { class: "row" }, h("label", null, "Time", pick("time", TIME_FORMATS)), h("label", null, "Date", pick("date", DATE_FORMATS)), note),
+    sample);
+}
+
+function card(title, sub, ...body) {
+  return h("section", { class: "admin-card" }, h("h2", null, title), sub ? h("p", { class: "sub" }, sub) : null, ...body);
+}
+
+function meter(spent, limit) {
+  const pct = limit > 0 ? Math.min(100, (spent / limit) * 100) : 100;
+  return h("div", { class: "meter" }, h("div", { class: "meter-fill" + (pct >= 100 ? " full" : pct >= 80 ? " high" : ""), style: `width:${pct}%` }));
+}
+
+function spendCard(c) {
+  const s = c.settings;
+  const daily = h("input", { type: "number", min: 0, step: "0.5", value: s.daily_limit_usd });
+  const monthly = h("input", { type: "number", min: 0, step: "1", value: s.monthly_limit_usd });
+  const note = h("span", { class: "save-note" });
+  const maxDay = Math.max(0.0001, ...c.daily_usd.map(d => d.cost_usd));
+  return card("Cloud spend and limits",
+    "Estimated from token counts and the prices below. When a limit is reached the cloud endpoint switches off until the next day or month; local models keep working.",
+    c.blocked ? h("div", { class: "alert" }, `Cloud is paused: ${c.blocked}.`) : null,
+    h("div", { class: "spend-grid" },
+      h("div", null, h("div", { class: "big" }, usd(c.spent_today_usd)), h("div", { class: "muted" }, `today, of a ${usd(s.daily_limit_usd)} limit`), meter(c.spent_today_usd, s.daily_limit_usd)),
+      h("div", null, h("div", { class: "big" }, usd(c.spent_month_usd)), h("div", { class: "muted" }, `this month, of a ${usd(s.monthly_limit_usd)} limit`), meter(c.spent_month_usd, s.monthly_limit_usd))),
+    c.daily_usd.length ? h("div", { class: "bars", title: "Daily spend, last 31 days" },
+      c.daily_usd.map(d => h("div", { class: "bar", style: `height:${Math.max(2, (d.cost_usd / maxDay) * 48)}px`, title: `${d.day}: ${usd(d.cost_usd)}` }))) : null,
+    h("div", { class: "row" },
+      h("label", null, "Daily limit (USD)", daily), h("label", null, "Monthly limit (USD)", monthly),
+      h("button", { class: "btn primary", onclick: async () => {
+        try {
+          await send("PATCH", "/admin/cloud", { daily_limit_usd: +daily.value, monthly_limit_usd: +monthly.value });
+          flash(note, "Saved"); viewAdmin();
+        } catch (err) { flash(note, err.message, false); }
+      } }, "Save limits"), note),
+    c.this_month_by_operation.length ? h("table", { class: "grid" },
+      h("thead", null, h("tr", null, ["Operation", "Model", "Requests", "Input tokens", "Output tokens", "Cost"].map(t => h("th", null, t)))),
+      h("tbody", null, c.this_month_by_operation.map(r => h("tr", null,
+        h("td", null, SPEND_LABELS[r.operation] || (OPS.find(o => o[0] === r.operation) || [0, r.operation])[1]), h("td", null, r.model),
+        h("td", { class: "n" }, num(r.requests)), h("td", { class: "n" }, num(r.input_tokens)),
+        h("td", { class: "n" }, num(r.output_tokens)), h("td", { class: "n" }, usd(r.cost_usd)))))) :
+      h("p", { class: "muted" }, "No cloud requests this month."));
+}
+
+function modelSelect(value, list, defaultLabel) {
+  const options = [["", defaultLabel], ...list.map(m => [m, m])];
+  if (value && !list.includes(value)) options.push([value, value]);
+  return h("select", null, options.map(([v, label]) => h("option", { value: v, selected: v === (value || "") }, label)));
+}
+
+function modelsCard(config, status, cloudEp, cloudList) {
+  const rows = OPS.map(([name, label, usesAI]) => {
+    const s = config[name], st = status.enrichers[name] || {};
+    const enabled = h("input", { type: "checkbox", checked: s.enabled });
+    const local = usesAI ? h("input", { type: "text", value: s.model, size: 14, title: usesAI === "cloud" ? "Cloud model used for this step" : "Local (Ollama) model" }) : null;
+    const cloudSel = usesAI === true ? modelSelect(s.cloud_model, cloudList, `Endpoint default (${cloudEp ? cloudEp.model : "none"})`) : null;
+    const note = h("span", { class: "save-note" });
+    const progress = `${num(st.done)} done` + (st.pending ? ` · ${num(st.pending)} to do` : "") + (st.failed ? ` · ${num(st.failed)} failed` : "");
+    return h("tr", null,
+      h("td", null, h("div", { class: "op" }, label), h("div", { class: "muted small" }, progress)),
+      h("td", { class: "c" }, enabled),
+      h("td", null, local || h("span", { class: "muted" }, s.model || "built in")),
+      h("td", null, cloudSel || h("span", { class: "muted" }, usesAI === "cloud" ? `cloud only (endpoint ${s.endpoint}); the model is on the left` : "local only")),
+      h("td", null, h("button", { class: "btn small", onclick: async () => {
+        const changes = { enabled: enabled.checked };
+        if (local && local.value.trim() !== s.model) {
+          if (!confirm(`Changing the local model redoes every ${label.toLowerCase()} result. Continue?`)) return;
+          changes.model = local.value.trim();
+        }
+        if (cloudSel) changes.cloud_model = cloudSel.value;
+        try { await send("PATCH", `/admin/config/enrichers/${name}`, changes); flash(note, "Saved"); }
+        catch (err) { flash(note, err.message, false); }
+      } }, "Save"), note));
+  });
+  return card("Models by operation",
+    "Local model: an Ollama model name, run on your PC's GPU agent or on the NAS. Cloud model: used when a request falls through to the cloud endpoint. Changing the cloud model doesn't redo existing results.",
+    h("table", { class: "grid" },
+      h("thead", null, h("tr", null, ["Operation", "On", "Local model", "Cloud model", ""].map(t => h("th", null, t)))),
+      h("tbody", null, rows)));
+}
+
+// Settings › AI models: what Focus, Ask and PR reviews send to a model, with their models and switches in one place
+async function hubAiCard(endpoints, cloudList) {
+  let s;
+  try { s = (await api(`${HUB}/admin`)).settings; } catch (err) { return card("AI in Focus, Ask and reviews", "", h("div", { class: "error" }, err.message)); }
+  const note = h("span", { class: "save-note" });
+  const listId = "hub-model-list";
+  const models = h("datalist", { id: listId }, [...new Set([...cloudList, s.planner_model, s.review_model, s.ask_model].filter(Boolean))].map(m => h("option", { value: m })));
+  const modelInput = v => h("input", { value: v, size: 22, list: listId });
+  const planner = modelInput(s.planner_model), review = modelInput(s.review_model), ask = modelInput(s.ask_model);
+  const steps = h("input", { type: "number", min: 1, max: 20, value: s.ask_max_steps, style: "width:4em" });
+  const assess = h("input", { type: "checkbox", checked: !!s.priority_ai });
+  const summ = h("input", { type: "checkbox", checked: s.priority_summary !== false });
+  const endpoint = h("select", null, [...new Set([s.review_endpoint, ...endpoints.map(e => e.name)])].map(n => h("option", { value: n, selected: n === s.review_endpoint }, n)));
+  const watched = (s.report_watch || []).length;
+  const row = (what, detail, model, on, cost) => h("tr", null,
+    h("td", null, h("div", { class: "op" }, what), h("div", { class: "muted small" }, detail)),
+    h("td", { class: "c" }, on || h("span", { class: "muted small" }, "always")), h("td", null, model), h("td", { class: "muted small" }, cost));
+  const same = () => h("span", { class: "muted small" }, "quick-task model ↑");
+  return card("AI in Focus, Ask and reviews",
+    "Everything outside search enrichment that sends text to a model. These go to the endpoint below (cloud: metered, counted in Spending), and each result is cached so the same text isn't sent twice. Changing a model affects new work only.",
+    models,
+    h("table", { class: "grid" },
+      h("thead", null, h("tr", null, ["What", "On", "Model", "Cost"].map(t => h("th", null, t)))),
+      h("tbody", null,
+        row("Quick tasks (one model for all of these)", "Focus summaries, the AI assessment and automated reports below; planning a PR review and spotting duplicate comments; Ask's fallback when its own model returns nothing.", planner, null, "cheapest; most calls"),
+        row("Focus: summary when you open a chat or email", "What they want from you and by when. Made once per message.", same(), summ, "one small call per message you open"),
+        row("Focus: AI assessment of urgency and importance", "Rates open items 1-5 for urgency and importance, replacing the urgent-wording rule. Up to 25 items per call, at most every 10 minutes.", same(), assess, "a call every 10 minutes while Focus has unrated items"),
+        row("Focus: automated reports", watched ? `Reads each watched report (${s.report_watch.join(", ")}) once into its status and numbers. Which reports, and the change thresholds: Focus › How priority is decided.` : "No reports are watched (Focus › How priority is decided).", same(),
+          h("span", { class: "muted small" }, watched ? `${watched} watched` : "none watched"), "one call per report"),
+        row("Ask", "The agent that searches your notes, chats and code to answer a question.", h("span", null, ask, h("label", { class: "inline muted small" }, " steps ", steps)), null, "several calls per question"),
+        row("PR reviews", "The review itself, checking each finding, and judging replies to your comments.", review, null, "the largest calls; per review")),
+    ),
+    h("div", { class: "row" }, h("label", null, "Endpoint for all of these", endpoint),
+      h("button", { class: "btn primary small", onclick: async () => {
+        try {
+          await send("PATCH", `${HUB}/admin/settings`, { planner_model: planner.value.trim(), review_model: review.value.trim(), ask_model: ask.value.trim(),
+            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, review_endpoint: endpoint.value });
+          flash(note, "Saved"); lastListKey = null;
+        } catch (err) { flash(note, err.message, false); }
+      } }, "Save"), note));
+}
+
+function endpointsCard(endpoints, cloudList) {
+  const items = endpoints.map((e, i) => {
+    const health = e.healthy ? h("span", { class: "badge okb" }, "available")
+      : e.healthy === null ? h("span", { class: "badge" }, "not checked yet") : h("span", { class: "badge warn" }, "unavailable");
+    const lines = [];
+    if (e.type === "agent") {
+      const agents = Object.entries(e.agents || {});
+      lines.push(agents.length ? "Agents: " + agents.map(([n, s]) => `${n} (seen ${s}s ago)`).join(", ") : "No agent has checked in.");
+      lines.push(`${num(e.completed_jobs)} jobs done since the enricher started`);
+    } else if (e.type === "ollama") {
+      lines.push(`${e.url} · ${e.num_thread || "default"} threads · ${num(e.requests)} requests since start`);
+    } else {
+      lines.push(`${e.base_url || "Claude API"} · ${num(e.requests)} requests since start`);
+    }
+    if (e.last_error && !e.healthy) lines.push(`Reason: ${e.last_error}`);
+    const body = [h("div", { class: "ep-head" }, h("b", null, `${i + 1}. ${e.name}`), h("span", { class: "muted" }, ` ${e.type}`), " ", health),
+      ...lines.map(l => h("div", { class: "muted small" }, l))];
+    if (e.type === "openai" || e.type === "anthropic") {
+      const sel = modelSelect(e.model, cloudList, e.model);
+      const effort = h("select", null, ["", "none", "low", "medium", "high"].map(v =>
+        h("option", { value: v, selected: v === (e.reasoning_effort || "") }, v || "provider default")));
+      const key = h("input", { type: "password", placeholder: e.api_key_set ? "Key is set; paste a new one to replace it" : "Paste API key",
+        autocomplete: "off", spellcheck: "false" });
+      const note = h("span", { class: "save-note" });
+      body.push(h("div", { class: "row" },
+        h("label", null, "Default model", sel), e.type === "openai" ? h("label", null, "Thinking", effort) : null,
+        h("button", { class: "btn small", onclick: async () => {
+          const changes = { model: sel.value || e.model };
+          if (e.type === "openai") changes.reasoning_effort = effort.value;
+          try { await send("PATCH", `/admin/config/endpoints/${encodeURIComponent(e.name)}`, changes); flash(note, "Saved"); }
+          catch (err) { flash(note, err.message, false); }
+        } }, "Save model"), note));
+      const keyNote = h("span", { class: "save-note" });
+      body.push(h("div", { class: "row" },
+        h("label", { class: "grow" }, `API key ${e.api_key_set ? "(set)" : "(not set)"}`, key),
+        h("button", { class: "btn small", onclick: async () => {
+          const v = key.value.trim();
+          if (v.length < 20) return flash(keyNote, "That doesn't look like a key", false);
+          try {
+            await send("PATCH", `/admin/config/endpoints/${encodeURIComponent(e.name)}`, { api_key: v });
+            key.value = ""; flash(keyNote, `Saved key ending …${v.slice(-4)}`); setTimeout(viewAdmin, 800);
+          } catch (err) { flash(keyNote, err.message, false); }
+        } }, e.api_key_set ? "Replace key" : "Save key"), keyNote),
+        h("div", { class: "muted small" }, "Keys are stored on the NAS and never shown again."));
+    }
+    return h("div", { class: "ep" }, body);
+  });
+  return card("AI endpoints, in priority order",
+    "Each request goes to the first available endpoint: your PC's GPU while its agent checks in, then the NAS, then the cloud.",
+    ...items);
+}
+
+function pricesCard(cloud, cloudEp, cloudList) {
+  const prices = cloud.settings.prices;
+  const names = [...new Set([...Object.keys(prices), ...(cloudEp ? [cloudEp.model] : [])])].sort();
+  const inputs = {};
+  const rows = names.map(m => {
+    const pair = prices[m] || ["", ""];
+    inputs[m] = [h("input", { type: "number", min: 0, step: "0.01", value: pair[0] }), h("input", { type: "number", min: 0, step: "0.01", value: pair[1] })];
+    return h("tr", null, h("td", null, m, prices[m] ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price")),
+      h("td", null, inputs[m][0]), h("td", null, inputs[m][1]));
+  });
+  const addSel = modelSelect("", cloudList.filter(m => !names.includes(m)), "Add a model…");
+  const note = h("span", { class: "save-note" });
+  return card("Prices (USD per million tokens)",
+    "Used only to estimate spend and apply the limits. Check Google's pricing page (ai.google.dev/gemini-api/docs/pricing); thinking tokens count as output. A model without a price is counted at $2 / $12, so it reaches the limits early.",
+    h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Input", "Output"].map(t => h("th", null, t)))), h("tbody", null, rows)),
+    h("div", { class: "row" }, addSel,
+      h("button", { class: "btn primary", onclick: async () => {
+        const body = {};
+        for (const [m, pair] of Object.entries(inputs)) if (pair[0].value !== "" && pair[1].value !== "") body[m] = [+pair[0].value, +pair[1].value];
+        if (addSel.value) body[addSel.value] = [0, 0];
+        try { await send("PATCH", "/admin/cloud", { prices: body }); flash(note, "Saved"); viewAdmin(); }
+        catch (err) { flash(note, err.message, false); }
+      } }, "Save prices"), note));
+}
+
+// ---------------------------------------------------------------- notes (beta): the new note store
+
+const DAILY_BODY = "## Meetings\n\n\n## To-dos\n- [ ] \n\n## Notes\n\n";
+
+// Small Markdown renderer for the preview. Builds DOM nodes only (no HTML strings), like the rest of the UI.
+function mdInline(text, noteId) {
+  const out = [];
+  const re = /(!\[([^\]]*)\]\(([^)\s]+)\))|(\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))|(\*\*([^*]+)\*\*)|(`([^`]+)`)|(\*([^*\s][^*]*)\*)/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(...inline(text.slice(last, m.index)));
+    if (m[1]) {
+      const src = /^https?:\/\//.test(m[3]) ? m[3] : `${API}${HUB}/notes/${encodeURIComponent(noteId)}/${m[3].replace(/^\.?\//, "")}`;
+      out.push(h("img", { class: "note-img", src, alt: m[2], loading: "lazy", onclick: () => lightbox(src) }));
+    } else if (m[4]) out.push(h("a", { href: m[6], target: "_blank", rel: "noopener noreferrer" }, m[5]));
+    else if (m[7]) out.push(h("strong", null, m[8]));
+    else if (m[9]) out.push(h("code", null, m[10]));
+    else if (m[11]) out.push(h("em", null, m[12]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(...inline(text.slice(last)));
+  return out;
+}
+
+function renderMarkdown(md, noteId, onToggle) {
+  const out = [];
+  const lines = md.split("\n");
+  let list = null, code = null;
+  const flush = () => { if (list) { out.push(list); list = null; } };
+  lines.forEach((line, i) => {
+    if (code) {
+      if (/^```/.test(line)) { out.push(h("pre", { class: "md-code" }, code.join("\n"))); code = null; }
+      else code.push(line);
+      return;
+    }
+    if (/^```/.test(line)) { flush(); code = []; return; }
+    let m;
+    if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flush(); out.push(h("h" + Math.min(4, m[1].length + 1), { class: "md-h" }, mdInline(m[2], noteId))); return; }
+    if ((m = line.match(/^\s*[-*+]\s+\[([ xX])\]\s?(.*)$/))) {
+      flush();
+      const done = m[1].toLowerCase() === "x";
+      out.push(h("div", { class: "check" + (done ? " done" : "") },
+        h("button", { class: "box clickable", type: "button", title: done ? "Mark as not done" : "Mark as done",
+          onclick: () => onToggle && onToggle(i) }, done ? "✓" : ""),
+        h("span", { class: "text" }, mdInline(m[2], noteId))));
+      return;
+    }
+    if ((m = line.match(/^\s*([-*+]|\d+\.)\s+(.*)$/))) {
+      const ordered = /\d/.test(m[1]);
+      if (!list || list.tagName !== (ordered ? "OL" : "UL")) { flush(); list = h(ordered ? "ol" : "ul"); }
+      list.append(h("li", null, mdInline(m[2], noteId)));
+      return;
+    }
+    if (/^\s*(---|\*\*\*)\s*$/.test(line)) { flush(); out.push(h("hr")); return; }
+    if ((m = line.match(/^>\s?(.*)$/))) { flush(); out.push(h("blockquote", null, mdInline(m[1], noteId))); return; }
+    if (!line.trim()) { flush(); return; }
+    flush();
+    out.push(h("p", null, mdInline(line, noteId)));
+  });
+  if (code) out.push(h("pre", { class: "md-code" }, code.join("\n")));
+  flush();
+  return out;
+}
+
+let notesCache = null;
+
+async function viewNotes(params) {
+  const id = params.get("id");
+  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
+  listPane.replaceChildren(root);
+  const side = h("aside", { class: "notes-side" });
+  const main = h("section", { class: "notes-main" });
+  root.append(side, main);
+  await drawNoteList(side, id);
+  if (id) await openEditor(main, id);
+  else main.replaceChildren(h("div", { class: "empty" }, "Choose a note, or start a new one."));
+}
+
+async function drawNoteList(side, currentId) {
+  loading(side);
+  let r;
+  try { r = await api(`${HUB}/notes`); } catch (err) { return failed(side, err); }
+  notesCache = r.notes;
+  const filter = h("input", { type: "search", placeholder: "Filter notes…", "aria-label": "Filter notes" });
+  const list = h("ul", { class: "note-list" });
+  const draw = () => {
+    const f = filter.value.toLowerCase();
+    list.replaceChildren(...r.notes.filter(n => (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f)).map(n =>
+      h("li", { class: "note-item" + (n.id === currentId ? " selected" : ""), tabindex: 0,
+        onclick: () => go("notes", { id: n.id }), onkeydown: e => { if (e.key === "Enter") go("notes", { id: n.id }); } },
+        h("div", { class: "card-title" }, n.title || "(untitled)"),
+        h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)),
+          n.notebook ? h("span", null, n.notebook) : null),
+        n.preview ? h("div", { class: "muted small" }, n.preview) : null)));
+    if (!r.notes.length) list.replaceChildren(h("li", { class: "muted small", style: "padding:10px" }, "No notes yet."));
+  };
+  filter.addEventListener("input", draw);
+  draw();
+  side.replaceChildren(
+    h("div", { class: "beta" }, h("b", null, "Beta. "),
+      r.indexed ? "These notes are included in search." : "Notes here are saved on the NAS (Markdown files with history) but not searched yet. Turn that on in Admin when you're ready."),
+    h("div", { class: "row-btns" },
+      h("button", { class: "btn primary small", onclick: () => newNote({ title: "", body: "" }) }, "New note"),
+      h("button", { class: "btn small", onclick: () => {
+        const d = new Date();
+        newNote({ title: `Daily ${d.getMonth() + 1}/${d.getDate()}/${String(d.getFullYear()).slice(2)}`, notebook: "Daily Notes", body: DAILY_BODY });
+      } }, "New daily note")),
+    filter, list);
+}
+
+async function newNote(data) {
+  try {
+    const n = await send("POST", `${HUB}/notes`, data);
+    go("notes", { id: n.id });
+  } catch (err) { alert(err.message); }
+}
+
+async function openEditor(main, id) {
+  loading(main);
+  let n;
+  try { n = await api(`${HUB}/notes/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
+  let base = n.modified, dirty = false, timer = null, saving = false;
+  const title = h("input", { class: "ed-title", value: n.title, placeholder: "Title" });
+  const notebook = h("input", { value: n.notebook, placeholder: "Notebook", list: "nb-list" });
+  const tags = h("input", { value: n.tags.join(", "), placeholder: "Tags, comma separated" });
+  const body = h("textarea", { class: "ed-body", spellcheck: "true", placeholder: "Write in Markdown: # heading, - list, - [ ] to-do, **bold**, paste images…" });
+  body.value = n.body;
+  const status = h("span", { class: "muted small" }, `Saved ${fmtTime(n.modified * 1000)}`);
+  const preview = h("div", { class: "note-body md-preview" });
+  const fileInput = h("input", { type: "file", accept: "image/*,.pdf,.txt,.md,.docx,.xlsx,.pptx", hidden: true });
+  let mode = window.innerWidth > 1100 ? "split" : "edit";
+  const panes = h("div", { class: "ed-panes" });
+
+  const draw = () => {
+    preview.replaceChildren(...renderMarkdown(body.value, id, toggleLine));
+    panes.className = "ed-panes " + mode;
+    modeBtns.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.mode === mode));
+  };
+  const toggleLine = i => {
+    const lines = body.value.split("\n");
+    lines[i] = lines[i].replace(/\[([ xX])\]/, (_m, c) => (c.trim() ? "[ ]" : "[x]"));
+    body.value = lines.join("\n");
+    changed();
+  };
+  const changed = () => { dirty = true; status.textContent = "Editing…"; draw(); clearTimeout(timer); timer = setTimeout(save, 1500); };
+  async function save() {
+    if (!dirty || saving) return;
+    saving = true; dirty = false; status.textContent = "Saving…";
+    try {
+      const r = await send("PUT", `${HUB}/notes/${encodeURIComponent(id)}`, {
+        title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
+        body: body.value, base_modified: base });
+      base = r.modified;
+      status.textContent = `Saved ${fmtTime(r.modified * 1000)}`;
+      status.className = "muted small";
+    } catch (err) {
+      dirty = true;
+      status.textContent = err.message;
+      status.className = "save-note bad";
+    } finally { saving = false; if (dirty && status.className !== "save-note bad") { clearTimeout(timer); timer = setTimeout(save, 1500); } }
+  }
+  const insert = (before, after = "", placeholder = "") => {
+    const s0 = body.selectionStart, s1 = body.selectionEnd;
+    const sel = body.value.slice(s0, s1) || placeholder;
+    body.setRangeText(before + sel + after, s0, s1, "end");
+    body.focus(); changed();
+  };
+  const lineStart = prefix => {
+    const s0 = body.selectionStart;
+    const start = body.value.lastIndexOf("\n", s0 - 1) + 1;
+    body.setRangeText(prefix, start, start, "end");
+    body.focus(); changed();
+  };
+  async function upload(file) {
+    status.textContent = `Uploading ${file.name}…`;
+    try {
+      const res = await fetch(`${API}${HUB}/notes/${encodeURIComponent(id)}/files?name=${encodeURIComponent(file.name.replace(/[^\w.\- ]+/g, "_") || "pasted.png")}`,
+        { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "upload failed");
+      const link = `files/${encodeURIComponent(data.name)}`;
+      insert(file.type.startsWith("image/") ? `![${data.name}](${link})` : `[${data.name}](${link})`);
+    } catch (err) { status.textContent = err.message; status.className = "save-note bad"; }
+  }
+  body.addEventListener("input", changed);
+  [title, notebook, tags].forEach(el => el.addEventListener("input", changed));
+  body.addEventListener("paste", e => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (files.length) { e.preventDefault(); files.forEach(upload); }
+  });
+  body.addEventListener("drop", e => {
+    const files = [...(e.dataTransfer?.files || [])];
+    if (files.length) { e.preventDefault(); files.forEach(upload); }
+  });
+  body.addEventListener("keydown", e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); clearTimeout(timer); save(); }
+    if (e.key === "Enter") {
+      // continue lists and checklists on Enter
+      const s0 = body.selectionStart;
+      const start = body.value.lastIndexOf("\n", s0 - 1) + 1;
+      const line = body.value.slice(start, s0);
+      const m = line.match(/^(\s*)([-*+] \[[ xX]\] |[-*+] |\d+\. )/);
+      if (m) {
+        e.preventDefault();
+        if (line.trim() === m[2].trim()) { body.setRangeText("", start, s0, "end"); changed(); return; }
+        body.setRangeText("\n" + m[1] + m[2].replace(/\[[xX]\]/, "[ ]").replace(/^\d+/, d => String(+d + 1)), s0, s0, "end");
+        changed();
+      }
+    }
+  });
+  fileInput.addEventListener("change", () => { [...fileInput.files].forEach(upload); fileInput.value = ""; });
+  window.onbeforeunload = () => (dirty ? "You have unsaved changes." : undefined);
+
+  const modeBtns = h("div", { class: "seg" }, [["edit", "Write"], ["split", "Both"], ["preview", "Preview"]].map(([m, label]) =>
+    h("button", { type: "button", "data-mode": m, onclick: () => { mode = m; draw(); } }, label)));
+  const tool = (label, title, fn) => h("button", { class: "btn small tool", type: "button", title, onclick: fn }, label);
+  const toolbar = h("div", { class: "ed-toolbar" },
+    tool("H", "Heading", () => lineStart("## ")),
+    tool("B", "Bold", () => insert("**", "**", "bold")),
+    tool("☐", "To-do", () => lineStart("- [ ] ")),
+    tool("•", "Bullet", () => lineStart("- ")),
+    tool("🔗", "Link", () => insert("[", "](https://)", "text")),
+    tool("🖼", "Image or file", () => fileInput.click()),
+    h("span", { class: "grow" }), modeBtns);
+  panes.append(body, preview);
+  main.replaceChildren(
+    h("div", { class: "ed-head" },
+      h("button", { class: "btn small back", onclick: () => go("notes", {}) }, "‹ Notes"),
+      title,
+      h("div", { class: "ed-meta" }, notebook, tags, status,
+        h("button", { class: "btn small", onclick: () => showHistory(main, id, body, changed) }, "History"),
+        h("button", { class: "btn small", onclick: async () => {
+          if (!confirm("Move this note to the trash? (It stays in the notes folder's .trash.)")) return;
+          try { dirty = false; await send("DELETE", `${HUB}/notes/${encodeURIComponent(id)}`); go("notes", {}); }
+          catch (err) { alert(err.message); }
+        } }, "Delete"))),
+    h("datalist", { id: "nb-list" }, [...new Set((notesCache || []).map(x => x.notebook).filter(Boolean))].map(v => h("option", { value: v }))),
+    toolbar, fileInput, panes);
+  draw();
+  if (!n.body && !n.title) title.focus(); else body.focus();
+}
+
+async function showHistory(main, id, body, changed) {
+  let r;
+  try { r = await api(`${HUB}/notes/${encodeURIComponent(id)}/history`); } catch (err) { return alert(err.message); }
+  const box = h("div", { class: "lightbox history", onclick: e => { if (e.target === box) box.remove(); } });
+  const view = h("div", { class: "note-body md-preview" }, h("p", { class: "muted" }, r.versions.length ? "Choose a version." : "No earlier versions yet."));
+  const list = h("ul", { class: "note-list" }, r.versions.map(v => h("li", { class: "note-item", onclick: async () => {
+    const ver = await api(`${HUB}/notes/${encodeURIComponent(id)}/history/${v.version}`);
+    view.replaceChildren(h("div", { class: "row-btns" },
+      h("button", { class: "btn primary small", onclick: () => { body.value = ver.body; changed(); box.remove(); } }, "Restore this version")),
+      ...renderMarkdown(ver.body, id));
+  } }, fmtDateTime(v.saved))));
+  box.append(h("div", { class: "history-panel" }, h("div", { class: "history-cols" }, list, view)));
+  document.body.append(box);
+}
+
+// ---------------------------------------------------------------- admin: sources and connectors (hub)
+
+function ago(ts) {
+  if (!ts) return "never";
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 90) return `${Math.round(s)}s ago`;
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 172800) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+async function sourcesCard() {
+  let hub;
+  try { hub = await api(`${HUB}/admin`); }
+  catch (err) { return card("Sources and connectors", null, h("div", { class: "error" }, err.message)); }
+  const s = hub.settings;
+  const note = h("span", { class: "save-note" });
+  const toggleNotes = h("input", { type: "checkbox", checked: s.index_notes, onchange: async e => {
+    try { await send("PATCH", `${HUB}/admin/settings`, { index_notes: e.target.checked }); flash(note, "Saved"); }
+    catch (err) { flash(note, err.message, false); e.target.checked = !e.target.checked; }
+  } });
+  const editor = h("div");
+  let repos = [];
+  try { repos = (await api(`${HUB}/admin/repos`)).repos; } catch { /* shown per connector as none */ }
+  const rows = hub.connectors.map(c => connectorRow(c, hub, editor, s, repos));
+  // repositories whose connector was deleted
+  const names = new Set(hub.connectors.map(c => c.name));
+  const orphans = repos.filter(r => !names.has(r.connector));
+  const collectors = hub.collectors.length
+    ? hub.collectors.map(c => h("div", { class: "muted small" }, `${c.name}: last checked in ${ago(c.last_seen)} · ${c.platform || "unknown system"}`))
+    : [h("div", { class: "muted small" }, "No collector has checked in yet.")];
+  return card("Sources and connectors",
+    "Connectors pull email, calendar, Teams chats, meeting transcripts, Confluence pages and Azure DevOps items into search. Each runs on a collector: \"nas\" (the container on the NAS) or another computer such as your work PC. Sign-in prompts appear here.",
+    h("div", { class: "row" }, h("label", { class: "inline" }, toggleNotes, " Search the new notes (beta Notes tab)"), note),
+    h("h3", { class: "sub-h" }, "Collectors"), ...collectors,
+    collectorSetup(hub),
+    h("h3", { class: "sub-h" }, "Connectors"),
+    rows.length ? h("div", { class: "conn-list" }, rows) : h("p", { class: "muted" }, "No connectors yet."),
+    orphans.length ? h("details", { class: "conn-repos" }, h("summary", null, `Repositories from removed connectors (${num(orphans.length)})`),
+      reposPanel(orphans, repos)) : null,
+    h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => connectorForm(editor, hub, null) }, "Add a connector")),
+    editor,
+    h("h3", { class: "sub-h" }, "Recently received"), await recentItems());
+}
+
+function connectorRow(c, hub, editor, settings, repos = []) {
+  const push = hub.types[c.type] && hub.types[c.type].push;
+  const rc = SOURCE_CONTROL.has(c.type) ? (c.repos || { found: 0, chosen: 0 }) : null;
+  const choose = rc && rc.found && !rc.chosen;
+  const state = choose ? h("span", { class: "badge meaning" }, "choose repositories") : push ? h("span", { class: "badge" + (c.items ? " okb" : "") }, c.items ? "receiving" : "nothing received yet") : c.ok === 1 ? h("span", { class: "badge okb" }, "ok") : c.ok === 0 ? h("span", { class: "badge warn" }, "error")
+    : c.auth_prompt ? h("span", { class: "badge meaning" }, "sign-in needed") : h("span", { class: "badge" }, c.last_run ? "waiting" : "not run yet");
+  const searched = settings.index_connectors[c.name] !== false;
+  const note = h("span", { class: "save-note" });
+  const prompt = c.auth_prompt ? h("div", { class: "alert info" },
+    h("div", null, h("b", null, "Sign-in needed. "), c.auth_prompt.message || ""),
+    c.auth_prompt.url ? h("div", null, h("a", { href: c.auth_prompt.url, target: "_blank", rel: "noopener noreferrer" }, "Open the sign-in page"),
+      c.auth_prompt.code ? [" and enter ", h("code", { class: "code" }, c.auth_prompt.code)] : "") : null) : null;
+  return h("div", { class: "ep" },
+    h("div", { class: "ep-head" }, h("b", null, c.name), h("span", { class: "muted" }, push ? " pushed by an agent or script" : ` ${c.type} · runs on ${c.runs_on} · every ${c.interval_minutes} min`), " ", state,
+      c.enabled ? "" : h("span", { class: "badge" }, "off")),
+    h("div", { class: "muted small" }, push ? `${num(c.items)} items · last received ${ago(c.last_received)}`
+      : `${num(c.items)} items · last run ${ago(c.last_run)}${c.message ? " · " + c.message : ""}`),
+    prompt,
+    rc ? (!rc.found
+      ? h("div", { class: "muted small" }, c.last_run ? "No repositories found yet. Check the token's access and the org or project settings." : "Its repositories appear here after its first run.")
+      : h("details", { class: "conn-repos", open: !!choose },
+          h("summary", null, choose ? h("b", null, `Repositories: ${num(rc.found)} found, none chosen yet`) : `Repositories · ${num(rc.chosen)} of ${num(rc.found)} collected`),
+          choose ? h("div", { class: "alert info" }, "Nothing is collected from them until you tick the ones you want.") : null,
+          reposPanel(repos.filter(r => r.connector === c.name), repos))) : null,
+    h("div", { class: "row" },
+      h("label", { class: "inline" }, h("input", { type: "checkbox", checked: searched, onchange: async e => {
+        try { await send("PATCH", `${HUB}/admin/settings`, { index_connectors: { [c.name]: e.target.checked } }); flash(note, "Saved"); }
+        catch (err) { flash(note, err.message, false); }
+      } }), " Searched"),
+      h("button", { class: "btn small", onclick: () => connectorForm(editor, hub, c) }, push ? "Edit · agent prompt" : "Edit"),
+      !push && c.enabled ? h("button", { class: "btn small", title: "Run it at the collector's next check-in (within a minute) instead of waiting for its schedule", onclick: async e => {
+        const btn = e.target;
+        try {
+          await send("POST", `${HUB}/admin/connectors/${encodeURIComponent(c.name)}/run`, {});
+          btn.disabled = true; btn.textContent = "Run requested…";
+          flash(note, `Runs when ${c.runs_on} next checks in (within a minute)`);
+          waitForRun(c.name, btn);
+        } catch (err) { flash(note, err.message, false); }
+      } }, c.run_requested ? "Run requested…" : "Run now") : null,
+      h("button", { class: "btn small", onclick: async () => {
+        if (!confirm(`Remove all ${num(c.items)} items from ${c.name}? They come back on its next full run.`)) return;
+        try { await send("POST", `${HUB}/admin/connectors/${c.name}/purge`); viewAdmin(); } catch (err) { flash(note, err.message, false); }
+      } }, "Remove items"),
+      h("button", { class: "btn small", onclick: async () => {
+        if (!confirm(`Delete connector ${c.name} and its items?`)) return;
+        try { await send("DELETE", `${HUB}/admin/connectors/${c.name}?purge=1`); viewAdmin(); } catch (err) { flash(note, err.message, false); }
+      } }, "Delete"), note));
+}
+
+function collectorSetup(hub) {
+  const out = h("div", { class: "muted small" });
+  const show = h("button", { class: "btn small", onclick: async () => {
+    try {
+      const t = await api(`${HUB}/admin/ingest-token`);
+      out.replaceChildren(
+        h("div", null, "1. On the computer, save this token in a file such as ", h("code", null, "%USERPROFILE%\\.notesearch\\token"), ":"),
+        h("pre", { class: "md-code" }, t.token || "(ingestion is off: set INGEST_TOKEN on the NAS)"),
+        h("div", null, "2. Download the collector (button above), unzip it, and run run-collector.cmd. Or from a copy of this project (Python 3.10 or later; nothing to install), run:"),
+        h("pre", { class: "md-code" }, `py -m notesearch.collect --hub ${location.protocol}//${location.hostname}:8767 --name work-pc --token-file %USERPROFILE%\\.notesearch\\token`),
+        h("div", null, "3. Add connectors here with \"runs on\" set to work-pc. See notesearch/collect/README.md for running it at sign-in."));
+    } catch (err) { out.textContent = err.message; }
+  } }, "Set up a collector on another computer");
+  const zip = h("a", { class: "btn small", href: `${API}/collector.zip`, download: "notesearch-collector.zip",
+    title: "Only the collector (Python standard library) and a start script for this NAS" }, "Download the collector");
+  return h("div", { class: "row" }, zip, show, out);
+}
+
+const SOURCE_CONTROL = new Set(["github", "azure_devops"]);
+
+// after "Run now": check every 10 seconds, and redraw the Admin page once the run has reported (up to 5 minutes)
+function waitForRun(name, btn, tries = 0) {
+  setTimeout(async () => {
+    if (!document.body.contains(btn) || route().view !== "admin") return;
+    try {
+      const c = (await api(`${HUB}/admin`)).connectors.find(x => x.name === name);
+      if (c && !c.run_requested) return viewAdmin();
+    } catch { /* try again */ }
+    if (tries < 30) waitForRun(name, btn, tries + 1);
+    else btn.textContent = "Still waiting: is the collector running?";
+  }, 10000);
+}
+
+function connectorForm(editor, hub, existing) {
+  const types = hub.types;
+  const typeSel = h("select", { disabled: !!existing }, Object.entries(types).map(([k, v]) =>
+    h("option", { value: k, selected: existing ? existing.type === k : k === "graph" }, `${k}: ${v.label}`)));
+  const name = h("input", { value: existing ? existing.name : "", placeholder: "e.g. work-m365", disabled: !!existing });
+  const runsOn = h("input", { value: existing ? existing.runs_on : "work-pc", list: "collector-list" });
+  const interval = h("input", { type: "number", min: 1, max: 1440, value: existing ? existing.interval_minutes : 15 });
+  const enabled = h("input", { type: "checkbox", checked: existing ? existing.enabled : true });
+  const fields = h("div", { class: "conn-fields" });
+  const note = h("span", { class: "save-note" });
+  let inputs = {}, secretInputs = {};
+  const runFields = [h("label", null, "Runs on (collector)", runsOn), h("label", null, "Every (minutes)", interval),
+    h("label", { class: "inline" }, enabled, " On")];
+  let agents = [], agentId = null, agentHub = "";  // push connectors: the agent that sends to it, whose prompt the form shows
+  const drawFields = () => {
+    const t = types[typeSel.value];
+    const current = existing ? existing.settings : t.settings;
+    inputs = {}; secretInputs = {};
+    runFields.forEach(el => { el.hidden = !!t.push; });
+    if (t.push) {
+      const cname = name.value.trim().toLowerCase().replace(/[\s_]+/g, "-");
+      const who = cname || "<this name>";
+      if (agentId === null) agentId = (agents.find(a => a.connector === cname) || {}).id || "";
+      const agent = agents.find(a => a.id === agentId);
+      const pick = h("select", { onchange: e => {
+        agentId = e.target.value;
+        const a = agents.find(x => x.id === agentId);
+        // a new connector takes the agent's usual name, unless you've typed your own
+        if (a && !existing && (!name.value.trim() || agents.some(x => x.connector === name.value.trim()))) name.value = a.connector;
+        drawFields();
+      } }, h("option", { value: "" }, "My own script (no instructions)"),
+        agents.map(a => h("option", { value: a.id, selected: a.id === agentId }, `${a.title}${a.subtitle ? " — " + a.subtitle : ""}`)));
+      // the prompt names its connector: if you chose another name, the copy uses yours
+      const hubAddr = agentHub || `${location.protocol}//${location.hostname}:8767`;
+      const prompt = !agent ? "" : (cname && cname !== agent.connector ? agent.prompt.split(agent.connector).join(cname) : agent.prompt)
+        .split("{HUB_URL}").join(hubAddr);
+      return fields.replaceChildren(h("p", { class: "muted small" }, t.label),
+        h("label", null, "Sent by", pick),
+        agent ? h("div", { class: "alert info agent-in-form" },
+          h("div", null, inline(agent.intro.split("\n\n")[0])),
+          h("ol", null,
+            h("li", null, existing ? "This connector is saved." : "Save this connector (nothing else to set: it only labels what the agent sends)."),
+            h("li", null, "On your work PC, put the collector token in ", h("code", { class: "code" }, "%USERPROFILE%\\.notesearch\\token"), " and check the agent's Claude connector works (Setup steps below)."),
+            h("li", null, `Paste the prompt into a Claude Code session there. It runs every ${agent.every}.`)),
+          h("div", { class: "row" }, copyBtn(`Copy with /loop ${agent.every}`, `/loop ${agent.every} ${prompt}`, true), copyBtn("Copy prompt only", prompt),
+            h("a", { class: "small", href: "#/admin?section=agents" }, "All agents, or all in one session")),
+          h("details", null, h("summary", null, "Setup steps"), h("div", { class: "agent-text" }, inline(agent.setup.split("{HUB_URL}").join(hubAddr)))),
+          h("details", null, h("summary", null, "Show the prompt"), h("pre", { class: "agent-prompt" }, prompt)))
+        : h("p", { class: "muted small" }, "Nothing runs on a collector and there is nothing to sign in to. Just give it a name and save. ",
+          "Your script sends items to ", h("code", { class: "code" }, `${location.protocol}//${location.hostname}:8767/ingest/v1/items`),
+          " with the collector token and ", h("code", { class: "code" }, `"connector": "${who}"`), "."));
+    }
+    fields.replaceChildren(
+      h("p", { class: "muted small" }, t.label),
+      SOURCE_CONTROL.has(typeSel.value) ? h("div", { class: "alert info" }, h("b", null, "How this works"),
+        h("ol", null,
+          h("li", null, "Save the connector. On its first run it only lists the repositories your token can see."),
+          h("li", null, "They then appear in this connector's ", h("b", null, "Repositories"), " list (not before). Tick the ones to collect."),
+          h("li", null, "From the next run on it collects pull requests", typeSel.value === "github" ? ", issues" : "", " and code from the ticked repositories only. ",
+            typeSel.value === "azure_devops" ? "Work items assigned to or created by you are collected either way, since they belong to projects, not repositories." : ""))) : null,
+      ...Object.entries(t.settings).map(([k, def]) => {
+        const v = current[k] ?? def;
+        let input;
+        if (typeof def === "boolean") input = h("input", { type: "checkbox", checked: v });
+        else if (Array.isArray(def)) input = h("input", { value: v.join(", "), size: 40 });
+        else if (typeof def === "number") input = h("input", { type: "number", value: v });
+        else input = h("input", { value: v, size: 40 });
+        inputs[k] = [input, def];
+        return h("label", { class: typeof def === "boolean" ? "inline" : "" }, typeof def === "boolean" ? [input, " " + k] : [k, input]);
+      }),
+      ...t.secrets.map(k => {
+        const set = existing && existing.secrets_set[k];
+        const input = h("input", { type: "password", placeholder: set ? "set; type to replace" : "not set", autocomplete: "off" });
+        secretInputs[k] = input;
+        return h("label", null, `${k} (secret)`, input);
+      }));
+  };
+  typeSel.addEventListener("change", drawFields);
+  name.addEventListener("change", () => { if (types[typeSel.value].push) drawFields(); });
+  drawFields();
+  api(`${HUB}/admin/agents`).then(r => { agents = r.agents; agentHub = r.hub_url || ""; agentId = null; if (types[typeSel.value].push) drawFields(); }).catch(() => {});
+  editor.replaceChildren(h("div", { class: "conn-form" },
+    h("h3", { class: "sub-h" }, existing ? `Edit ${existing.name}` : "Add a connector"),
+    h("div", { class: "row" }, h("label", null, "Type", typeSel), h("label", null, "Name", name), ...runFields),
+    h("datalist", { id: "collector-list" }, ["nas", "work-pc", ...hub.collectors.map(c => c.name)].filter((v, i, a) => a.indexOf(v) === i).map(v => h("option", { value: v }))),
+    fields,
+    h("div", { class: "row" },
+      h("button", { class: "btn primary", onclick: async () => {
+        const settings = {};
+        for (const [k, [input, def]] of Object.entries(inputs)) {
+          if (typeof def === "boolean") settings[k] = input.checked;
+          else if (Array.isArray(def)) settings[k] = input.value.split(",").map(x => x.trim()).filter(Boolean);
+          else if (typeof def === "number") settings[k] = Number(input.value);
+          else settings[k] = input.value.trim();
+        }
+        const secrets = {};
+        for (const [k, input] of Object.entries(secretInputs)) if (input.value.trim()) secrets[k] = input.value.trim();
+        const cname = name.value.trim().toLowerCase().replace(/[\s_]+/g, "-");
+        if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(cname)) {
+          name.focus();
+          return flash(note, cname ? "Name: use lowercase letters, digits and '-' only, e.g. zoom-agent" : "Give the connector a name, e.g. zoom-agent", false);
+        }
+        name.value = cname;
+        try {
+          await send("PUT", `${HUB}/admin/connectors/${encodeURIComponent(cname)}`, {
+            type: typeSel.value, runs_on: runsOn.value.trim(), interval_minutes: Number(interval.value),
+            enabled: enabled.checked, settings, secrets });
+          viewAdmin();
+        } catch (err) { flash(note, err.message, false); }
+      } }, "Save connector"),
+      h("button", { class: "btn", onclick: () => editor.replaceChildren() }, "Cancel"), note)));
+  editor.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function recentItems() {
+  try {
+    const r = await api(`${HUB}/admin/items`, { limit: 15 });
+    if (!r.items.length) return h("p", { class: "muted" }, "Nothing received yet.");
+    return h("table", { class: "grid" },
+      h("thead", null, h("tr", null, ["When", "Connector", "Kind", "Title", "Size"].map(t => h("th", null, t)))),
+      h("tbody", null, r.items.map(i => h("tr", null,
+        h("td", null, fmtDateTime(i.occurred)),
+        h("td", null, i.connector), h("td", null, kindLabel(i.kind)),
+        h("td", null, i.url ? h("a", { href: i.url, target: "_blank", rel: "noopener noreferrer" }, i.title) : i.title),
+        h("td", { class: "n" }, `${num(i.chars)} chars`)))));
+  } catch (err) { return h("p", { class: "error" }, err.message); }
+}
+
+// ---------------------------------------------------------------- code search
+
+let repoCache = null;
+
+async function viewCode(params) {
+  const q = params.get("q") || "", repo = params.get("repo") || "", path = params.get("path") || "", language = params.get("lang") || "";
+  if (!repoCache) repoCache = await api("/repos").then(r => r.repos).catch(() => []);
+  const input = h("input", { type: "search", name: "q", value: q, placeholder: "Identifiers or text, e.g. TransferService FailOpen", autocomplete: "off", "aria-label": "Search code" });
+  const groups = {};
+  for (const r of repoCache) (groups[r.project || "Other repositories"] ||= []).push(r);
+  const repoSel = h("select", { name: "repo" }, h("option", { value: "" }, "All repositories"),
+    Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([g, rs]) => h("optgroup", { label: g },
+      rs.map(r => h("option", { value: r.key, selected: r.key === repo }, `${r.label}${r.status !== "active" ? ` (${r.status})` : ""} · ${r.full_name}`)))));
+  const form = h("form", { onsubmit: e => { e.preventDefault(); go("code", Object.fromEntries(new FormData(form))); } },
+    h("div", { class: "searchbar" }, input, h("button", { class: "btn primary", type: "submit" }, "Search code")),
+    h("div", { class: "filters" },
+      h("label", null, "Repository", repoSel),
+      h("label", null, "Path contains", h("input", { name: "path", value: path, placeholder: "e.g. src/Payments or .sql" })),
+      h("label", null, "Language", h("input", { name: "lang", value: language, placeholder: "e.g. C#", size: 10 }))));
+  repoSel.addEventListener("change", () => q && form.requestSubmit());
+  const out = h("div");
+  listPane.replaceChildren(h("div", { class: "list-inner" }, form, out));
+  if (!repoCache.length) {
+    out.replaceChildren(h("div", { class: "empty" }, "No repositories are searchable yet. Choose them in Admin › Repositories."));
+    return;
+  }
+  if (!q) {
+    input.focus();
+    out.replaceChildren(h("div", { class: "panel-title" }, "Searchable repositories"),
+      h("ul", { class: "results" }, repoCache.map(r => h("li", { class: "card", onclick: () => { repoSel.value = r.key; input.focus(); } },
+        h("div", { class: "card-title" }, r.label, h("span", { class: "heading" }, ` · ${r.full_name}`)),
+        h("div", { class: "meta" }, r.project ? h("span", null, `${r.project} ${r.version}`.trim()) : null,
+          r.status !== "active" ? h("span", { class: "badge warn" }, r.status) : null,
+          h("span", null, `branch ${r.branch || r.default_branch}`), h("span", null, r.files ? `${num(r.files)} files` : "not indexed yet"),
+          r.aliases.length ? h("span", null, "aka " + r.aliases.join(", ")) : null),
+        r.description || r.source_description ? h("div", { class: "snippet" }, r.description || r.source_description) : null))));
+    return;
+  }
+  loading(out, "Searching code…");
+  try {
+    const r = await api("/code/search", { q, repo, path, language, limit: 30 });
+    if (!r.results.length) return out.replaceChildren(h("div", { class: "empty" }, "No files matched. Each term must appear in the file (3+ characters)."));
+    const words = q.toLowerCase().match(/"[^"]+"|\S+/g).map(w => w.replace(/"/g, "")).filter(w => w.length > 1);
+    out.replaceChildren(h("div", { class: "summary-line" }, `${r.total} file${r.total === 1 ? "" : "s"}, best first`),
+      h("ul", { class: "results" }, r.results.map(f => h("li", { class: "card code-card" },
+        h("div", { class: "card-title" }, h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(f.repo, f.path, f.snippets[0]?.line, words); } }, f.path)),
+        h("div", { class: "meta" }, h("span", { class: "badge meaning" }, f.repo_label),
+          f.project ? h("span", null, `${f.project} ${f.version}`.trim()) : null,
+          f.status !== "active" ? h("span", { class: "badge warn" }, f.status) : null,
+          f.language ? h("span", null, f.language) : null, h("span", null, `${f.matches} matching lines`),
+          f.url ? h("a", { href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open ↗") : null),
+        f.snippets.map(sn => codeBlock(sn.text, sn.line, words))))));
+  } catch (err) { failed(out, err); }
+}
+
+function codeBlock(text, firstLine, words, focusLine) {
+  const re = words && words.length ? new RegExp(`(${words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi") : null;
+  return h("pre", { class: "code" }, text.split("\n").map((line, i) => h("div", { class: "code-line" + (firstLine + i === focusLine ? " focus" : ""), "data-line": firstLine + i },
+    h("span", { class: "ln" }, String(firstLine + i)),
+    h("span", { class: "lc" }, re ? line.split(re).map((part, j) => (j % 2 ? h("mark", null, part) : part)) : line))));
+}
+
+async function showCodeFile(repo, path, line, words) {
+  openPeek();
+  notePane.hidden = false;
+  layout.classList.add("reading");
+  loading(notePane);
+  try {
+    const f = await api("/code/file", { repo, path });
+    const block = codeBlock(f.text, 1, words, line);
+    notePane.replaceChildren(
+      h("div", { class: "note-tools" },
+        h("button", { class: "btn small", onclick: closeNote }, "✕ Close"),
+        f.url ? h("a", { class: "btn small", href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open in host ↗") : null),
+      h("header", { class: "note-head" }, h("h1", null, f.path), h("div", { class: "note-meta" }, h("span", null, f.repo_label), h("span", null, f.language || ""), h("span", null, `${num(f.lines)} lines`))),
+      block);
+    const target = block.querySelector(`[data-line="${line}"]`);
+    if (target) target.scrollIntoView({ block: "center" });
+  } catch (err) { failed(notePane, err); }
+}
+
+// ---------------------------------------------------------------- admin: repositories
+
+// mine: this connector's repositories; all: every repository (for "same as")
+function reposPanel(mine, all) {
+  const filter = h("input", { type: "search", placeholder: "Filter by name, alias, project…" });
+  const show = h("select", null, [["all", "All"], ["on", "Collected"], ["off", "Not collected"]].map(([v, l]) => h("option", { value: v }, l)));
+  const list = h("div", { class: "repo-list" });
+  const note = h("span", { class: "save-note" });
+  const keys = all.map(r => r.key);
+  const visible = () => {
+    const f = filter.value.toLowerCase();
+    return mine.filter(r => (show.value === "all" || (show.value === "on") === r.searchable)
+      && [r.full_name, r.label, r.project, r.description, ...r.aliases].join(" ").toLowerCase().includes(f));
+  };
+  const draw = () => list.replaceChildren(...visible().map(r => repoRow(r, keys, all)));
+  filter.addEventListener("input", draw);
+  show.addEventListener("change", draw);
+  draw();
+  const bulk = on => async () => {
+    const shown = visible();
+    if (!shown.length || !confirm(`${on ? "Collect" : "Stop collecting"} ${shown.length} repositor${shown.length === 1 ? "y" : "ies"}?`)) return;
+    try { await send("PATCH", `${HUB}/admin/repos`, { keys: shown.map(r => r.key), changes: { searchable: on } }); flash(note, "Saved"); viewAdmin(); }
+    catch (err) { flash(note, err.message, false); }
+  };
+  return h("div", { class: "repos-panel" },
+    h("p", { class: "muted small" }, "Tick the repositories to collect: their pull requests, issues and code are collected and searched from the connector's next run on. Open one for its branch, aliases (old or informal names), project and version (to tie v1/v2 and renamed repositories together) and \"same as\" (one project in both GitHub and Azure DevOps; only the primary's code is indexed)."),
+    mine.length > 6 ? h("div", { class: "row" }, filter, show,
+      h("button", { class: "btn small", onclick: bulk(true) }, "Collect all shown"),
+      h("button", { class: "btn small", onclick: bulk(false) }, "Stop all shown"), note) : null,
+    list);
+}
+
+function repoRow(r, keys, all) {
+  const note = h("span", { class: "save-note" });
+  const searchable = h("input", { type: "checkbox", checked: r.searchable });
+  const indexCode = h("input", { type: "checkbox", checked: r.index_code });
+  const aliases = h("input", { value: r.aliases.join(", "), placeholder: "earlier or informal names" });
+  const project = h("input", { value: r.project, placeholder: "e.g. Transfer Service", size: 16 });
+  const version = h("input", { value: r.version, placeholder: "v1, v2…", size: 5 });
+  const branch = h("input", { value: r.branch, placeholder: r.default_branch || "default", size: 12 });
+  const status = h("select", null, ["active", "legacy", "deprecated", "archived"].map(s => h("option", { value: s, selected: s === r.status }, s)));
+  const sameAs = h("select", null, h("option", { value: "" }, "—"), all.filter(o => o.key !== r.key).map(o => h("option", { value: o.key, selected: o.key === r.same_as }, `${o.label} (${o.full_name})`)));
+  const desc = h("textarea", { rows: 2, placeholder: "What it is, what replaced it, how it relates to other repositories" });
+  desc.value = r.description;
+  const qnote = h("span", { class: "save-note" });
+  const quick = h("input", { type: "checkbox", checked: r.searchable, title: "Collect this repository's pull requests, issues and code",
+    onclick: e => e.stopPropagation(), onchange: async () => {
+      try {
+        await send("PATCH", `${HUB}/admin/repos`, { keys: [r.key], changes: { searchable: quick.checked } });
+        r.searchable = searchable.checked = quick.checked;
+        flash(qnote, quick.checked ? "Collected from the next run" : "No longer collected");
+      } catch (err) { flash(qnote, err.message, false); quick.checked = !quick.checked; }
+    } });
+  const code = r.files ? `${num(r.files)} files from ${r.indexed_commit.slice(0, 7)}${r.indexed_at ? ", " + ago(r.indexed_at) : ""}` : (r.searchable && r.index_code ? "waiting for the next connector run" : "not indexed");
+  return h("details", { class: "repo" + (r.searchable ? " on" : "") },
+    h("summary", null,
+      h("span", { class: "repo-name" }, quick, " ", h("span", { class: "badge" }, r.host === "ado" ? "ADO" : "GitHub"), " ", h("b", null, r.label), h("span", { class: "muted" }, ` ${r.full_name}`)),
+      h("span", { class: "muted small" }, [r.project && `${r.project} ${r.version}`.trim(), r.status !== "active" && r.status, r.same_as && "duplicate", r.archived && "archived on host", r.searchable ? `collected · ${code}` : "not collected"].filter(Boolean).join(" · ")), qnote),
+    h("div", { class: "repo-form" },
+      h("label", { class: "inline" }, searchable, " Collect (pull requests, issues and code)"),
+      h("label", { class: "inline" }, indexCode, " Index code"),
+      h("label", null, "Aliases (comma separated)", aliases),
+      h("label", null, "Project", project), h("label", null, "Version", version), h("label", null, "Status", status),
+      h("label", null, "Branch to index", branch), h("label", null, "Same as", sameAs),
+      h("label", { class: "wide" }, "Description", desc),
+      r.source_description ? h("div", { class: "muted small wide" }, `Host description: ${r.source_description}`) : null,
+      r.code_message ? h("div", { class: "muted small wide" }, `Last code sync: ${r.code_message}`) : null,
+      h("div", { class: "row wide" }, h("button", { class: "btn primary small", onclick: async () => {
+        try {
+          await send("PATCH", `${HUB}/admin/repos`, { keys: [r.key], changes: {
+            searchable: searchable.checked, index_code: indexCode.checked, aliases: aliases.value.split(",").map(x => x.trim()).filter(Boolean),
+            project: project.value, version: version.value, status: status.value, branch: branch.value.trim(), same_as: sameAs.value, description: desc.value } });
+          flash(note, "Saved");
+        } catch (err) { flash(note, err.message, false); }
+      } }, "Save"), note)));
+}
+
+// ---------------------------------------------------------------- PR reviews
+
+const SEV_CLASS = { blocker: "sev-blocker", major: "sev-major", minor: "sev-minor", nit: "sev-nit", question: "sev-question" };
+let reviewPoll = null;
+
+async function viewReviews(params) {
+  clearTimeout(reviewPoll);
+  const id = params.get("id");
+  const root = h("div", { class: "list-inner" });
+  listPane.replaceChildren(root);
+  if (id) return showReview(root, id);
+  const url = h("input", { type: "url", placeholder: "Pull request link (GitHub or Azure DevOps), or owner/repo#12", required: true });
+  const focus = h("textarea", { rows: 2, placeholder: "Optional: what to focus on, e.g. \"check the retry logic against what we agreed in the design review\"" });
+  const note = h("span", { class: "save-note" });
+  let data, rules;
+  try { [data, rules] = await Promise.all([api(`${HUB}/reviews`), api(`${HUB}/review-rules`)]); }
+  catch (err) { return failed(root, err); }
+  const pick = sourcePicker(data.settings.review_sources || {});
+  const form = h("form", { class: "review-start", onsubmit: async e => {
+    e.preventDefault();
+    try { const r = await send("POST", `${HUB}/reviews`, { pr_url: url.value.trim(), focus: focus.value.trim(), sources: pick.value() }); go("reviews", { id: r.id }); }
+    catch (err) { flash(note, err.message, false); }
+  } }, h("div", { class: "searchbar" }, url, h("button", { class: "btn primary", type: "submit" }, "Review")), focus,
+    h("details", { class: "sources-pick" }, h("summary", { class: "muted small" }, "What to search for context: ", pick.summary), pick.el), note);
+  root.replaceChildren(
+    h("h2", { class: "page-h" }, "Review a pull request"),
+    h("p", { class: "muted small" }, "Your rules are applied, and your notes, transcripts, chats, email, pages and other repositories are searched for decisions that bear on the change. Nothing is posted until you choose comments and click Post."),
+    form,
+    reviewRequests(),
+    h("div", { class: "panel-title" }, "Past reviews"),
+    data.reviews.length ? h("ul", { class: "results" }, data.reviews.map(r => h("li", { class: "card", onclick: () => go("reviews", { id: r.id }) },
+      h("div", { class: "card-title row" }, h("span", { class: "grow" }, r.title || r.pr_url),
+        r.status !== "running" ? h("button", { class: "btn small icon", title: "Remove this review", onclick: e => { e.stopPropagation(); removeReview(r); } }, "✕") : null),
+      h("div", { class: "meta" }, h("span", null, fmtDateTime(r.created)), h("span", null, r.repo_key),
+        h("span", { class: "badge " + (r.status === "failed" ? "warn" : r.status === "done" ? "okb" : "meaning") }, r.status === "running" ? r.step : r.status),
+        r.unread ? h("span", { class: "badge sev-major" }, `${r.unread} new`) : null,
+        r.watch ? h("span", { class: "muted small" }, "watching") : null,
+        r.pr_state && !["open", "active"].includes(r.pr_state) ? h("span", { class: "muted small" }, r.pr_state) : null))))
+      : h("p", { class: "muted" }, "No reviews yet."),
+    rulesSection(rules.rules),
+    reviewSettings(data.settings),
+    h("p", { class: "muted small" }, h("a", { href: `${API}${HUB}/reviews/export`, download: "pr-reviews.jsonl" }, "Download review history for training (JSON lines)"),
+      " · one record per finding: the PR, rules and context used, the model's suggestion, what you posted or changed, your rating, and the replies."));
+}
+
+// Open PRs waiting on your review: requested from you (or your teams) and not yet reviewed, voted on or declined
+
+function reviewRequests() {
+  const box = h("div", { class: "requests" }, h("div", { class: "panel-title" }, "Waiting on your review"),
+    h("div", { class: "loading" }, "Checking GitHub and Azure DevOps…"));
+  const load = refresh => api(`${HUB}/reviews/requests`, refresh ? { refresh: 1 } : {})
+    .then(d => drawRequests(box, d, load))
+    .catch(err => box.replaceChildren(h("div", { class: "panel-title" }, "Waiting on your review"), h("div", { class: "error" }, err.message)));
+  load(false);
+  return box;
+}
+
+function drawRequests(box, d, load) {
+  const shown = d.prs;
+  const daysOld = x => x.created ? Math.floor((Date.now() - Date.parse(x.created)) / 86400000) : null;
+  box.replaceChildren(
+    h("div", { class: "row" }, h("div", { class: "panel-title grow" }, `Waiting on your review · ${shown.length}`),
+      h("button", { class: "btn small", onclick: () => { box.querySelector(".req-list")?.classList.add("dim"); load(true); } }, "Refresh")),
+    ...d.problems.map(p => h("div", { class: "alert" }, p)),
+    shown.length ? h("ul", { class: "results req-list" }, shown.map(x => {
+      const age = daysOld(x);
+      return h("li", { class: "card req" },
+        h("div", { class: "card-title" }, h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.title || `#${x.number}`)),
+        h("div", { class: "meta" },
+          h("span", { class: "badge" }, x.host === "ado" ? "ADO" : "GitHub"), h("span", null, `${x.repo} #${x.number}`),
+          h("span", null, `by ${x.author}`),
+          age !== null ? h("span", { class: age >= 7 ? "badge sev-major" : "muted small" }, age === 0 ? "today" : `${age}d old`) : null,
+          x.required ? h("span", { class: "badge sev-blocker" }, "required") : null,
+          x.draft ? h("span", { class: "badge" }, "draft") : null,
+          x.reason === "reviewer" ? h("span", { class: "badge okb" }, "reviewer") : null,
+          x.tagged ? h("span", { class: "badge meaning", title: `In "${x.tagged.chat}" at ${x.tagged.when}` }, `tagged by ${x.tagged.by}`) : null,
+          h("span", { class: "grow" }),
+          x.review_id ? h("button", { class: "btn small", onclick: () => go("reviews", { id: x.review_id }) }, "Open my NoteSearch review")
+            : h("button", { class: "btn small primary", onclick: async e => {
+                e.target.disabled = true;
+                try { const r = await send("POST", `${HUB}/reviews`, { pr_url: x.url, focus: "" }); go("reviews", { id: r.id }); }
+                catch (err) { e.target.disabled = false; alert(err.message); }
+              } }, "Review with NoteSearch")));
+    })) : h("p", { class: "muted" }, "Nothing is waiting on your review."),
+    h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. Checked live; refreshed at most once a minute."));
+}
+
+async function removeReview(r) {
+  if (!confirm(`Remove your NoteSearch review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
+  try { await send("DELETE", `${HUB}/reviews/${r.id}`); lastListKey = null; go("reviews", {}); render(); }
+  catch (err) { alert(err.message); }
+}
+
+function rulesSection(rules) {
+  const list = h("div", { class: "rule-list" });
+  const draw = () => list.replaceChildren(...rules.map(r => ruleEditor(r, draw, rules)), h("button", { class: "btn small", onclick: () => {
+    rules.push({ id: null, name: "", text: "", scope: "all", enabled: true }); draw();
+  } }, "Add a rule"));
+  draw();
+  return h("section", { class: "admin admin-card", style: "margin-top:18px" }, h("h2", null, "Review rules"),
+    h("p", { class: "sub" }, "Checked on every review they apply to. Scope: all repositories, project:<name> (from Admin › Repositories), or repo:<key> such as repo:github:acme/payments."), list);
+}
+
+function ruleEditor(r, redraw, rules) {
+  const name = h("input", { value: r.name, placeholder: "Rule name, e.g. Idempotent money movement" });
+  const scope = h("input", { value: r.scope, placeholder: "all", size: 26 });
+  const enabled = h("input", { type: "checkbox", checked: r.enabled });
+  const text = h("textarea", { rows: 3, placeholder: "What to check, in your words." });
+  text.value = r.text;
+  const note = h("span", { class: "save-note" });
+  return h("div", { class: "rule" },
+    h("div", { class: "row" }, h("label", { class: "grow" }, "Name", name), h("label", null, "Scope", scope), h("label", { class: "inline" }, enabled, " On")),
+    text,
+    h("div", { class: "row" },
+      h("button", { class: "btn primary small", onclick: async () => {
+        try {
+          const saved = await send(r.id ? "PUT" : "POST", `${HUB}/review-rules${r.id ? "/" + r.id : ""}`, { name: name.value, text: text.value, scope: scope.value.trim() || "all", enabled: enabled.checked });
+          Object.assign(r, saved); flash(note, "Saved");
+        } catch (err) { flash(note, err.message, false); }
+      } }, "Save"),
+      h("button", { class: "btn small", onclick: async () => {
+        if (r.id) { if (!confirm(`Delete the rule "${r.name}"?`)) return; try { await send("DELETE", `${HUB}/review-rules/${r.id}`); } catch (err) { return flash(note, err.message, false); } }
+        rules.splice(rules.indexOf(r), 1); redraw();
+      } }, "Delete"), note));
+}
+
+// The groups of sources a review searches. Fewer groups means a smaller prompt (fewer tokens) per review.
+const SOURCE_LABELS = [["notes", "Notes and meetings", "notes, 1:1s, meeting transcripts and summaries, to-dos"],
+  ["messages", "Chats and email", "Teams chats and Outlook mail"],
+  ["work", "PRs, work items and pages", "other pull requests, work items and issues, Confluence pages"],
+  ["code", "Code in other repositories", "matching code and related repositories in the same project"]];
+
+function sourcePicker(current) {
+  const boxes = {};
+  const summary = h("span");
+  const describe = () => {
+    const on = SOURCE_LABELS.filter(([k]) => boxes[k].checked).map(([, l]) => l.toLowerCase());
+    summary.textContent = on.length === SOURCE_LABELS.length ? "everything" : on.length ? on.join(", ") : "nothing (the diff and your rules only)";
+  };
+  const el = h("div", { class: "row sources" }, SOURCE_LABELS.map(([k, label, hint]) => {
+    boxes[k] = h("input", { type: "checkbox", checked: current[k] !== false, onchange: describe });
+    return h("label", { class: "inline", title: hint }, boxes[k], " " + label);
+  }));
+  describe();
+  return { el, summary, value: () => Object.fromEntries(SOURCE_LABELS.map(([k]) => [k, boxes[k].checked])) };
+}
+
+function reviewSettings(s) {
+  const reviewModel = h("input", { value: s.review_model, size: 22 });
+  const plannerModel = h("input", { value: s.planner_model, size: 22 });
+  const endpoint = h("input", { value: s.review_endpoint, size: 10 });
+  const minutes = h("input", { type: "number", min: 1, max: 1440, value: s.watch_minutes });
+  const webhook = h("input", { value: s.notify_webhook || "", placeholder: "https://… (optional)", size: 34 });
+  const note = h("span", { class: "save-note" });
+  const pick = sourcePicker(s.review_sources || {});
+  const srcNote = h("span", { class: "save-note" });
+  const sourcesCard = h("section", { class: "admin admin-card" }, h("h2", null, "What reviews search by default"),
+    h("p", { class: "sub" }, "Context for a review comes from these groups. Leaving some out makes each review's prompt smaller and cheaper. You can change them for one review in the form above."),
+    pick.el, h("div", { class: "row" }, h("button", { class: "btn small", onclick: async () => {
+      try { await send("PATCH", `${HUB}/admin/settings`, { review_sources: pick.value() }); flash(srcNote, "Saved"); }
+      catch (err) { flash(srcNote, err.message, false); }
+    } }, "Save"), srcNote));
+  return [sourcesCard, h("section", { class: "admin admin-card" }, h("h2", null, "Review models"),
+    h("p", { class: "sub" }, "Reviews run on the named AI endpoint (normally the cloud one; small local models can't review code well) and count toward the spending limits in Admin. Set a price for the review model in Admin › Prices."),
+    h("div", { class: "row" }, h("label", null, "Review model", reviewModel), h("label", null, "Search-planning model", plannerModel), h("label", null, "Endpoint", endpoint)),
+    h("div", { class: "row" }, h("label", null, "Check PRs for replies every (minutes)", minutes),
+      h("label", { class: "grow" }, "Notify webhook (Teams workflow, Slack or ntfy)", webhook),
+      h("button", { class: "btn small", onclick: async () => {
+        try { await send("PATCH", `${HUB}/admin/settings`, { review_model: reviewModel.value.trim(), planner_model: plannerModel.value.trim(), review_endpoint: endpoint.value.trim(), watch_minutes: Number(minutes.value), notify_webhook: webhook.value.trim() }); flash(note, "Saved"); }
+        catch (err) { flash(note, err.message, false); }
+      } }, "Save"), note))];
+}
+
+async function showReview(root, id) {
+  let r;
+  try { r = await api(`${HUB}/reviews/${id}`); } catch (err) { return failed(root, err); }
+  const back = h("button", { class: "btn small", onclick: () => go("reviews", {}) }, "‹ Reviews");
+  const pr = r.pr || {};
+  const head = h("header", { class: "note-head" }, back,
+    h("h1", null, r.title || r.pr_url),
+    h("div", { class: "note-meta" }, pr.repo_label ? h("span", { class: "badge meaning" }, pr.repo_label) : null,
+      pr.author ? h("span", null, `by ${pr.author}`) : null, pr.source_branch ? h("span", null, `${pr.source_branch} → ${pr.target_branch}`) : null,
+      pr.files ? h("span", null, `${pr.files.length} files`) : null,
+      h("a", { href: pr.url || r.pr_url, target: "_blank", rel: "noopener noreferrer" }, "Open PR ↗"),
+      r.status !== "running" ? h("button", { class: "btn small", onclick: () => removeReview(r) }, "Remove") : null));
+  if (r.status === "running") {
+    root.replaceChildren(head, h("div", { class: "loading" }, `Working: ${r.step}…`));
+    reviewPoll = setTimeout(() => { if (route().params.get("id") === id) showReview(root, id); }, 2500);
+    return;
+  }
+  if (r.status === "failed") return root.replaceChildren(head, h("div", { class: "alert" }, `The review failed: ${r.error}`));
+  const res = r.result;
+  if ((r.events || []).some(e => !e.seen)) send("POST", `${HUB}/reviews/${id}/seen`).then(updateReviewBadge).catch(() => {});
+  const ctxByLabel = Object.fromEntries((r.context || []).map(c => [c.label, c]));
+  const eventsFor = fid => (r.events || []).filter(e => e.finding_id === fid);
+  const picks = new Map();
+  const findings = res.findings.map(f => {
+    const pick = h("input", { type: "checkbox", checked: ["blocker", "major"].includes(f.severity) && !f.already_raised_by });
+    const text = h("textarea", { rows: Math.min(8, 2 + Math.ceil(f.comment.length / 90)) });
+    text.value = f.comment;
+    picks.set(f.id, { pick, text });
+    return h("div", { class: "finding" + (f.decision ? " posted" : "") },
+      h("div", { class: "finding-head" }, pick,
+        f.decision ? h("span", { class: "badge okb" }, f.decision === "edited" ? "posted (edited)" : "posted") : null,
+        h("span", { class: "badge " + SEV_CLASS[f.severity] }, f.severity),
+        checkBadge(f),
+        f.already_raised_by ? h("span", { class: "badge meaning", title: ((f.duplicate || {}).reason || "") + " It's unticked so it isn't posted twice." }, `already raised by ${f.already_raised_by}`) : null,
+        f.duplicate && f.duplicate.closed ? h("span", { class: "badge " + (f.duplicate.still_there ? "sev-major" : ""), title: f.duplicate.reason || "" },
+          f.duplicate.still_there ? `raised by ${f.duplicate.by}, marked ${f.duplicate.status}, but still in the code` : `raised before by ${f.duplicate.by} (marked ${f.duplicate.status})`) : null,
+        h("b", null, f.title || "(finding)"),
+        f.file ? h("span", { class: "muted small" }, `${f.file}${f.line ? ":" + f.line : " (whole file)"}`) : h("span", { class: "muted small" }, "general comment"),
+        f.rule ? h("span", { class: "badge" }, `rule ${f.rule}: ${(res.rules.find(x => x.n === f.rule) || {}).name || ""}`) : null),
+      h("label", { class: "muted small" }, "Comment to post (edit freely):"), text,
+      f.verification && f.verification.reason && f.verification.verdict !== "not_checked" ? h("div", { class: "check-note " + f.verification.verdict },
+        h("b", null, f.verification.verdict === "confirmed" ? "Checked against the code: " : f.verification.verdict === "refuted" ? "The check disagreed (restored by you): " : "The check couldn't confirm it: "),
+        ...inline(f.verification.reason), f.verification.severity_before ? ` (lowered from ${f.verification.severity_before})` : "") : null,
+      f.rationale ? h("details", { class: "enrich" }, h("summary", null, "Why (private, not posted)"),
+        h("div", { class: "enrich-text" }, inline(f.rationale)),
+        f.impact ? h("div", { class: "enrich-text" }, h("b", null, "Impact: "), inline(f.impact)) : null,
+        f.evidence ? h("pre", { class: "thread-evidence" }, f.evidence) : null,
+        f.sources.length ? h("div", { class: "src-list" }, f.sources.map(s => sourceLink(ctxByLabel[s]))) : null) : null,
+      ratingRow(id, f),
+      conversation(id, eventsFor(f.id)));
+  });
+  const threadKeys = new Set((r.threads || []).map(t => t.thread));
+  const otherEvents = (r.events || []).filter(e => !e.finding_id && !threadKeys.has(String((e.data || {}).thread_key || (e.data || {}).thread || "")));
+  const overall = h("textarea", { rows: 3 });
+  overall.value = res.overall_comment || "";
+  const note = h("span", { class: "save-note" });
+  const postBtn = h("button", { class: "btn primary", onclick: async () => {
+    const selections = res.findings.filter(f => picks.get(f.id).pick.checked).map(f => ({ id: f.id, comment: picks.get(f.id).text.value }));
+    const preview = selections.map(s => { const f = res.findings.find(x => x.id === s.id); return `• ${f.file ? f.file + (f.line ? ":" + f.line : "") : "general"}: ${s.comment.slice(0, 140)}${s.comment.length > 140 ? "…" : ""}`; }).join("\n");
+    if (!selections.length && !overall.value.trim()) return flash(note, "Select at least one comment.", false);
+    if (!confirm(`Post to the pull request as you?\n\n${overall.value.trim() ? "Overall: " + overall.value.trim().slice(0, 200) + "\n" : ""}${preview}`)) return;
+    postBtn.disabled = true;
+    try { const out = await send("POST", `${HUB}/reviews/${id}/post`, { selections, overall: overall.value }); flash(note, `Posted ${out.posted} comment(s).`); }
+    catch (err) { flash(note, err.message, false); }
+    finally { postBtn.disabled = false; }
+  } }, "Post selected comments");
+  root.replaceChildren(head,
+    h("div", { class: "review-summary" }, h("span", { class: "badge " + (res.risk === "high" ? "sev-blocker" : res.risk === "medium" ? "sev-major" : "okb") }, `${res.risk} risk`), " ", res.summary),
+    reviewAskSection(id, res),
+    threadsSection(id, r),
+    r.error ? h("div", { class: "alert" }, r.error) : null,
+    !res.verified ? h("div", { class: "alert info row" }, h("span", { class: "grow" }, "These findings haven't been checked against the full code (this review predates the check)."),
+      h("button", { class: "btn small primary", onclick: async () => {
+        try { await send("POST", `${HUB}/reviews/${id}/verify`); showReview(root, id); } catch (err) { alert(err.message); }
+      } }, "Check findings against the code")) : null,
+    h("div", { class: "panel-title" }, `${res.findings.length} finding${res.findings.length === 1 ? "" : "s"}`
+      + (res.verified ? ` · checked against the code${(res.dropped || []).length ? `, ${res.dropped.length} dropped` : ""}` : "")),
+    ...(findings.length ? findings : [h("p", { class: "muted" }, "No findings.")]),
+    (res.dropped || []).length ? h("details", { class: "enrich dropped" },
+      h("summary", null, `Dropped by the code check (${res.dropped.length}): the code contradicted ${res.dropped.length === 1 ? "it" : "them"}`),
+      res.dropped.map(f => h("div", { class: "finding dropped-finding" },
+        h("div", { class: "finding-head" }, h("span", { class: "badge " + SEV_CLASS[f.severity] }, f.severity), h("b", null, f.title || "(finding)"),
+          f.file ? h("span", { class: "muted small" }, `${f.file}${f.line ? ":" + f.line : ""}`) : null),
+        h("div", { class: "check-note refuted" }, h("b", null, "Why it was dropped: "), (f.verification || {}).reason || ""),
+        h("details", { class: "enrich" }, h("summary", null, "What it claimed"), h("div", { class: "enrich-text" }, inline(f.comment))),
+        h("button", { class: "btn small", onclick: async () => {
+          try { await send("POST", `${HUB}/reviews/${id}/restore`, { finding_id: f.id }); showReview(root, id); } catch (err) { alert(err.message); }
+        } }, "Restore it")))) : null,
+    h("label", { class: "muted small" }, "Overall comment (optional, posted with the review):"), overall,
+    h("div", { class: "row" }, postBtn, note),
+    r.posted.length ? h("div", { class: "muted small" }, `Posted earlier: ${r.posted.map(p => `${p.comments.length} comment(s) on ${fmtDateTime(p.at)}`).join("; ")}`) : null,
+    r.posted.length ? watchRow(id, r) : null,
+    otherEvents.length ? h("div", null, h("div", { class: "panel-title" }, "Other activity on the PR"), conversation(id, otherEvents)) : null,
+    h("details", { class: "enrich" }, h("summary", null, `Context used (${(r.context || []).length} sources, private)`),
+      h("div", { class: "src-list" }, (r.context || []).map(c => sourceLink(c, true)))),
+    (res.conventions || []).length ? h("details", { class: "enrich" }, h("summary", null, `Repository conventions used (${res.conventions.length})`),
+      h("ul", null, res.conventions.map(c => h("li", null, h("code", { class: "code" }, c))))) : null,
+    res.rules.length ? h("details", { class: "enrich" }, h("summary", null, `Rules applied (${res.rules.length})`),
+      h("ol", null, res.rules.map(x => h("li", null, x.name)))) : h("p", { class: "muted small" }, "No rules applied to this repository."));
+}
+
+// Saved questions and answers, shown only when asked for: searchable, 25 at a time. params limits it to one context
+// (a review, Focus, to-dos, a message); "Show all my questions" lifts that.
+function historyList(params, onOpen) {
+  const box = h("div", { class: "ask-history" });
+  const q = h("input", { type: "search", placeholder: "Search your questions and answers…" });
+  const list = h("ul", { class: "results" });
+  const more = h("div");
+  let scope = { ...params }, offset = 0, timer = null;
+  const scopeLabel = a => a.review_id ? "about a PR review" : a.scope === "focus" ? "about Focus" : a.scope === "todos" ? "about to-dos"
+    : (a.scope || "").startsWith("msg:") ? "about a message" : "";
+  const load = async append => {
+    if (!append) { offset = 0; list.replaceChildren(h("li", { class: "loading" }, "Loading…")); }
+    let r;
+    try { r = await api(`${HUB}/ask`, { ...scope, q: q.value.trim(), limit: 25, offset }); }
+    catch (err) { return list.replaceChildren(h("li", { class: "error" }, err.message)); }
+    if (!append) list.replaceChildren();
+    list.append(...r.asks.map(a => h("li", { class: "card", onclick: () => onOpen(a.id) },
+      h("div", { class: "card-title" }, a.question),
+      a.preview ? h("div", { class: "muted small" }, a.preview.replace(/\[S\d+\]/g, "").slice(0, 200) + (a.preview.length >= 240 ? "…" : "")) : null,
+      h("div", { class: "meta" }, h("span", null, fmtDateTime(a.created)),
+        a.parent_id ? h("span", { class: "badge" }, "follow-up") : null,
+        scopeLabel(a) && !Object.keys(params).length ? h("span", { class: "badge meaning" }, scopeLabel(a)) : null,
+        a.status !== "done" ? h("span", { class: "badge " + (a.status === "failed" ? "warn" : "meaning") }, a.status) : null,
+        a.rating ? h("span", null, a.rating === "up" ? "👍" : "👎") : null))));
+    offset += r.asks.length;
+    if (!list.childElementCount) list.append(h("li", { class: "muted" }, q.value.trim() ? "Nothing matches." : "No saved questions yet."));
+    more.replaceChildren(offset < r.total ? h("button", { class: "btn small", onclick: () => load(true) }, `Show more (${r.total - offset} left)`) : null);
+  };
+  q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => load(false), 300); });
+  const widen = Object.keys(params).length ? h("button", { class: "btn small", onclick: e => { scope = {}; e.target.remove(); load(false); } }, "Show all my questions") : null;
+  box.append(h("div", { class: "row" }, q, widen), list, more);
+  load(false);
+  return box;
+}
+
+// Ask about this review: the Ask agent, with the PR (diffs, any file at its latest commit) and the findings as tools
+let reviewAskPoll = null;
+
+function reviewAskSection(reviewId, res) {
+  return askPanel({ title: "Ask about this review", open: true, extra: { review_id: reviewId }, history: { review_id: reviewId },
+    note: "reads the PR's code, the findings, your notes and other repositories",
+    placeholder: "Ask about this PR or its findings, e.g. \"Where else is this used?\"",
+    examples: [res.findings.length ? "Is finding F1 right? Check the code." : "What does this PR change, and what could break?",
+      "What did we decide about this in meetings or chats, and does the PR match it?", "What should I ask the author before approving?"] });
+}
+
+// An Ask box for one context: a PR review, the Focus list or the to-dos. The conversation stays in the box.
+function askPanel(o) {
+  const convo = h("div");
+  const input = parentId => {
+    const ta = h("textarea", { rows: 2, placeholder: parentId ? "Ask a follow-up…" : o.placeholder });
+    const msg = h("span", { class: "save-note" });
+    const form = h("form", { class: "ask-form", onsubmit: async e => {
+      e.preventDefault();
+      if (!ta.value.trim()) return;
+      try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "", ...o.extra }); showThread(a.id); }
+      catch (err) { flash(msg, err.message, false); }
+    } }, ta, h("div", { class: "row" }, h("button", { class: "btn primary small", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
+      h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
+    ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
+    return { form, ta };
+  };
+  const showThread = async id => {
+    clearTimeout(reviewAskPoll);
+    let t;
+    try { t = (await api(`${HUB}/ask/${id}`)).thread; } catch (err) { return convo.replaceChildren(h("div", { class: "error" }, err.message)); }
+    const last = t[t.length - 1];
+    convo.replaceChildren(...t.map(askTurn), last.status === "running" ? null : input(last.id).form,
+      h("button", { class: "btn small", onclick: () => drawStart() }, "New question"));
+    if (last.status === "running") reviewAskPoll = setTimeout(() => { if (document.body.contains(convo)) showThread(id); }, 2000);
+  };
+  const drawStart = () => {
+    clearTimeout(reviewAskPoll);
+    const first = input(null);
+    const hist = h("div");
+    convo.replaceChildren(first.form,
+      h("div", { class: "examples" }, o.examples.map(q => h("button", { class: "chip", type: "button", onclick: () => { first.ta.value = q; first.form.requestSubmit(); } }, q)),
+        h("button", { class: "btn small", type: "button", title: "Your saved questions and answers", onclick: e => {
+          if (hist.childElementCount) { hist.replaceChildren(); e.target.textContent = "History"; return; }
+          e.target.textContent = "Hide history";
+          hist.replaceChildren(historyList(o.history, id => showThread(id)));
+        } }, "History")),
+      hist);
+  };
+  const box = h("details", { class: "enrich ask-review", open: !!o.open,
+    ontoggle: e => { if (e.target.open && !convo.childElementCount) drawStart(); } },
+    h("summary", null, h("b", null, o.title), h("span", { class: "muted small" }, ` · ${o.note}; uses the Ask model`)), convo);
+  if (o.open) drawStart();
+  return h("div", { class: "review-ask" }, box);
+}
+
+// Your comment threads on the PR (posted from here or by hand), with what each needs from you now
+const VERDICT = { reply: ["needs your reply", "sev-blocker"], check: ["check their change", "sev-major"],
+  waiting: ["waiting on them", "meaning"], resolved: ["resolved", "okb"], "": ["not judged yet", ""] };
+const VERDICT_ORDER = { reply: 0, check: 1, "": 2, waiting: 3, resolved: 4 };
+
+function threadsSection(reviewId, r) {
+  const threads = [...(r.threads || [])].sort((a, b) => (VERDICT_ORDER[a.verdict] ?? 2) - (VERDICT_ORDER[b.verdict] ?? 2));
+  if (!threads.length) return null;
+  const open = threads.filter(t => t.verdict === "reply" || t.verdict === "check").length;
+  const want = route().params.get("thread");
+  const el = h("div", { class: "threads" },
+    h("div", { class: "panel-title" }, `Your comment threads · ${open ? `${open} need${open === 1 ? "s" : ""} you` : "nothing needs you"}`),
+    threads.map(t => {
+      const [label, cls] = VERDICT[t.verdict] || VERDICT[""];
+      const lastOther = [...t.comments].reverse().find(c => !c.mine);
+      const ev = lastOther && (r.events || []).find(e => e.event_id === lastOther.event_id);
+      const box = h("div", { class: "reply-box" });
+      const where = t.path ? `${t.path}${t.line ? ":" + t.line : ""}` : "the PR as a whole";
+      const draftBtn = ev ? h("button", { class: "btn small", onclick: async () => {
+        draftBtn.disabled = true; draftBtn.textContent = "Drafting…";
+        try { const d = await send("POST", `${HUB}/reviews/${reviewId}/draft-reply`, { event_id: ev.event_id }); showReplyEditor(box, reviewId, ev, d.reply, d.rationale); }
+        catch (err) { box.replaceChildren(h("span", { class: "save-note bad" }, err.message)); }
+        finally { draftBtn.disabled = false; draftBtn.textContent = "Draft reply"; }
+      } }, "Draft reply") : null;
+      return h("details", { class: "thread v-" + (t.verdict || "none"), "data-thread": t.thread, open: t.verdict === "reply" || t.verdict === "check" || t.thread === want },
+        h("summary", null, h("span", { class: "badge " + cls }, label), " ", h("b", null, where),
+          t.status && t.status !== "active" ? h("span", { class: "muted small" }, ` · marked ${t.status}`) : null,
+          h("span", { class: "muted small" }, ` · ${t.comments.length} comment${t.comments.length === 1 ? "" : "s"}`)),
+        t.reason ? h("div", { class: "thread-reason" }, inline(t.reason)) : null,
+        t.evidence ? h("pre", { class: "thread-evidence" }, t.evidence) : null,
+        h("div", { class: "convo" }, t.comments.map(c => h("div", { class: "msg" + (c.mine ? " mine" : "") },
+          h("div", null, h("b", null, c.mine ? "You" : c.author), h("span", { class: "muted small" }, c.created ? ` · ${fmtDateTime(c.created)}` : "")),
+          h("div", { class: "msg-body" }, inline(c.body))))),
+        ev ? h("div", { class: "row" }, draftBtn, h("button", { class: "btn small", onclick: () => showReplyEditor(box, reviewId, ev, "", "") }, "Write reply"),
+          r.pr && r.pr.url ? h("a", { class: "btn small", href: r.pr.url, target: "_blank", rel: "noopener noreferrer" }, "Open the PR ↗") : null) : null,
+        box);
+    }));
+  if (want) setTimeout(() => el.querySelector(`[data-thread="${CSS.escape(want)}"]`)?.scrollIntoView({ block: "start" }), 50);
+  return el;
+}
+
+function checkBadge(f) {
+  const v = (f.verification || {}).verdict;
+  if (!v || v === "not_checked") return null;
+  const [label, cls] = { confirmed: ["checked ✓", "okb"], unsure: ["unverified", "meaning"], refuted: ["disputed", "warn"] }[v] || ["", ""];
+  return label ? h("span", { class: "badge " + cls, title: (f.verification || {}).reason || "" }, label) : null;
+}
+
+function sourceLink(c, withQuery) {
+  if (!c) return null;
+  const label = `[${c.label}] ${c.kind}: ${c.title}${c.date ? " (" + c.date + ")" : ""}`;
+  let el;
+  if (c.note_id) el = h("a", { href: "#", onclick: e => { e.preventDefault(); showNote(c.note_id, c.section_id, ""); } }, label);
+  else if (c.url) el = h("a", { href: c.url, target: "_blank", rel: "noopener noreferrer" }, label);
+  else el = h("span", null, label);
+  return h("div", null, el, withQuery && c.query ? h("span", { class: "muted small" }, ` · found by "${c.query}"`) : null);
+}
+
+function ratingRow(reviewId, f) {
+  const note = h("input", { value: f.rating_note || "", placeholder: "Why? (optional, for improving reviews)", size: 40 });
+  const msg = h("span", { class: "save-note" });
+  const set = rating => async () => {
+    try { Object.assign(f, await send("POST", `${HUB}/reviews/${reviewId}/rate`, { finding_id: f.id, rating, note: note.value })); up.classList.toggle("on", f.rating === "up"); down.classList.toggle("on", f.rating === "down"); flash(msg, "Saved"); }
+    catch (err) { flash(msg, err.message, false); }
+  };
+  const up = h("button", { class: "btn small rate" + (f.rating === "up" ? " on" : ""), title: "Useful finding", onclick: set("up") }, "👍");
+  const down = h("button", { class: "btn small rate" + (f.rating === "down" ? " on" : ""), title: "Not useful or wrong", onclick: set("down") }, "👎");
+  return h("div", { class: "row rating" }, up, down, note, msg);
+}
+
+function conversation(reviewId, events) {
+  if (!events.length) return null;
+  return h("div", { class: "convo" }, events.map(e => {
+    if (e.kind === "my_reply") return h("div", { class: "msg mine" }, h("b", null, "You: "), e.body);
+    if (e.kind === "state" || e.kind === "thread_status") return h("div", { class: "msg status" }, e.body);
+    const box = h("div", { class: "reply-box" });
+    const draftBtn = h("button", { class: "btn small", onclick: async () => {
+      draftBtn.disabled = true; draftBtn.textContent = "Drafting…";
+      try {
+        const d = await send("POST", `${HUB}/reviews/${reviewId}/draft-reply`, { event_id: e.event_id });
+        showReplyEditor(box, reviewId, e, d.reply, d.rationale);
+      } catch (err) { box.replaceChildren(h("span", { class: "save-note bad" }, err.message)); }
+      finally { draftBtn.disabled = false; draftBtn.textContent = "Draft reply"; }
+    } }, "Draft reply");
+    return h("div", { class: "msg" + (e.seen ? "" : " unread") },
+      h("div", null, h("b", null, `${e.author || "Someone"}`), h("span", { class: "muted small" }, ` · ${e.kind === "reply" ? "replied to your comment" : "commented"} · ${fmtDateTime(e.created)}`),
+        e.url ? [" · ", h("a", { href: e.url, target: "_blank", rel: "noopener noreferrer" }, "open ↗")] : null),
+      h("div", { class: "msg-body" }, inline(e.body)),
+      h("div", { class: "row" }, draftBtn, h("button", { class: "btn small", onclick: () => showReplyEditor(box, reviewId, e, "", "") }, "Write reply")),
+      box);
+  }));
+}
+
+function showReplyEditor(box, reviewId, e, text, rationale) {
+  const area = h("textarea", { rows: 4 });
+  area.value = text;
+  const msg = h("span", { class: "save-note" });
+  box.replaceChildren(area,
+    rationale ? h("details", { class: "enrich" }, h("summary", null, "Why (private)"), h("div", { class: "enrich-text" }, rationale)) : null,
+    h("div", { class: "row" }, h("button", { class: "btn primary small", onclick: async () => {
+      if (!area.value.trim()) return flash(msg, "Write a reply first", false);
+      if (!confirm(`Post this reply to the PR as you?\n\n${area.value.trim().slice(0, 400)}`)) return;
+      try { await send("POST", `${HUB}/reviews/${reviewId}/reply`, { event_id: e.event_id, text: area.value, drafted: text }); flash(msg, "Posted"); setTimeout(() => render(), 600); lastListKey = null; }
+      catch (err) { flash(msg, err.message, false); }
+    } }, "Post reply"), msg));
+  area.focus();
+}
+
+function watchRow(reviewId, r) {
+  const msg = h("span", { class: "save-note" });
+  const toggle = h("input", { type: "checkbox", checked: r.watch, onchange: async ev => {
+    try { await send("PATCH", `${HUB}/reviews/${reviewId}`, { watch: ev.target.checked }); flash(msg, ev.target.checked ? "Watching" : "Stopped watching"); }
+    catch (err) { flash(msg, err.message, false); }
+  } });
+  return h("div", { class: "row" }, h("label", { class: "inline" }, toggle, " Watch this PR for replies"),
+    h("span", { class: "muted small" }, r.last_checked ? `last checked ${ago(r.last_checked)}` : "not checked yet"),
+    h("button", { class: "btn small", onclick: async () => {
+      try { const out = await send("POST", `${HUB}/reviews/${reviewId}/check`); flash(msg, `${out.new} new`); if (out.new) { lastListKey = null; render(); } }
+      catch (err) { flash(msg, err.message, false); }
+    } }, "Check now"), msg);
+}
+
+async function updateReviewBadge() {
+  const tab = document.querySelector('.drawer a[data-view="reviews"]');
+  if (!tab) return;
+  try {
+    const u = await api(`${HUB}/reviews/unread`);
+    tab.querySelector(".tab-badge")?.remove();
+    if (u.count) tab.append(h("span", { class: "tab-badge", title: u.latest.map(x => `${x.author}: ${x.body}`).join("\n") }, String(u.count)));
+    // the menu is usually closed: show a dot on its button too
+    const btn = document.getElementById("menu-btn");
+    btn.classList.toggle("has-badge", !!u.count);
+    btn.title = u.count ? `${u.count} new PR review repl${u.count === 1 ? "y" : "ies"}` : "";
+  } catch { /* hub not reachable: no badge */ }
+}
+updateReviewBadge();
+setInterval(updateReviewBadge, 60000);
+
+// ---------------------------------------------------------------- Focus (priorities)
+
+const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report" };
+
+const FOCUS_DEFAULTS = { bands: "P1,P2,P3", days: 14, kinds: "todo,next_step,message,review" };
+const FOCUS_PAGE = 25;
+let focusLimit = FOCUS_PAGE;
+
+function focusFilters() {
+  try { return { ...FOCUS_DEFAULTS, ...JSON.parse(localStorage.getItem("focusFilters") || "{}") }; }
+  catch { return { ...FOCUS_DEFAULTS }; }
+}
+
+function focusFilterBar(f, data) {
+  const save = changes => { localStorage.setItem("focusFilters", JSON.stringify({ ...f, ...changes })); focusLimit = FOCUS_PAGE; lastListKey = null; render(); };
+  const sel = (value, options, onchange) => h("select", { onchange: e => onchange(e.target.value) },
+    options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
+  const kinds = new Set(f.kinds.split(",").filter(Boolean));
+  const kindChip = (k, label) => h("button", { type: "button", class: "chip" + (kinds.has(k) ? " on" : ""), onclick: () => {
+    kinds.has(k) ? kinds.delete(k) : kinds.add(k);
+    save({ kinds: [...kinds].join(",") });
+  } }, label);
+  const hidden = data.total - data.matching;
+  return h("div", { class: "focus-filters" },
+    h("label", { class: "inline muted small" }, "Priority ", sel(f.bands, [["", "All"], ["P1", "P1 only"], ["P1,P2", "P1–P2"], ["P1,P2,P3", "P1–P3"]], v => save({ bands: v }))),
+    h("label", { class: "inline muted small" }, "Going back ", sel(f.days, [[7, "7 days"], [14, "14 days"], [30, "30 days"], [90, "90 days"], [0, "any time"]], v => save({ days: Number(v) }))),
+    h("span", { class: "chips" }, kindChip("todo", "To-dos"), kindChip("next_step", "Meeting next steps"), kindChip("message", "Chats and email"), kindChip("review", "PR reviews")),
+    hidden > 0 ? h("span", { class: "muted small" }, `${hidden} hidden by filters · `, h("a", { href: "#", onclick: e => { e.preventDefault(); save({ bands: "", days: 0, kinds: FOCUS_DEFAULTS.kinds }); } }, "show all")) : null);
+}
+
+async function viewFocus(params) {
+  const show = params.get("show") || "open";
+  const root = h("div", { class: "list-inner focus" });
+  listPane.replaceChildren(root);
+  loading(root);
+  const f = focusFilters();
+  let data;
+  const query = show === "open" ? { show, bands: f.bands, days: f.days || "", kinds: f.kinds, limit: focusLimit } : { show };
+  try { data = await api(`${HUB}/priorities`, query); } catch (err) { return failed(root, err); }
+  const items = data.items;
+  const tabs = h("div", { class: "seg" }, [["open", "Open"], ["snoozed", "Snoozed"], ["done", "Done"]].map(([v, l]) =>
+    h("button", { type: "button", class: v === show ? "on" : "", onclick: () => go("focus", v === "open" ? {} : { show: v }) }, l)));
+  const parts = [h("div", { class: "row" }, h("h2", { class: "page-h grow" }, "Focus"), tabs,
+    h("button", { class: "btn small", onclick: () => { lastListKey = null; render(); } }, "Refresh")),
+    show === "open" ? focusFilterBar(f, data) : null,
+    show === "open" ? askPanel({ title: "Ask about your Focus list", extra: { scope: "focus" }, history: { scope: "focus" },
+      note: "knows the ranked list and can read each item, its notes and chats",
+      placeholder: "e.g. \"What should I do first today, and what can wait until next week?\"",
+      examples: ["What should I do first today, and why?", "Which items can wait or be delegated?", "Group these by project or person."] }) : null];
+  if (show === "open" && items.length) {
+    const top = items[0];
+    parts.push(h("div", { class: "next-up" }, h("div", { class: "muted small" }, "Next up"),
+      h("div", { class: "next-title" }, top.title), h("div", { class: "muted small" }, `${KIND_LABEL[top.kind] || top.kind} · ${top.detail}`)));
+  }
+  if (!items.length) parts.push(h("div", { class: "empty" }, show === "open" ? (data.total ? "Nothing matches these filters." : "Nothing waiting on you. 🎉") : `Nothing ${show}.`));
+  if (show === "done") {
+    parts.push(h("ul", { class: "results" }, items.map(i => h("li", { class: "card" },
+      h("div", { class: "card-title" }, i.title || i.key),
+      h("div", { class: "row" }, h("span", { class: "muted small" }, i.done_at ? `done ${ago(i.done_at)}` : "done"),
+        h("button", { class: "btn small", onclick: () => setPrio(i, { done: false }) }, "Reopen"))))));
+  } else {
+    const list = h("div", { class: "prio-list" });
+    let current = null;
+    items.forEach((it, idx) => {
+      if (show === "open" && it.band !== current && !it.pinned) {
+        current = it.band;
+        const n = items.filter(x => x.band === it.band && !x.pinned).length;
+        list.append(h("div", { class: "band-h band-" + it.band },
+          h("span", { class: "band-pill" }, it.band),
+          { P1: "Do now", P2: "Next", P3: "Soon", P4: "When there's time" }[it.band],
+          h("span", { class: "band-count" }, `${n}${data.matching > items.length && it.band === items[items.length - 1].band ? "+" : ""}`)));
+      }
+      list.append(prioRow(it, idx, items, show));
+    });
+    parts.push(list);
+    if (show === "open" && data.matching > items.length) {
+      parts.push(h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { focusLimit += FOCUS_PAGE; lastListKey = null; render(); } },
+        `Show ${Math.min(FOCUS_PAGE, data.matching - items.length)} more`), h("span", { class: "muted small" }, `${items.length} of ${data.matching}`)));
+    }
+  }
+  parts.push(focusSettings(data.settings, data.ai));
+  root.replaceChildren(...parts);
+}
+
+function prioRow(it, idx, items, show) {
+  const open = () => {
+    document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
+    row.classList.add("selected");
+    if ((it.kind === "chat" || it.kind === "email" || it.kind === "report") && it.extra && it.extra.item_id) return showFocusContext(it);
+    if (it.note_id) return showNote(it.note_id, it.section_id || null, "");
+    if (it.kind === "review_reply") return go("reviews", { id: it.extra.review_id, thread: it.extra.thread || "" });
+    if (it.url) window.open(it.url, "_blank", "noopener");
+  };
+  const bandSel = h("select", { class: "band-sel", title: "Set priority", onchange: e => setPrio(it, { band: e.target.value || null }) },
+    [["", it.manual ? "auto" : `${it.band} (auto)`], ["P1", "P1"], ["P2", "P2"], ["P3", "P3"], ["P4", "P4"]].map(([v, l]) =>
+      h("option", { value: v, selected: v !== "" && it.manual && it.band === v }, l)));
+  const snooze = h("select", { title: "Snooze", onchange: e => {
+    const v = e.target.value; if (!v) return;
+    const until = v === "pick" ? prompt("Snooze until (YYYY-MM-DD)") : null;
+    const d = new Date();
+    if (v === "tomorrow") { d.setDate(d.getDate() + 1); d.setHours(8, 0, 0, 0); }
+    else if (v === "week") { d.setDate(d.getDate() + ((8 - d.getDay()) % 7 || 7)); d.setHours(8, 0, 0, 0); }
+    else if (until) { const [y, m, dd] = until.split("-").map(Number); d.setFullYear(y, m - 1, dd); d.setHours(8, 0, 0, 0); }
+    else return;
+    setPrio(it, { snoozed_until: d.getTime() / 1000 });
+  } }, h("option", { value: "" }, "Snooze…"), h("option", { value: "tomorrow" }, "Until tomorrow"), h("option", { value: "week" }, "Until next week"), h("option", { value: "pick" }, "Pick a date…"));
+  const tagged = it.extra && it.extra.tagged_by;
+  const row = h("div", { class: "prio prio-" + (it.band || "P4") + (it.pinned ? " pinned" : "") + (tagged ? " tagged" : ""), draggable: show === "open" ? "true" : "false", "data-key": it.key },
+    h("span", { class: "grip", title: "Drag to reorder" }, "⋮⋮"),
+    h("div", { class: "prio-main", onclick: open },
+      h("div", { class: "prio-title" }, it.pinned ? "📌 " : "", tagged ? h("span", { class: "badge tag-you", title: `${it.extra.tagged_by} tagged you` }, "@ you") : null, tagged ? " " : "", inline(it.title)),
+      h("div", { class: "meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), h("span", null, it.detail),
+        it.due ? h("span", { class: "badge " + (it.due <= isoDay(new Date()) ? "sev-blocker" : "sev-major") }, `due ${fmtDate(it.due, false)}`) : h("span", null, fmtDate(it.date, false)),
+        it.manual ? h("span", { class: "muted small" }, "set by you") : null),
+      it.reasons.length ? h("div", { class: "reasons" }, it.reasons.map(r => h("span", { class: "chip static" }, r))) : null),
+    h("div", { class: "prio-actions" },
+      show === "open" ? [
+        h("button", { class: "btn small", title: "Move up", disabled: idx === 0, onclick: () => move(it, items, idx - 1) }, "↑"),
+        h("button", { class: "btn small", title: "Move down", disabled: idx === items.length - 1, onclick: () => move(it, items, idx + 1) }, "↓"),
+        bandSel,
+        h("button", { class: "btn small", title: it.pinned ? "Unpin" : "Pin to the top", onclick: () => setPrio(it, { pinned: !it.pinned }) }, it.pinned ? "Unpin" : "Pin"),
+        snooze,
+        h("button", { class: "btn small primary", title: "Done: remove from Focus", onclick: () => setPrio(it, { done: true }) }, "Done")]
+        : h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")));
+  row.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", it.key); row.classList.add("dragging"); });
+  row.addEventListener("dragend", () => row.classList.remove("dragging"));
+  row.addEventListener("dragover", e => { e.preventDefault(); row.classList.add("drop-target"); });
+  row.addEventListener("dragleave", () => row.classList.remove("drop-target"));
+  row.addEventListener("drop", e => {
+    e.preventDefault(); row.classList.remove("drop-target");
+    const key = e.dataTransfer.getData("text/plain");
+    const from = items.findIndex(x => x.key === key);
+    if (from >= 0 && from !== idx) move(items[from], items, idx);
+  });
+  return row;
+}
+
+// A chat or email from Focus: show the conversation, why it's here and what's asked, before opening it in Teams/Outlook
+async function showFocusContext(it) {
+  openPeek();
+  notePane.hidden = false;
+  layout.classList.add("reading");
+  loading(notePane);
+  let c;
+  try { c = await api(`${HUB}/priorities/context`, { key: it.key }); }
+  catch (err) { return notePane.replaceChildren(closeBar(), h("div", { class: "error" }, err.message)); }
+  const app = c.kind === "chat" ? "Teams" : "Outlook";
+  const summary = h("div", { class: "fx-summary" });
+  const drawSummary = r => summary.replaceChildren(
+    h("div", { class: "muted small" }, "Summary"), h("div", null, r.summary || "Nothing specific asked."),
+    r.ask ? h("div", { class: "fx-ask" }, "Asked of you: ", r.ask, r.due ? ` (by ${fmtDate(r.due, false)})` : "") : null);
+  if (c.summary) drawSummary(c.summary);
+  else {
+    summary.replaceChildren(h("span", { class: "muted" }, "Summarizing…"));
+    send("POST", `${HUB}/priorities/summary`, { key: it.key }).then(drawSummary)
+      .catch(err => summary.replaceChildren(h("span", { class: "muted small" }, `No summary: ${err.message}`)));
+  }
+  let body;
+  const rep = c.report;
+  const report = !rep ? null : rep.pending ? h("div", { class: "muted small" }, "This report hasn't been read yet: its numbers appear within a few minutes.")
+    : rep.title_only ? h("div", { class: "alert" }, "Only this report's title reached NoteSearch, not its contents (the card with the numbers). Update the Teams agent with the latest instructions (TEAMS_AGENT.md: messages from apps) so the next reports are captured in full.")
+    : reportTable(rep);
+  if (c.kind === "chat") {
+    const waiting = c.lines.filter(l => l.waiting).length;
+    body = [h("div", { class: "panel-title" }, waiting ? `Conversation · ${waiting} message${waiting === 1 ? "" : "s"} since your last reply (marked)` : "Conversation"),
+      c.earlier ? h("div", { class: "muted small" }, `${c.earlier} earlier message${c.earlier === 1 ? "" : "s"} that day not shown`) : null,
+      h("div", { class: "fx-chat" }, c.lines.map(l => h("div", { class: "fx-msg" + (l.mine ? " mine" : "") + (l.waiting && !rep ? " waiting" : "") + (l.tagged ? " tagged" : "") + (rep && l.time === c.report_time ? " report" : "") },
+        h("div", { class: "fx-who" }, `${clock(l.time)} · ${l.mine ? "You" : l.who}`, l.tagged ? h("span", { class: "badge tag-you" }, "@ you") : null),
+        h("div", { class: "fx-text" }, inline(l.text)))))];
+  } else {
+    body = [h("div", { class: "panel-title" }, "Message"), c.headers ? h("div", { class: "muted small fx-email" }, inline(c.headers)) : null,
+      h("div", { class: "fx-email" }, inline(c.text))];
+  }
+  notePane.replaceChildren(
+    h("div", { class: "note-tools" },
+      h("button", { class: "btn small", type: "button", onclick: closeNote, title: "Close (Esc)" }, "✕ Close"),
+      c.url ? h("a", { class: "btn small primary", href: c.url, target: "_blank", rel: "noopener noreferrer" }, `Open in ${app} ↗`) : null,
+      h("button", { class: "btn small", onclick: () => { closeNote(); setPrio(it, { done: true }); } }, "Done")),
+    h("header", { class: "note-head" }, h("h1", null, c.title || "(untitled)"),
+      h("div", { class: "note-meta" }, h("span", null, it.detail), h("span", null, c.container || ""),
+        h("span", null, fmtDateTime(c.occurred)), h("span", { class: "badge" }, it.band)),
+      it.reasons && it.reasons.length ? h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))) : null),
+    summary, report, ...body,
+    askPanel({ title: `Ask about this ${rep ? "report" : c.kind === "chat" ? "conversation" : "email"}`, extra: { scope: `msg:${it.key}` }, history: { scope: `msg:${it.key}` },
+      note: "knows this conversation and can look up the background in your notes, meetings and other chats",
+      placeholder: "e.g. \"What do they need from me, and by when?\"",
+      examples: ["What do they need from me, and by when?", "What's the background? Check my notes and other chats.", "Draft a short reply."] }));
+  notePane.scrollTop = 0;
+  if (c.kind === "chat" && !rep) (notePane.querySelector(".fx-msg.tagged") || notePane.querySelector(".fx-msg.waiting"))?.scrollIntoView({ block: "center" });
+}
+
+// An automated report's numbers: each with the prior day's and the week-earlier report, changes over the thresholds marked
+function reportTable(r) {
+  const n = v => v === null || v === undefined ? "–" : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : String(+Number(v).toPrecision(4));
+  const chg = (v, big) => v === null || v === undefined ? h("td", { class: "num muted" }, "–")
+    : h("td", { class: "num" + (big ? " chg-big" : "") }, `${v > 0 ? "+" : ""}${v.toFixed(Math.abs(v) < 10 ? 1 : 0)}%`);
+  const status = { ok: ["All clear", "ok"], warning: ["Warnings", "warn"], alert: ["Problem flagged", "sev-blocker"] }[r.status] || [r.status, ""];
+  return h("div", { class: "fx-report" },
+    h("div", { class: "panel-title" }, "Report ", h("span", { class: "badge " + status[1] }, status[0])),
+    r.flags && r.flags.length ? h("ul", { class: "fx-flags" }, r.flags.map(f => h("li", null, f))) : null,
+    r.metrics.length ? h("table", { class: "grid" },
+      h("thead", null, h("tr", null, h("th", null, "Measure"), h("th", { class: "num" }, "Now"),
+        h("th", { class: "num" }, r.compared_day ? `Prior day (${fmtDate(r.compared_day, false)})` : "Prior day"), h("th", { class: "num" }, "Change"),
+        h("th", { class: "num" }, r.compared_week ? `Week earlier (${fmtDate(r.compared_week, false)})` : "Week earlier"), h("th", { class: "num" }, "Change"))),
+      h("tbody", null, r.metrics.map(m => h("tr", { class: m.day_big || m.week_big ? "chg-row" : "" },
+        h("td", null, m.name), h("td", { class: "num" }, `${n(m.value)}${m.unit === "%" ? "%" : ""}`),
+        h("td", { class: "num" }, n(m.day_prev) + (m.unit === "%" && m.day_prev !== null ? "%" : "")), chg(m.day_pct, m.day_big),
+        h("td", { class: "num" }, n(m.week_prev) + (m.unit === "%" && m.week_prev !== null ? "%" : "")), chg(m.week_pct, m.week_big)))))
+      : h("div", { class: "muted small" }, "No numbers in this report."),
+    h("div", { class: "muted small" }, `Called out when a number changes ${r.day_threshold}% or more from the prior day's report, or ${r.week_threshold}% from the report a week earlier (change these under "How priority is decided").`
+      + (!r.compared_day && !r.compared_week ? " No earlier report with numbers to compare with yet." : "")));
+}
+
+async function move(it, items, to) {
+  const rest = items.filter(x => x.key !== it.key);
+  const target = Math.max(0, Math.min(rest.length, to));
+  const above = rest[target - 1], below = rest[target];
+  try {
+    await send("POST", `${HUB}/priorities/reorder`, { key: it.key, above: above ? above.key : null, below: below ? below.key : null });
+    lastListKey = null; render();
+  } catch (err) { alert(err.message); }
+}
+
+async function setPrio(it, changes) {
+  try { await send("POST", `${HUB}/priorities/state`, { key: it.key, changes, title: it.title || "" }); lastListKey = null; render(); }
+  catch (err) { alert(err.message); }
+}
+
+function focusSettings(s, aiOn) {
+  const vips = h("input", { value: (s.vip_people || []).join(", "), placeholder: "e.g. Sam Rivera, Priya Shah", size: 40 });
+  const words = h("input", { value: (s.urgent_words || []).join(", "), placeholder: "extra urgent words, e.g. payroll, PCI", size: 40 });
+  const days = h("input", { type: "number", min: 1, max: 365, value: s.priority_days });
+  const reqDays = h("input", { type: "number", min: 1, max: 365, value: s.priority_request_days });
+  const ai = h("input", { type: "checkbox", checked: s.priority_ai });
+  const watch = h("input", { value: (s.report_watch || []).join(", "), placeholder: "e.g. Anomaly Report, SQL Queries Report", size: 40 });
+  const dayPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_day_pct });
+  const weekPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_week_pct });
+  const myNames = h("input", { value: (s.my_names || []).join(", "), placeholder: (s.my_names_effective || []).join(", ") || "your names as people say them", size: 34 });
+  const note = h("span", { class: "save-note" });
+  const list = v => v.split(",").map(x => x.trim()).filter(Boolean);
+  return h("details", { class: "admin admin-card focus-settings" }, h("summary", null, "How priority is decided"),
+    h("p", { class: "sub" }, "Score 0-100: due dates (also ones written in the text, like \"by Friday\" or \"EOD\"), urgent wording, important people, someone waiting on your reply, and age for to-dos. P1 ≥ 70, P2 ≥ 45, P3 ≥ 25. Your reordering and chosen priorities always win."),
+    h("div", { class: "row" }, h("label", { class: "grow" }, "Important people", vips), h("label", { class: "grow" }, "Urgent words", words)),
+    h("div", { class: "row" }, h("label", { class: "grow" }, "My names (meeting next steps owned by these are yours; empty uses the server's owner names)", myNames)),
+    h("div", { class: "row" }, h("label", null, "To-dos from the last (days)", days), h("label", null, "Emails/chats from the last (days)", reqDays),
+      h("label", { class: "inline" }, ai, " AI assessment of urgency and importance (cached; counts toward spend)"),
+      h("a", { class: "small", href: "#/admin?section=ai" }, "All AI features and their models")),
+    h("p", { class: "sub" }, "Automated reports in Teams chats (a message whose first line contains one of these): each is read once by the planner model (cached; counts toward spend), and its numbers are compared with the prior day's and the week-earlier report. A problem it flags, or a change over these thresholds, puts it in P1/P2; an all-clear stays in P4."),
+    h("div", { class: "row" }, h("label", { class: "grow" }, "Reports to watch", watch),
+      h("label", null, "Change vs prior day (%)", dayPct), h("label", null, "Change vs a week earlier (%)", weekPct)),
+    h("div", { class: "row" }, h("button", { class: "btn primary small", onclick: async () => {
+      try {
+        await send("PATCH", `${HUB}/admin/settings`, { vip_people: list(vips.value), urgent_words: list(words.value), my_names: list(myNames.value),
+          priority_days: Number(days.value), priority_request_days: Number(reqDays.value), priority_ai: ai.checked,
+          report_watch: list(watch.value), report_day_pct: Number(dayPct.value), report_week_pct: Number(weekPct.value) });
+        flash(note, "Saved"); lastListKey = null; setTimeout(render, 400);
+      } catch (err) { flash(note, err.message, false); }
+    } }, "Save"), note));
+}
+
+// ---------------------------------------------------------------- Ask (agentic search)
+
+let askPoll = null;
+const TOOL_LABEL = { search_notes: "Searched", read_note: "Read", notes_on_date: "Listed the day", open_todos: "Checked to-dos",
+  meeting_next_steps: "Checked meeting next steps", whats_next: "Checked Focus", search_code: "Searched code",
+  read_code_file: "Read code", list_repos: "Listed repositories", list_people: "Listed people" };
+const EXAMPLES = [
+  "What did Dana say about next year's roadmap?",
+  "What did Priya and I decide about the queue redesign, and why?",
+  "What's on my plate this week, most urgent first?",
+  "Summarize my 1:1s with Sam over the last month.",
+  "Where in the code do we handle transfer retries?",
+];
+
+async function viewAsk(params) {
+  clearTimeout(askPoll);
+  const id = params.get("id");
+  const root = h("div", { class: "list-inner ask" });
+  listPane.replaceChildren(root);
+  if (id) return showAsk(root, id);
+  const input = askInput(null);
+  let settings = {};
+  try { settings = (await api(`${HUB}/ask`, { limit: 1 })).settings || {}; } catch { /* settings unavailable */ }
+  const hist = h("div");
+  const histBtn = h("button", { class: "btn small", type: "button", onclick: () => {
+    if (hist.childElementCount) { hist.replaceChildren(); histBtn.textContent = "History"; return; }
+    histBtn.textContent = "Hide history";
+    hist.replaceChildren(historyList({}, id => go("ask", { id })));
+  } }, "History");
+  root.replaceChildren(
+    h("h2", { class: "page-h" }, "Ask"),
+    h("p", { class: "muted small" }, "Ask anything about your notes, meetings, transcripts, work messages, to-dos and code. It searches step by step and cites where each answer came from. Uses the cloud model and counts toward your spending limits."),
+    input,
+    h("div", { class: "examples" }, EXAMPLES.map(q => h("button", { class: "chip", type: "button", onclick: () => { input.querySelector("textarea").value = q; input.requestSubmit(); } }, q))),
+    h("div", { class: "row" }, histBtn, h("span", { class: "muted small" }, "Every question and answer is saved; open History to find and reopen one.")),
+    hist,
+    h("p", { class: "muted small" }, h("a", { href: `${API}${HUB}/ask/export`, download: "ask-history.jsonl" }, "Download question history (JSON lines)")),
+    askSettings(settings));
+  input.querySelector("textarea").focus();
+}
+
+function askSettings(st) {
+  const model = h("input", { value: st.ask_model || "", size: 24 });
+  const steps = h("input", { type: "number", min: 1, max: 20, value: st.ask_max_steps || 8 });
+  const msg = h("span", { class: "save-note" });
+  return h("details", { class: "admin admin-card" }, h("summary", null, "Ask settings"),
+    h("p", { class: "sub" }, "gemini-3.5-flash-lite is fastest and cheapest; gemini-3.5-flash plans more thoroughly. Spend shows in Admin as \"Ask\"."),
+    h("div", { class: "row" }, h("label", null, "Model", model), h("label", null, "Max steps per question", steps),
+      h("button", { class: "btn small", onclick: async () => {
+        try { await send("PATCH", `${HUB}/admin/settings`, { ask_model: model.value.trim(), ask_max_steps: Number(steps.value) }); flash(msg, "Saved"); }
+        catch (err) { flash(msg, err.message, false); }
+      } }, "Save"), msg));
+}
+
+function askInput(parentId) {
+  const ta = h("textarea", { rows: parentId ? 2 : 3, placeholder: parentId ? "Ask a follow-up…" : "e.g. What did we decide about contractor access, and what's still open?" });
+  const msg = h("span", { class: "save-note" });
+  const form = h("form", { class: "ask-form", onsubmit: async e => {
+    e.preventDefault();
+    if (!ta.value.trim()) return;
+    try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "" }); go("ask", { id: a.id }); }
+    catch (err) { flash(msg, err.message, false); }
+  } }, ta, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
+    h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
+  ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
+  return form;
+}
+
+async function showAsk(root, id) {
+  let r;
+  try { r = await api(`${HUB}/ask/${id}`); } catch (err) { return failed(root, err); }
+  const thread = r.thread;
+  const last = thread[thread.length - 1];
+  const parts = [h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => go("ask", {}) }, "‹ Ask"), h("span", { class: "grow" }),
+    h("button", { class: "btn small", onclick: () => go("ask", {}) }, "New question"))];
+  for (const a of thread) parts.push(askTurn(a));
+  if (last.status === "running") {
+    askPoll = setTimeout(() => { if (route().view === "ask" && route().params.get("id") === id) showAsk(root, id); }, 2000);
+  } else {
+    parts.push(askInput(last.id));
+  }
+  root.replaceChildren(...parts);
+  if (last.status === "running") root.querySelector(".ask-turn:last-of-type")?.scrollIntoView({ block: "end" });
+}
+
+function askTurn(a) {
+  const steps = h("details", { class: "enrich ask-steps", open: a.status === "running" },
+    h("summary", null, a.status === "running" ? `Working… (${a.steps.length} step${a.steps.length === 1 ? "" : "s"})` : `How I found this (${a.steps.length} step${a.steps.length === 1 ? "" : "s"})`),
+    h("ol", null, a.steps.map(st => h("li", null,
+      h("b", null, `${TOOL_LABEL[st.tool] || st.tool}: `), st.summary,
+      st.thought ? h("div", { class: "muted small" }, st.thought) : null))));
+  const body = [h("div", { class: "ask-q" }, a.question), steps];
+  if (a.status === "running") body.push(h("div", { class: "loading" }, "Thinking…"));
+  else if (a.status === "failed") body.push(h("div", { class: "alert" }, `Couldn't answer: ${a.error}`));
+  else {
+    const answer = h("div", { class: "note-body md-preview ask-answer" }, ...renderMarkdown(a.answer, "", null));
+    citeLinks(answer, a.sources);
+    body.push(answer);
+    const labels = Object.keys(a.sources).sort((x, y) => +x.slice(1) - +y.slice(1));
+    if (labels.length) body.push(h("div", { class: "src-list ask-sources" }, h("b", null, "Sources"),
+      labels.map(l => h("div", null, h("span", { class: "cite-n" }, l.slice(1)), " ", sourceAnchor(a.sources[l])))));
+    body.push(askRating(a));
+  }
+  return h("section", { class: "ask-turn" }, ...body);
+}
+
+function sourceAnchor(src) {
+  const label = src.type === "code" ? src.title : `${src.title || "(untitled)"}${src.heading ? " › " + src.heading : ""}${src.date ? " · " + fmtDate(src.date, false) : ""}`;
+  if (src.note_id) return h("a", { href: "#", onclick: e => { e.preventDefault(); showNote(src.note_id, src.section_id || null, ""); } }, label);
+  if (src.type === "code") return h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(src.repo, src.path, null, []); } }, label);
+  if (src.url) return h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, label);
+  return h("span", null, label);
+}
+
+function citeLinks(el, sources) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) if (/\[S\d+\]/.test(walker.currentNode.nodeValue)) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const frag = document.createDocumentFragment();
+    node.nodeValue.split(/(\[S\d+\])/).forEach(part => {
+      const m = part.match(/^\[(S\d+)\]$/);
+      if (m && sources[m[1]]) {
+        const src = sources[m[1]];
+        const a = sourceAnchor(src);
+        a.textContent = m[1].slice(1);
+        a.className = "cite";
+        a.title = src.title + (src.heading ? " › " + src.heading : "");
+        frag.append(a);
+      } else if (part) frag.append(document.createTextNode(m ? "" : part));
+    });
+    node.replaceWith(frag);
+  }
+}
+
+function askRating(a) {
+  const note = h("input", { value: a.rating_note || "", placeholder: "What was wrong or missing? (optional)", size: 40 });
+  const msg = h("span", { class: "save-note" });
+  const set = rating => async () => {
+    try { await send("POST", `${HUB}/ask/${a.id}/rate`, { rating, note: note.value }); a.rating = rating; up.classList.toggle("on", rating === "up"); down.classList.toggle("on", rating === "down"); flash(msg, "Thanks"); }
+    catch (err) { flash(msg, err.message, false); }
+  };
+  const up = h("button", { class: "btn small rate" + (a.rating === "up" ? " on" : ""), onclick: set("up"), title: "Good answer" }, "👍");
+  const down = h("button", { class: "btn small rate" + (a.rating === "down" ? " on" : ""), onclick: set("down"), title: "Wrong or incomplete" }, "👎");
+  return h("div", { class: "row rating" }, up, down, note, msg);
+}
+
+// ---------------------------------------------------------------- status and keys
+
+async function status() {
+  try {
+    const s = await api("/status");
+    const m = s.snapshot.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})/);
+    const when = m ? new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])) : null;
+    const mins = when ? Math.max(0, Math.round((Date.now() - when) / 60000)) : null;
+    document.getElementById("status").textContent =
+      `${s.notes} notes · last change ${mins === null ? "?" : mins < 1 ? "just now" : mins < 60 ? mins + " min ago"
+        : mins < 2880 ? Math.round(mins / 60) + " h ago" : Math.round(mins / 1440) + " days ago"}`;
+    document.getElementById("status").title = "When the index last picked up a changed note; it checks every 15 seconds.";
+  } catch { document.getElementById("status").textContent = "index unavailable"; }
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !drawer.hidden) return setMenu(false);
+  if (e.key === "Escape") {
+    const box = document.querySelector(".lightbox");
+    if (box) return box.remove();
+    if (!notePane.hidden) closeNote();
+  }
+  if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+    e.preventDefault();
+    if (route().view !== "search") go("search", {});
+    setTimeout(() => document.querySelector(".searchbar input")?.focus(), 0);
+  }
+});
+
+window.addEventListener("hashchange", render);
+me().then(r => { DISPLAY = { ...DISPLAY, ...(r.display || {}) }; }).finally(render);
+status();
+setInterval(status, 60000);

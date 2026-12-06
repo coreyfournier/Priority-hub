@@ -1,0 +1,854 @@
+"""Hub service: ingestion API for collectors, note store API, admin API, and the snapshot publisher.
+
+Run: python -m notesearch.hub
+
+Auth:
+- /ingest/v1/*  'Authorization: Bearer <INGEST_TOKEN>' (collectors)
+- everything else except /health: 'Authorization: Bearer <ADMIN_TOKEN>' (the main server adds it for the web UI)
+"""
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import shutil
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.routing import Route
+
+from .. import config
+from .code import CodeStore
+from .notes import NoteError, NoteStore
+from .ask import Ask
+from .priority import Priorities
+from .review import ReviewError, Reviews
+from .store import CONNECTOR_TYPES, HubDB, clean_item
+
+log = logging.getLogger("notesearch.hub")
+PUBLISH_EVERY = 5          # seconds between checks for changes to publish
+KEEP_SNAPSHOTS = 3
+MIN_SNAPSHOT_AGE_TO_DELETE = 600
+MAX_ITEMS_PER_POST = 500
+COLLECTOR_VERSION = "1"
+
+SNAPSHOT_SCHEMA = """
+CREATE TABLE docs (
+    doc_id    TEXT PRIMARY KEY,
+    source    TEXT NOT NULL,    -- connector name, or "notes" for the hub's own notes
+    source_type TEXT NOT NULL,  -- connector type, or "notes"
+    kind      TEXT NOT NULL,
+    title     TEXT NOT NULL,
+    body      TEXT NOT NULL,
+    format    TEXT NOT NULL,
+    url       TEXT NOT NULL,
+    container TEXT NOT NULL,
+    people    TEXT NOT NULL,
+    occurred  REAL NOT NULL,
+    modified  REAL NOT NULL,
+    signature TEXT NOT NULL
+);
+CREATE TABLE link_overrides (transcript_id TEXT, section_id TEXT, action TEXT);
+"""
+
+
+class Publisher:
+    """Writes a snapshot of everything that should be searched whenever something changed."""
+
+    def __init__(self, db: HubDB, notes: NoteStore, out: Path, code: CodeStore | None = None):
+        self.db, self.notes, self.out, self.code = db, notes, out, code
+        self.notes_version = 0
+        self.published = None
+        self.code_published = None
+        self.code_changed_at = 0.0
+        self.wake = threading.Event()
+
+    def notes_changed(self):
+        self.notes_version += 1
+        self.wake.set()
+
+    def run(self):
+        while True:
+            key = (self.db.version, self.notes_version, self.code.catalog_version if self.code else 0)
+            if key != self.published or not (self.out / "CURRENT").exists():
+                try:
+                    snap = self.publish()
+                    self.published = key
+                    log.info("published sources snapshot %s", snap)
+                except Exception:
+                    log.exception("publishing the sources snapshot failed")
+            if self.code:
+                self._maybe_publish_code()
+            self.wake.wait(PUBLISH_EVERY)
+            self.wake.clear()
+
+    def _maybe_publish_code(self):
+        """Publish code.db when it changed and has been quiet for a moment (a sync sends many batches)."""
+        v = self.code.version
+        if v == self.code_published and (self.out / "code" / "CURRENT").exists():
+            return
+        if self.code.syncs and time.time() - self.code_changed_at < 300:
+            return  # a sync is in progress; publish when it ends (or after 5 minutes regardless)
+        try:
+            snaps = self.out / "code" / "snapshots"
+            snaps.mkdir(parents=True, exist_ok=True)
+            snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            tmp = snaps / f".{snap_id}"
+            tmp.mkdir()
+            self.code.publish(tmp / "code.db")
+            os.chmod(tmp / "code.db", 0o644)
+            os.chmod(tmp, 0o755)
+            tmp.rename(snaps / snap_id)
+            new = self.out / "code" / ".CURRENT.tmp"
+            new.write_text(snap_id)
+            os.chmod(new, 0o644)
+            new.replace(self.out / "code" / "CURRENT")
+            self._prune(snaps, snap_id, keep=2)
+            self.code_published = v
+            log.info("published code snapshot %s", snap_id)
+        except Exception:
+            log.exception("publishing the code snapshot failed")
+
+    def _repo_note(self, metadata: str, cache: dict):
+        """(skip, annotation text, container) for an ingested item that belongs to a repository."""
+        try:
+            key = json.loads(metadata or "{}").get("repo")
+        except ValueError:
+            key = None
+        if not key or not self.code:
+            return False, "", None
+        if key not in cache:
+            cache[key] = self.code.annotation(key)
+        a = cache[key]
+        if not a or not a["searchable"]:
+            return True, "", None  # allow-list: only repositories marked searchable
+        bits = [f"Repository: {a['label']} ({a['full_name']})"]
+        if a["project"]:
+            bits.append(f"Project: {a['project']} {a['version']}".strip())
+        if a["status"] != "active":
+            bits.append(f"Status: {a['status']}")
+        if a["aliases"]:
+            bits.append("Also known as: " + ", ".join(a["aliases"]))
+        if a["same_as"]:
+            bits.append(f"Same project as: {a['same_as']}")
+        if a["description"]:
+            bits.append(a["description"])
+        return False, " · ".join(bits), a["label"]
+
+    def publish(self) -> str:
+        settings = self.db.settings()
+        connectors = {c["name"]: c["type"] for c in self.db.connectors()}
+        indexed = {n for n in connectors if settings["index_connectors"].get(n, True)}
+        snaps = self.out / "snapshots"
+        snaps.mkdir(parents=True, exist_ok=True)
+        snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        tmp = snaps / f".{snap_id}"
+        tmp.mkdir()
+        conn = sqlite3.connect(tmp / "sources.db")
+        conn.executescript(SNAPSHOT_SCHEMA)
+        repo_cache = {}
+        for r in self.db.items_for_snapshot(indexed):
+            skip, note, label = self._repo_note(r["metadata"], repo_cache)
+            if skip:
+                continue  # its repository is not allowed for search
+            body = r["body"]
+            if note:
+                body += (f"<p>{html.escape(note)}</p>" if r["format"] == "html" else f"\n\n{note}")
+            conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         (r["item_id"], r["connector"], connectors.get(r["connector"], ""), r["kind"], r["title"],
+                          body, r["format"], r["url"], label or r["container"], r["people"], r["occurred"],
+                          r["modified"], r["hash"] + (f"|{hashlib.sha1(note.encode()).hexdigest()[:10]}" if note else "")))
+        if settings["index_notes"]:
+            for n in self.notes.for_snapshot():
+                sig = f"{n['modified']:.3f}"
+                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (f"hub:{n['id']}", "notes", "notes", "note", n["title"], n["body"], "markdown", "",
+                              n["notebook"], json.dumps([]), float(n["created"] or 0), float(n["modified"] or 0), sig))
+        conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?)", self.db.link_overrides())
+        conn.commit()
+        conn.close()
+        os.chmod(tmp / "sources.db", 0o644)
+        os.chmod(tmp, 0o755)
+        tmp.rename(snaps / snap_id)
+        current = self.out / "CURRENT"
+        new = self.out / ".CURRENT.tmp"
+        new.write_text(snap_id)
+        os.chmod(new, 0o644)
+        new.replace(current)
+        self._prune(snaps, snap_id)
+        return snap_id
+
+    @staticmethod
+    def _prune(snaps: Path, keep_id: str, keep: int = KEEP_SNAPSHOTS):
+        old = sorted(p for p in snaps.iterdir() if p.is_dir() and not p.name.startswith("."))
+        for p in old[:-keep]:
+            if p.name != keep_id and time.time() - p.stat().st_mtime > MIN_SNAPSHOT_AGE_TO_DELETE:
+                shutil.rmtree(p, ignore_errors=True)
+
+
+def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: str, ingest_token: str,
+              code: CodeStore | None = None, reviews: Reviews | None = None,
+              priorities: Priorities | None = None, ask: Ask | None = None) -> Starlette:
+    code = code or publisher.code
+    admin_expected = f"Bearer {admin_token}".encode()
+    ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
+
+    def err(message, status=400):
+        return JSONResponse({"error": message}, status)
+
+    async def body_json(request):
+        try:
+            return await request.json()
+        except ValueError:
+            raise ValueError("body must be JSON")
+
+    # ------------------------------------------------------------ ingestion (collectors)
+
+    async def ingest_config(request: Request):
+        collector = request.query_params.get("collector", "")
+        if not collector:
+            return err("collector is required")
+        db.seen_collector(collector, request.query_params.get("version", ""), request.query_params.get("platform", ""))
+        connectors = db.config_for(collector)
+        if code:
+            for c in connectors:
+                if c["type"] in ("github", "azure_devops"):
+                    c["code_repos"] = code.code_repos(c["name"])
+                    c["selected_repos"] = code.selected_repos(c["name"])
+        return JSONResponse({"collector": collector, "connectors": connectors})
+
+    # ------------------------------------------------------------ repositories and code (collectors)
+
+    async def ingest_repos(request: Request):
+        try:
+            body = await body_json(request)
+            connector = body.get("connector") or ""
+            if db.connector_type(connector) not in ("github", "azure_devops"):
+                return err("repositories come from github or azure_devops connectors", 404)
+            repos = body.get("repos")
+            if not isinstance(repos, list):
+                return err("repos must be a list")
+        except ValueError as e:
+            return err(str(e))
+        n = await run_in_threadpool(code.discovered, connector, repos)
+        return JSONResponse({"repos": n})
+
+    async def code_begin(request: Request):
+        try:
+            body = await body_json(request)
+            sync = code.begin(body.get("connector") or "", body.get("key") or "", str(body.get("commit") or ""))
+        except ValueError as e:
+            return err(str(e))
+        publisher.code_changed_at = time.time()
+        return JSONResponse({"sync": sync})
+
+    async def code_files(request: Request):
+        try:
+            body = await body_json(request)
+            files = body.get("files")
+            if not isinstance(files, list) or len(files) > 2000:
+                return err("files must be a list of at most 2000")
+            n = await run_in_threadpool(code.add_files, str(body.get("sync") or ""), files)
+        except ValueError as e:
+            return err(str(e))
+        publisher.code_changed_at = time.time()
+        return JSONResponse({"stored": n})
+
+    async def code_end(request: Request):
+        try:
+            body = await body_json(request)
+            r = await run_in_threadpool(code.end, str(body.get("sync") or ""), str(body.get("message") or ""))
+        except ValueError as e:
+            return err(str(e))
+        publisher.wake.set()
+        return JSONResponse(r)
+
+    async def code_problem(request: Request):
+        try:
+            body = await body_json(request)
+        except ValueError as e:
+            return err(str(e))
+        code.code_problem(str(body.get("key") or ""), str(body.get("message") or ""))
+        return JSONResponse({"ok": True})
+
+    async def admin_repos(request: Request):
+        return JSONResponse({"repos": await run_in_threadpool(code.repos)})
+
+    async def admin_update_repos(request: Request):
+        try:
+            body = await body_json(request)
+            repos = await run_in_threadpool(code.update, body.get("keys") or [], body.get("changes") or {})
+        except ValueError as e:
+            return err(str(e))
+        publisher.wake.set()
+        return JSONResponse({"repos": repos})
+
+    async def ingest_items(request: Request):
+        try:
+            body = await body_json(request)
+            connector = body.get("connector")
+            if not db.connector_type(connector or ""):
+                return err(f"unknown connector {connector!r}; create it on the Admin page first", 422)
+            raw = body.get("items")
+            if not isinstance(raw, list) or len(raw) > MAX_ITEMS_PER_POST:
+                return err(f"items must be a list of at most {MAX_ITEMS_PER_POST}")
+            items, rejected = [], []
+            for i, r in enumerate(raw):
+                try:
+                    items.append(clean_item(r))
+                except ValueError as e:
+                    rejected.append({"index": i, "error": str(e)})
+        except ValueError as e:
+            return err(str(e))
+        result = await run_in_threadpool(db.upsert, connector, items)
+        if result["added"] or result["updated"]:
+            publisher.wake.set()
+        return JSONResponse({**result, "rejected": rejected})
+
+    async def ingest_delete(request: Request):
+        try:
+            body = await body_json(request)
+        except ValueError as e:
+            return err(str(e))
+        ids = body.get("ids") or []
+        if not db.connector_type(body.get("connector") or "") or not isinstance(ids, list):
+            return err("connector and ids are required")
+        n = db.delete_items(body["connector"], [str(i) for i in ids])
+        publisher.wake.set()
+        return JSONResponse({"deleted": n})
+
+    async def ingest_status(request: Request):
+        try:
+            body = await body_json(request)
+        except ValueError as e:
+            return err(str(e))
+        name = body.get("connector") or ""
+        if not db.connector_type(name):
+            return err("unknown connector", 404)
+        prompt = body.get("auth_prompt")
+        db.set_status(name, str(body.get("collector") or "")[:40], body.get("ok"), str(body.get("message") or ""),
+                      int(body.get("items_sent") or 0), prompt if isinstance(prompt, dict) else None)
+        return JSONResponse({"ok": True})
+
+    # ------------------------------------------------------------ admin
+
+    async def admin_agents(request: Request):
+        """The push agents' instructions (from the collector's *_AGENT.md), whether each one's connector exists, and a
+        combined prompt that runs them all in one session."""
+        from . import agents as agent_docs
+        found = agent_docs.load()
+        tz = os.environ.get("TZ") or "UTC"  # the time zone chat times are written in: the server's own
+        for a in found:
+            for k in ("intro", "setup", "running", "checking", "prompt"):
+                a[k] = a[k].replace("{TIME_ZONE}", tz)
+        conns = {c["name"]: c for c in db.connectors()}
+        for a in found:
+            c = conns.get(a["connector"] or "")
+            a["connector_state"] = "missing" if not c else "ready" if c["type"] == "push" else "other type"
+            a["items"], a["last_received"] = (c.get("items"), c.get("last_received")) if c else (0, None)
+        # {HUB_URL} stays in the text: the page fills it with the saved address, or the one you're browsing on
+        return JSONResponse({"agents": found, "combined": agent_docs.combined(found),
+                             "hub_url": db.settings().get("agent_hub_url") or ""})
+
+    async def admin_agent_connector(request: Request):
+        """Make an agent's push connector (nothing to set: it only labels what the agent sends)."""
+        from . import agents as agent_docs
+        a = next((x for x in agent_docs.load() if x["id"] == request.path_params["agent"]), None)
+        if not a or not a["connector"]:
+            return err("no such agent", 404)
+        existing = {c["name"]: c for c in db.connectors()}.get(a["connector"])
+        if existing:
+            if existing["type"] != "push":
+                return err(f"a connector named {a['connector']} already exists with type {existing['type']}", 409)
+            return JSONResponse({"connector": a["connector"], "created": False})
+        try:
+            db.save_connector(a["connector"], {"type": "push"})
+        except ValueError as e:
+            return err(str(e))
+        return JSONResponse({"connector": a["connector"], "created": True})
+
+    async def admin_run_connector(request: Request):
+        try:
+            db.request_run(request.path_params["name"])
+        except KeyError:
+            return err("no such connector", 404)
+        except ValueError as e:
+            return err(str(e))
+        return JSONResponse({"ok": True})
+
+    async def admin_storage(request: Request):
+        from .. import storage
+        roots = {"Hub data (hub.db, code.db, new notes)": Path(os.environ.get("HUB_DATA_DIR", "/data")),
+                 "Hub published (snapshots for the search server)": Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))}
+        if request.query_params.get("measure") == "1":
+            return JSONResponse(await run_in_threadpool(storage.measure, roots))
+        return JSONResponse(storage.last(roots) or {})
+
+    async def admin_overview(request: Request):
+        connectors = db.connectors()
+        counts = code.repo_counts() if code else {}
+        for c in connectors:
+            if c["type"] in ("github", "azure_devops"):
+                c["repos"] = counts.get(c["name"], {"found": 0, "chosen": 0})
+        return JSONResponse({"settings": db.settings(), "connectors": connectors, "collectors": db.collectors(),
+                             "types": {k: {"label": v["label"], "settings": v["settings"], "secrets": v["secrets"], "push": bool(v.get("push"))}
+                                       for k, v in CONNECTOR_TYPES.items()},
+                             "notes": len(notes.list()), "snapshot": publisher.published is not None,
+                             "ingest_enabled": bool(ingest_token)})
+
+    async def admin_settings(request: Request):
+        try:
+            settings = db.update_settings(await body_json(request))
+        except ValueError as e:
+            return err(str(e))
+        publisher.wake.set()
+        return JSONResponse({"settings": settings})
+
+    async def admin_save_connector(request: Request):
+        try:
+            c = db.save_connector(request.path_params["name"], await body_json(request))
+        except ValueError as e:
+            return err(str(e))
+        publisher.wake.set()
+        return JSONResponse(c)
+
+    async def admin_delete_connector(request: Request):
+        name = request.path_params["name"]
+        if not db.connector_type(name):
+            return err("unknown connector", 404)
+        n = db.delete_connector(name, request.query_params.get("purge") == "1")
+        publisher.wake.set()
+        return JSONResponse({"deleted": name, "items_removed": n})
+
+    async def admin_purge(request: Request):
+        name = request.path_params["name"]
+        if not db.connector_type(name):
+            return err("unknown connector", 404)
+        n = db.purge(name)
+        publisher.wake.set()
+        return JSONResponse({"items_removed": n})
+
+    async def admin_ingest_token(request: Request):
+        """The collectors' token, for setting up a collector on another computer (admin only)."""
+        return JSONResponse({"token": ingest_token})
+
+    async def admin_items(request: Request):
+        try:
+            limit = min(int(request.query_params.get("limit", 30)), 200)
+        except ValueError:
+            return err("limit must be a number")
+        return JSONResponse({"items": db.recent_items(request.query_params.get("connector"), limit)})
+
+    # ------------------------------------------------------------ notes
+
+    def notes_call(fn):
+        async def handler(request: Request):
+            try:
+                return await fn(request)
+            except NoteError as e:
+                return err(str(e), e.status)
+            except ValueError as e:
+                return err(str(e))
+        return handler
+
+    async def notes_list(request):
+        return JSONResponse({"notes": await run_in_threadpool(notes.list), "indexed": db.settings()["index_notes"]})
+
+    async def notes_create(request):
+        return JSONResponse(await run_in_threadpool(notes.create, await body_json(request)), 201)
+
+    async def notes_get(request):
+        return JSONResponse(await run_in_threadpool(notes.get, request.path_params["note_id"]))
+
+    async def notes_update(request):
+        return JSONResponse(await run_in_threadpool(notes.update, request.path_params["note_id"],
+                                                    await body_json(request)))
+
+    async def notes_delete(request):
+        await run_in_threadpool(notes.delete, request.path_params["note_id"])
+        return JSONResponse({"deleted": request.path_params["note_id"]})
+
+    async def notes_history(request):
+        return JSONResponse({"versions": notes.history(request.path_params["note_id"])})
+
+    async def notes_version(request):
+        return JSONResponse(notes.version(request.path_params["note_id"], request.path_params["version"]))
+
+    async def notes_upload(request):
+        data = await request.body()
+        name = await run_in_threadpool(notes.save_file, request.path_params["note_id"],
+                                       request.query_params.get("name", ""), data)
+        return JSONResponse({"name": name}, 201)
+
+    async def notes_file(request):
+        path = notes.file_path(request.path_params["note_id"], request.path_params["name"])
+        return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
+                                           "Content-Security-Policy": "default-src 'none'; img-src 'self'",
+                                           "X-Content-Type-Options": "nosniff"})
+
+    # ------------------------------------------------------------ PR reviews
+
+    def review_call(fn):
+        async def handler(request: Request):
+            if reviews is None:
+                return err("PR reviews are not configured", 503)
+            try:
+                return await fn(request)
+            except (ReviewError, ValueError) as e:
+                return err(str(e))
+        return handler
+
+    async def reviews_list(request):
+        return JSONResponse({"reviews": reviews.list(), "settings": {k: db.settings()[k] for k in (
+            "review_endpoint", "review_model", "planner_model", "watch_minutes", "notify_webhook",
+            "review_sources")}})
+
+    async def reviews_unread(request):
+        return JSONResponse(reviews.unread())
+
+    async def reviews_export(request):
+        data = await run_in_threadpool(lambda: "".join(reviews.export()))
+        return Response(data, media_type="application/x-ndjson",
+                        headers={"Content-Disposition": "attachment; filename=pr-reviews.jsonl"})
+
+    async def reviews_patch(request):
+        b = await body_json(request)
+        if not isinstance(b.get("watch"), bool):
+            raise ReviewError("watch must be true or false")
+        reviews.set_watch(request.path_params["review_id"], b["watch"])
+        return JSONResponse(reviews.get(request.path_params["review_id"]))
+
+    async def reviews_seen(request):
+        reviews.mark_seen(request.path_params["review_id"])
+        return JSONResponse({"ok": True})
+
+    async def reviews_check(request):
+        n = await run_in_threadpool(reviews.check, request.path_params["review_id"])
+        return JSONResponse({"new": n})
+
+    async def reviews_verify(request):
+        await run_in_threadpool(reviews.verify_again, request.path_params["review_id"])
+        return JSONResponse({"ok": True})
+
+    async def reviews_restore(request):
+        b = await body_json(request)
+        return JSONResponse(await run_in_threadpool(reviews.restore, request.path_params["review_id"],
+                                                    str(b.get("finding_id") or "")))
+
+    async def reviews_delete(request):
+        await run_in_threadpool(reviews.delete, request.path_params["review_id"])
+        return JSONResponse({"ok": True})
+
+    async def reviews_requests(request):
+        return JSONResponse(await run_in_threadpool(reviews.review_requests, request.query_params.get("refresh") == "1"))
+
+    async def reviews_rate(request):
+        b = await body_json(request)
+        return JSONResponse(reviews.rate(request.path_params["review_id"], str(b.get("finding_id") or ""),
+                                         b.get("rating"), str(b.get("note") or "")))
+
+    async def reviews_draft(request):
+        b = await body_json(request)
+        return JSONResponse(await run_in_threadpool(reviews.draft_reply, request.path_params["review_id"],
+                                                    str(b.get("event_id") or "")))
+
+    async def reviews_reply(request):
+        b = await body_json(request)
+        return JSONResponse(await run_in_threadpool(reviews.reply, request.path_params["review_id"],
+                                                    str(b.get("event_id") or ""), b.get("text"),
+                                                    str(b.get("drafted") or "")))
+
+    async def reviews_start(request):
+        b = await body_json(request)
+        sources = b.get("sources")
+        if sources is not None and not isinstance(sources, dict):
+            raise ValueError("sources must be an object")
+        return JSONResponse(await run_in_threadpool(reviews.start, str(b.get("pr_url") or ""),
+                                                    str(b.get("focus") or ""), sources), 201)
+
+    async def reviews_get(request):
+        return JSONResponse(reviews.get(request.path_params["review_id"]))
+
+    async def reviews_post(request):
+        b = await body_json(request)
+        sel = b.get("selections") or []
+        if not isinstance(sel, list):
+            raise ReviewError("selections must be a list")
+        return JSONResponse(await run_in_threadpool(reviews.post, request.path_params["review_id"], sel,
+                                                    str(b.get("overall") or "")))
+
+    async def rules_list(request):
+        return JSONResponse({"rules": reviews.rules()})
+
+    async def rules_create(request):
+        return JSONResponse(reviews.save_rule(None, await body_json(request)), 201)
+
+    async def rules_update(request):
+        return JSONResponse(reviews.save_rule(request.path_params["rule_id"], await body_json(request)))
+
+    async def rules_delete(request):
+        reviews.delete_rule(request.path_params["rule_id"])
+        return JSONResponse({"deleted": request.path_params["rule_id"]})
+
+    # ------------------------------------------------------------ Focus (priorities)
+
+    async def prio_list(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        show = request.query_params.get("show", "open")
+        if show not in ("open", "snoozed", "done", "all"):
+            return err("show must be open, snoozed, done or all")
+        q = request.query_params
+        try:
+            bands = {b for b in q.get("bands", "").split(",") if b in ("P1", "P2", "P3", "P4")} or None
+            kinds = {k for k in q.get("kinds", "").split(",") if k in ("todo", "next_step", "message", "review")} or None
+            days = int(q["days"]) if q.get("days") else None
+            limit = int(q["limit"]) if q.get("limit") else None
+        except ValueError:
+            return err("days and limit must be numbers")
+        data = await run_in_threadpool(priorities.list, show, bands, days, kinds, limit)
+        data["settings"] = {k: db.settings()[k] for k in ("priority_days", "priority_request_days", "vip_people",
+                                                          "urgent_words", "priority_ai", "my_names", "report_watch",
+                                                          "report_day_pct", "report_week_pct")}
+        data["settings"]["my_names_effective"] = priorities.my_names()
+        return JSONResponse(data)
+
+    # ------------------------------------------------------------ Ask
+
+    def ask_call(fn):
+        async def handler(request: Request):
+            if ask is None:
+                return err("Ask is not configured", 503)
+            try:
+                return await fn(request)
+            except ValueError as e:
+                return err(str(e), 404 if "no such" in str(e) else 400)
+        return handler
+
+    async def ask_start(request):
+        b = await body_json(request)
+        return JSONResponse(await run_in_threadpool(ask.start, str(b.get("question") or ""),
+                                                    str(b.get("parent_id") or ""), str(b.get("review_id") or ""),
+                                                    str(b.get("scope") or "")), 201)
+
+    async def ask_history(request):
+        q = request.query_params
+        try:
+            limit, offset = min(int(q.get("limit") or 40), 100), max(int(q.get("offset") or 0), 0)
+        except ValueError:
+            return err("limit and offset must be numbers")
+        rows, total = ask.history(limit=limit, review_id=q.get("review_id", ""), scope=q.get("scope", ""),
+                                  q=q.get("q", ""), offset=offset, with_total=True)
+        return JSONResponse({"asks": rows, "total": total,
+                             "settings": {k: db.settings()[k] for k in
+                                                               ("ask_model", "ask_max_steps")}})
+
+    async def ask_thread(request):
+        return JSONResponse({"thread": ask.thread(request.path_params["ask_id"])})
+
+    async def ask_rate(request):
+        b = await body_json(request)
+        ask.rate(request.path_params["ask_id"], b.get("rating"), str(b.get("note") or ""))
+        return JSONResponse({"ok": True})
+
+    async def ask_export(request):
+        data = await run_in_threadpool(lambda: "".join(ask.export()))
+        return Response(data, media_type="application/x-ndjson",
+                        headers={"Content-Disposition": "attachment; filename=ask-history.jsonl"})
+
+    async def set_link(request):
+        try:
+            b = await body_json(request)
+            db.set_link(str(b.get("transcript_id") or ""), str(b.get("section_id") or ""), str(b.get("action") or ""))
+        except ValueError as e:
+            return err(str(e))
+        publisher.wake.set()
+        return JSONResponse({"ok": True})
+
+    async def next_steps(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        q = request.query_params
+        days = None if q.get("days") == "all" else int(q.get("days") or 30) if (q.get("days") or "30").isdigit() else 30
+        return JSONResponse(await run_in_threadpool(priorities.next_steps, days, q.get("mine") == "1"))
+
+    async def prio_state(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        try:
+            b = await body_json(request)
+            changes = b.get("changes") or {}
+            if not isinstance(changes, dict):
+                raise ValueError("changes must be an object")
+            await run_in_threadpool(priorities.set_state, str(b.get("key") or ""), changes, str(b.get("title") or ""))
+        except ValueError as e:
+            return err(str(e))
+        return JSONResponse({"ok": True})
+
+    async def me(request):
+        return JSONResponse({"names": priorities.my_names() if priorities else [], "display": db.settings()["display"]})
+
+    async def prio_context(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        try:
+            return JSONResponse(await run_in_threadpool(priorities.context, request.query_params.get("key", "")))
+        except KeyError:
+            return err("no such chat or email", 404)
+
+    async def prio_summary(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        try:
+            b = await body_json(request)
+            return JSONResponse(await run_in_threadpool(priorities.summarize, str(b.get("key") or "")))
+        except KeyError:
+            return err("no such chat or email", 404)
+        except ValueError as e:
+            return err(str(e))
+        except (RuntimeError, httpx.HTTPError) as e:
+            return err(str(e), 503)
+
+    async def prio_reorder(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        try:
+            b = await body_json(request)
+            score = await run_in_threadpool(priorities.reorder, str(b.get("key") or ""), b.get("above"), b.get("below"))
+        except ValueError as e:
+            return err(str(e))
+        return JSONResponse({"score": score})
+
+    async def health(request):
+        return JSONResponse({"status": "ok"})
+
+    app = Starlette(routes=[
+        Route("/health", health),
+        Route("/ingest/v1/config", ingest_config),
+        Route("/ingest/v1/items", ingest_items, methods=["POST"]),
+        Route("/ingest/v1/delete", ingest_delete, methods=["POST"]),
+        Route("/ingest/v1/status", ingest_status, methods=["POST"]),
+        Route("/ingest/v1/repos", ingest_repos, methods=["POST"]),
+        Route("/ingest/v1/code/begin", code_begin, methods=["POST"]),
+        Route("/ingest/v1/code/files", code_files, methods=["POST"]),
+        Route("/ingest/v1/code/end", code_end, methods=["POST"]),
+        Route("/ingest/v1/code/problem", code_problem, methods=["POST"]),
+        Route("/admin/repos", admin_repos, methods=["GET"]),
+        Route("/admin/repos", admin_update_repos, methods=["PATCH"]),
+        Route("/admin", admin_overview),
+        Route("/admin/settings", admin_settings, methods=["PATCH"]),
+        Route("/admin/storage", admin_storage, methods=["GET"]),
+        Route("/admin/agents", admin_agents, methods=["GET"]),
+        Route("/admin/agents/{agent}/connector", admin_agent_connector, methods=["POST"]),
+        Route("/admin/connectors/{name}", admin_save_connector, methods=["PUT"]),
+        Route("/admin/connectors/{name}", admin_delete_connector, methods=["DELETE"]),
+        Route("/admin/connectors/{name}/purge", admin_purge, methods=["POST"]),
+        Route("/admin/connectors/{name}/run", admin_run_connector, methods=["POST"]),
+        Route("/admin/items", admin_items),
+        Route("/admin/ingest-token", admin_ingest_token),
+        Route("/reviews", review_call(reviews_list), methods=["GET"]),
+        Route("/reviews", review_call(reviews_start), methods=["POST"]),
+        Route("/reviews/unread", review_call(reviews_unread), methods=["GET"]),
+        Route("/reviews/requests", review_call(reviews_requests), methods=["GET"]),
+        Route("/reviews/export", review_call(reviews_export), methods=["GET"]),
+        Route("/reviews/{review_id}", review_call(reviews_get), methods=["GET"]),
+        Route("/reviews/{review_id}", review_call(reviews_patch), methods=["PATCH"]),
+        Route("/reviews/{review_id}", review_call(reviews_delete), methods=["DELETE"]),
+        Route("/reviews/{review_id}/post", review_call(reviews_post), methods=["POST"]),
+        Route("/reviews/{review_id}/seen", review_call(reviews_seen), methods=["POST"]),
+        Route("/reviews/{review_id}/check", review_call(reviews_check), methods=["POST"]),
+        Route("/reviews/{review_id}/rate", review_call(reviews_rate), methods=["POST"]),
+        Route("/reviews/{review_id}/verify", review_call(reviews_verify), methods=["POST"]),
+        Route("/reviews/{review_id}/restore", review_call(reviews_restore), methods=["POST"]),
+        Route("/reviews/{review_id}/draft-reply", review_call(reviews_draft), methods=["POST"]),
+        Route("/reviews/{review_id}/reply", review_call(reviews_reply), methods=["POST"]),
+        Route("/review-rules", review_call(rules_list), methods=["GET"]),
+        Route("/review-rules", review_call(rules_create), methods=["POST"]),
+        Route("/review-rules/{rule_id}", review_call(rules_update), methods=["PUT"]),
+        Route("/review-rules/{rule_id}", review_call(rules_delete), methods=["DELETE"]),
+        Route("/priorities", prio_list, methods=["GET"]),
+        Route("/priorities/state", prio_state, methods=["POST"]),
+        Route("/priorities/reorder", prio_reorder, methods=["POST"]),
+        Route("/priorities/context", prio_context, methods=["GET"]),
+        Route("/me", me, methods=["GET"]),
+        Route("/priorities/summary", prio_summary, methods=["POST"]),
+        Route("/next-steps", next_steps, methods=["GET"]),
+        Route("/links", set_link, methods=["POST"]),
+        Route("/ask", ask_call(ask_start), methods=["POST"]),
+        Route("/ask", ask_call(ask_history), methods=["GET"]),
+        Route("/ask/export", ask_call(ask_export), methods=["GET"]),
+        Route("/ask/{ask_id}", ask_call(ask_thread), methods=["GET"]),
+        Route("/ask/{ask_id}/rate", ask_call(ask_rate), methods=["POST"]),
+        Route("/notes", notes_call(notes_list), methods=["GET"]),
+        Route("/notes", notes_call(notes_create), methods=["POST"]),
+        Route("/notes/{note_id}", notes_call(notes_get), methods=["GET"]),
+        Route("/notes/{note_id}", notes_call(notes_update), methods=["PUT"]),
+        Route("/notes/{note_id}", notes_call(notes_delete), methods=["DELETE"]),
+        Route("/notes/{note_id}/history", notes_call(notes_history)),
+        Route("/notes/{note_id}/history/{version}", notes_call(notes_version)),
+        Route("/notes/{note_id}/files", notes_call(notes_upload), methods=["POST"]),
+        Route("/notes/{note_id}/files/{name}", notes_call(notes_file)),
+    ])
+
+    async def auth(scope, receive, send):
+        if scope["type"] == "http" and scope["path"] != "/health":
+            given = dict(scope["headers"]).get(b"authorization", b"")
+            if scope["path"].startswith("/ingest/"):
+                ok = ingest_expected is not None and hmac.compare_digest(given, ingest_expected)
+            else:
+                ok = hmac.compare_digest(given, admin_expected)
+            if not ok:
+                return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+        await app(scope, receive, send)
+
+    return auth
+
+
+def main() -> None:
+    import uvicorn
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = config.load()
+    admin_token = os.environ.get("ADMIN_TOKEN", "")
+    ingest_token = os.environ.get("INGEST_TOKEN", "")
+    if len(admin_token) < 32:
+        raise SystemExit("ADMIN_TOKEN must be at least 32 characters")
+    if ingest_token and len(ingest_token) < 32:
+        raise SystemExit("INGEST_TOKEN must be at least 32 characters (or empty to turn ingestion off)")
+    data = Path(os.environ.get("HUB_DATA_DIR", "/data"))
+    out = Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))
+    db = HubDB(data / "hub.db")
+    code = CodeStore(data / "code.db")
+    publisher = Publisher(db, None, out, code)
+    notes = NoteStore(data / "notes", cfg.tz, on_change=publisher.notes_changed)
+    publisher.notes = notes
+    threading.Thread(target=publisher.run, name="publisher", daemon=True).start()
+    log.info("hub started; ingestion %s; new notes are %s", "on" if ingest_token else "off (no INGEST_TOKEN)",
+             "searched" if db.settings()["index_notes"] else "not searched (index_notes is off)")
+    reviews = Reviews(db, code, db.settings, db.connectors_with_secrets,
+                      search_url=os.environ.get("SEARCH_URL", "http://notesearch-mcp:8765"),
+                      search_token=os.environ.get("SEARCH_TOKEN", ""),
+                      enricher_url=os.environ.get("ENRICHER_URL", "http://notesearch-enricher:8766"),
+                      admin_token=admin_token)
+    threading.Thread(target=reviews.watch_loop, name="review-watcher", daemon=True).start()
+    priorities = Priorities(db, db.settings, reviews.search_url, reviews.search_token, reviews.enricher_url, admin_token,
+                            cfg.owner_names, reviews, today=lambda: datetime.now(cfg.tz).date())
+    from .reports import Reports
+    priorities.reports = Reports(db, db.settings, reviews.enricher_url, admin_token,
+                                 today=lambda: datetime.now(cfg.tz).date())
+    ask = Ask(db, db.settings, reviews.search_url, reviews.search_token, reviews.enricher_url, admin_token,
+              priorities, today=lambda: datetime.now(cfg.tz).date(), owner_names=cfg.owner_names)
+    ask.reviews = reviews  # questions about a PR review
+    uvicorn.run(build_app(db, notes, publisher, admin_token, ingest_token, code, reviews, priorities, ask),
+                host="0.0.0.0",
+                port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning")

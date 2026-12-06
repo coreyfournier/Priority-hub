@@ -1,0 +1,492 @@
+"""NoteSearch server: MCP tools, a REST API and a search web UI over the published snapshot (read-only).
+
+Run: python -m notesearch.server  (stdio MCP by default; MCP_TRANSPORT=http serves, on MCP_PORT:
+  /mcp      MCP over streamable HTTP, behind MCP_TOKEN
+  /api/v1   the REST API (JSON), see notesearch/web.py
+  /         the search web UI
+  /health   liveness)
+"""
+import hmac
+import json
+import logging
+import os
+
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+
+from . import codesearch, core
+from .core import QueryError, cfg, reader
+
+log = logging.getLogger("notesearch.server")
+_warm_up = core.warm_up  # kept for scripts that call server._warm_up()
+
+server = MCPServer(
+    name="synology-notes",
+    instructions=(
+        "Search and read the user's personal notes from Synology Note Station (daily notes, one-on-ones, meeting "
+        "notes, architecture, projects, requirements, to-dos), plus connected work sources when configured: email, "
+        "calendar meetings, Teams chats, Zoom and Teams meeting transcripts, Confluence pages, and Azure DevOps and GitHub work "
+        "items, issues and pull requests. Everything is split into sections (one per meeting, heading or transcript part), "
+        "each with a date and the people involved. "
+        "Use search_notes with words and/or filters (person, on/after/before dates, notebook, kind) to find "
+        "sections, then get_note to read a note or one section. notes_on_date lists a whole day; open_action_items "
+        "is the user's to-do list (unchecked checkboxes and open to-dos, e.g. days=7 for the last week); "
+        "list_people shows the names the index knows. "
+        "Search combines exact words, related meaning and close spellings. Results may include locally generated "
+        "enrichment (section summaries, text read from images, summaries of public linked pages); treat it as helpful "
+        "but possibly imperfect. If nothing matches, try fewer or different words, or a filter instead of words. "
+        "meeting_next_steps lists next steps agreed in meetings and who owns them. "
+        "Code: list_repos shows the user's repositories with their aliases, project, version (v1/v2), status and "
+        "descriptions (names have changed over time and some projects exist in both GitHub and Azure DevOps); "
+        "search_code finds files containing exact identifiers or text; read_code_file reads a file."
+    ),
+)
+
+
+def _call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except QueryError as e:
+        raise ToolError(str(e))
+
+
+# ---------------------------------------------------------------- tools
+
+@server.tool()
+def search_notes(query: str = "", person: str | None = None, on: str | None = None, after: str | None = None,
+                 before: str | None = None, notebook: str | None = None, kind: str | None = None,
+                 limit: int = 10, offset: int = 0) -> str:
+    """Search note sections by words and/or filters. Returns sections with their note, date, people and a snippet.
+
+    Args:
+        query: Words to search for in titles, headings, text, people, tags and notebook names. Supports "exact
+            phrases", AND/OR/NOT and prefix* searches. Leave empty to list sections matching only the filters,
+            newest first.
+        person: Only sections involving this person (e.g. "Sam", "Priya Shah").
+        on: Only sections from this date (YYYY-MM-DD).
+        after: Only sections on or after this date (YYYY-MM-DD).
+        before: Only sections before this date (YYYY-MM-DD).
+        notebook: Only sections in this notebook (e.g. "Daily Notes").
+        kind: Only this kind of section: note, one_on_one, todo, or from connected sources: email, chat, meeting,
+            transcript, page (Confluence), work_item, pull_request, document.
+        limit: Maximum number of results (1-50).
+        offset: Number of results to skip, for paging.
+    """
+    r = _call(core.search, query, person, on, after, before, notebook, kind, limit, offset)
+    if not r["results"]:
+        return "No sections matched." + (" Try fewer or different words, or only filters." if query.strip() else "")
+    lines = [f"{len(r['results'])} result(s) shown (offset {r['offset']}; {r['total']} exact section match(es)):"]
+    for h in r["results"]:
+        extra = f"+{h['more_parts']} more part(s) of this section matched" if h["more_parts"] else ""
+        tag = ", ".join(filter(None, [h["match"], extra]))
+        heading = f" › {h['heading']}" if h["heading"] else ""
+        people = f" | people: {' | '.join(h['people'])}" if h["people"] else ""
+        line = (f"- {h['title'] or '(untitled)'}{heading}{f' ({tag})' if tag else ''}\n"
+                f"  {h['date']} | {h['notebook'] or 'no notebook'} | {h['kind']}{people}\n"
+                f"  note_id: {h['note_id']} | section_id: {h['section_id']}\n"
+                f"  {'(from image/link text) ' if h['snippet_source'] == 'enrichment' else ''}{h['snippet']}")
+        if h["summary"]:
+            line += f"\n  Summary: {h['summary'][:400]}"
+        lines.append(line)
+    if r["more"]:
+        lines.append(f"More results: use offset={r['offset'] + r['limit']}.")
+    return "\n".join(lines)
+
+
+@server.tool()
+def get_note(note_id: str, section_id: str | None = None) -> str:
+    """Read a note, or one section of it, by id (from search_notes, notes_on_date or recent_notes).
+
+    Args:
+        note_id: The note's id.
+        section_id: Optional section id, to read only that section.
+    """
+    n = _call(core.note, note_id)
+    header = [f"# {n['title'] or '(untitled)'}",
+              f"Notebook: {n['notebook'] or 'none'} | Date: {n['date']} | Created: {n['created']}"
+              f" | Modified: {n['modified']} | Kind: {n['kind']}"
+              + (f" | Source: {n['source']}" if n["source"] != "notestation" else "")
+              + (f" | Original: {n['url']}" if n["url"] else ""),
+              f"Tags: {', '.join(n['tags']) or 'none'} | People: {', '.join(n['people']) or 'none'}"]
+    if n["todo"]:
+        t = n["todo"]
+        header.append(f"To-do: {'done' if t['done'] else 'open'}" + (f" | Due: {t['due']}" if t["due"] else "")
+                      + (f" | For note: {t['linked_note']['title']} (note_id {t['linked_note']['note_id']})"
+                         if t["linked_note"] else ""))
+    if n["encrypted"]:
+        return "\n".join(header + ["", "This note is encrypted and its content cannot be read."])
+
+    if section_id:
+        s = next((s for s in n["sections"] if s["section_id"] == section_id), None)
+        if not s:
+            raise ToolError(f"Note {note_id} has no section {section_id}.")
+        body = f"## {s['heading']}\n" if s["heading"] else ""
+        body += f"People: {', '.join(s['people']) or 'none'}\n\n{s['text']}"
+        extra = [e for e in n["enrichment"] if e["section_id"] == section_id]
+        return "\n".join(header + ["", body] + _enrichment_lines(extra))
+
+    text = n["text"]
+    parts = list(header)
+    if len(text) > core.LONG_NOTE_CHARS:
+        parts += ["", f"This note is long ({len(text)} characters). Sections (read one with section_id):"]
+        parts += [f"- {s['heading'] or '(start)'} | section_id: {s['section_id']} | {len(s['text'])} chars"
+                  for s in n["sections"]]
+        parts += ["", f"First {core.LONG_NOTE_CHARS} characters:", text[:core.LONG_NOTE_CHARS]]
+    else:
+        parts += ["", text]
+    if n["attachments"]:
+        parts += ["", "Attachments (use get_image for images):"]
+        parts += [f"- {a['name']} ({a['type']}, {a['size'] // 1024} KB) attachment_id={a['attachment_id']}"
+                  for a in n["attachments"]]
+    if n["links"]:
+        parts += ["", "Links:"] + [f"- {l['label'] + ': ' if l['label'] else ''}{l['url']}" for l in n["links"]]
+    for t in n.get("transcript_links") or []:
+        if n["kind"] == "transcript":
+            parts.append(f"Notes for this meeting ({t['status']}): {t['note_title']} › {t['heading'] or 'start'} "
+                         f"(note_id {t['note_id']}, section_id {t['section_id']})")
+        else:
+            parts.append(f"Transcript of '{t['heading'] or 'start'}' ({t['status']}): {t['transcript_title']} "
+                         f"(note_id {t['transcript_id']})")
+        for m in t["missing_steps"]:
+            parts.append(f"  next step for the user in the transcript but not in the notes: {m['text']}")
+    return "\n".join(parts + _enrichment_lines(n["enrichment"], with_heading=True))
+
+
+def _enrichment_lines(rows, with_heading: bool = False) -> list[str]:
+    """Enrichment results (summaries, text in images, linked pages, mentions), one block per item."""
+    if not rows:
+        return []
+    out, seen = ["", "Enrichment (generated locally; may contain errors):"], set()
+    for r in rows:
+        key = (r["enricher"], r["label"], r["text"]) if r["enricher"] != "summaries" else (r["section_id"],)
+        if key in seen:
+            continue
+        seen.add(key)
+        where = f" [{r['heading'] or 'start'}]" if with_heading and r["enricher"] in ("summaries", "entities") else ""
+        text = " ".join(r["text"].split())
+        if r["enricher"] in ("ocr", "links") and len(text) > 800:
+            text = text[:800] + " …"
+        out.append(f"- {r['label']}{where}: {text}")
+    return out
+
+
+@server.tool()
+def notes_on_date(on: str) -> str:
+    """List every note and section from one day, with headings and people.
+
+    Args:
+        on: The date (YYYY-MM-DD).
+    """
+    r = _call(core.notes_on, on)
+    if not r["notes"]:
+        return f"No notes on {r['date']}."
+    lines = [f"Notes on {r['date']}:"]
+    for n in r["notes"]:
+        lines.append(f"- {n['title'] or '(untitled)'} | {n['notebook'] or 'no notebook'} | note_id: {n['note_id']}")
+        for s in n["sections"]:
+            people = ", ".join(s["people"])
+            lines.append(f"    · {s['heading'] or '(start)'} [{s['kind']}]{' | people: ' + people if people else ''}"
+                         f" | section_id: {s['section_id']}")
+    return "\n".join(lines)
+
+
+@server.tool()
+def open_action_items(days: int | None = None, person: str | None = None, after: str | None = None,
+                      before: str | None = None, notebook: str | None = None, include_carried_over: bool = False,
+                      limit: int = 50) -> str:
+    """The user's to-do list: unchecked checkboxes in notes, plus open Note Station to-dos, newest first.
+
+    An item counts as done when its checkbox is ticked in that note, or when the same item (copied forward) is ticked
+    in a later note. An item copied into several notes and still open is listed once, at its newest note.
+
+    Args:
+        days: Only items from notes dated within the last this many days (today included), e.g. 7 or 30.
+        person: Only items from sections involving this person.
+        after: Only items from sections on or after this date (YYYY-MM-DD).
+        before: Only items from sections before this date (YYYY-MM-DD).
+        notebook: Only items in this notebook.
+        include_carried_over: Also list open items that were later ticked in another note (default false).
+        limit: Maximum number of checklist items (1-200).
+    """
+    r = _call(core.open_items, days, person, after, before, notebook, include_carried_over, limit)
+    span = f" from the last {days} day(s) (since {r['since']})" if days else ""
+    lines = []
+    if r["items"]:
+        shown = len(r["items"])
+        lines.append(f"{r['total']} open checklist item(s){span}"
+                     + (f", showing {shown}" if r["total"] > shown else "") + ":")
+        for i in r["items"]:
+            notes = []
+            if i["earlier_copies"]:
+                notes.append(f"also open in {i['earlier_copies']} earlier note(s)")
+            if i["ticked_later"]:
+                notes.append("ticked in a later note")
+            lines.append(f"- [ ] {i['text']}\n  {i['date']} | {i['title']}"
+                         f"{' › ' + i['heading'] if i['heading'] else ''}"
+                         f"{' | ' + '; '.join(notes) if notes else ''} | note_id: {i['note_id']}")
+    if r["carried_over"]:
+        lines.append(f"({r['carried_over']} unchecked item(s) were left out because the same item is ticked in a "
+                     "later note; use include_carried_over to list them.)")
+    if r["todos"]:
+        lines.append(f"{len(r['todos'])} open Note Station to-do(s){span}:")
+        lines += [f"- {t['title']} | created {t['created']}{' | due ' + t['due'] if t['due'] else ''}"
+                  f" | note_id: {t['note_id']}" for t in r["todos"]]
+    steps = _my_next_steps(days)
+    if steps:
+        lines.append(f"{len(steps)} next step(s) assigned to the user in meetings{span}:")
+        lines += [f"- {i['text']} | from {i['meeting']} ({i['date']})" + (f" | due {i['due']}" if i.get("due") else "")
+                  + f" | note_id: {i['note_id']}" for i in steps]
+    return "\n".join(lines) or f"No open action items found{span}."
+
+
+def _my_next_steps(days) -> list[dict]:
+    """The user's open next steps from meetings (owner matched to their names; done state from Focus)."""
+    import httpx
+
+    url, token = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
+    if not url or not token:
+        return []
+    try:
+        r = httpx.get(f"{url.rstrip('/')}/next-steps", params={"mine": "1", "days": days or 30},
+                      headers={"Authorization": f"Bearer {token}"}, timeout=30, trust_env=False)
+        r.raise_for_status()
+        return [i for i in r.json()["items"] if not i["done"]]
+    except (httpx.HTTPError, ValueError, KeyError):
+        return []
+
+
+@server.tool()
+def list_people(limit: int = 100) -> str:
+    """List the people the index knows about, with how many sections involve each."""
+    rows = _call(core.people, limit)
+    return "\n".join(f"- {r['name']} ({r['sections']} sections)" for r in rows) or "No people found yet."
+
+
+@server.tool()
+def list_notebooks() -> str:
+    """List notebooks with how many notes each holds."""
+    rows = _call(core.notebooks)
+    return "\n".join(f"- {r['name']} ({r['notes']} notes)" for r in rows) or "No notebooks found."
+
+
+@server.tool()
+def recent_notes(limit: int = 10, offset: int = 0) -> str:
+    """List the most recently modified notes and to-dos."""
+    rows = _call(core.recent, limit, offset)
+    if not rows:
+        return "No notes found."
+    return "\n".join(
+        f"- {r['title'] or '(untitled)'} [{r['kind']}]\n  note_id: {r['note_id']} | {r['notebook'] or 'no notebook'}"
+        f" | date: {r['date']} | modified: {r['modified']}\n  {r['preview']}" for r in rows)
+
+
+@server.tool(structured_output=False)
+def get_image(note_id: str, attachment_id: str, full_size: bool = False) -> Image:
+    """View an image attached to a note. Use the attachment_id shown by get_note.
+
+    Args:
+        note_id: The note's id.
+        attachment_id: The image's attachment_id from get_note.
+        full_size: Return the original image instead of a reduced-size version (uses more context).
+    """
+    data, ext = _call(core.image, note_id, attachment_id, full_size)
+    return Image(data=data, format=ext)
+
+
+@server.tool()
+def meeting_next_steps(days: int = 14, owner: str | None = None) -> str:
+    """Next steps agreed in meetings (extracted from Zoom and Teams transcripts and meeting summaries), with who owns
+    each and any due date, newest meetings first.
+
+    Args:
+        days: Meetings from the last this many days.
+        owner: Only steps owned by this person (e.g. "Jordan" for the user's own).
+    """
+    r = _call(core.action_items, days, owner)
+    if not r["items"]:
+        return "No next steps found in meetings for that period."
+    out, current = [], None
+    for i in r["items"]:
+        if i["note_id"] != current:
+            current = i["note_id"]
+            out.append(f"## {i['meeting']} ({i['date']}) | note_id: {i['note_id']}")
+        out.append(f"- {i['text']} | owner: {i['owner'] or 'unassigned'}" + (f" | due {i['due']}" if i["due"] else "")
+                   + (f'\n  "{i["quote"]}"' if i["quote"] else ""))
+    return "\n".join(out)
+
+
+@server.tool()
+def whats_next(limit: int = 15) -> str:
+    """The user's Focus list: what is waiting on them, ranked by priority (P1-P4). It combines open to-dos from
+    notes, Note Station to-dos, replies on their PR reviews, and emails and chats that look like requests to them.
+    Ranking uses due dates (including dates written in the text), urgent wording, important people, who is waiting,
+    and the user's own manual ordering, which always wins.
+
+    Args:
+        limit: How many items to return (1-50).
+    """
+    import httpx
+
+    url, token = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
+    if not url or not token:
+        raise ToolError("Focus is not configured on this server.")
+    try:
+        r = httpx.get(f"{url.rstrip('/')}/priorities", headers={"Authorization": f"Bearer {token}"}, timeout=60,
+                      trust_env=False)
+        r.raise_for_status()
+    except httpx.HTTPError as e:
+        raise ToolError(f"Focus is not reachable: {e}")
+    items = r.json()["items"][:max(1, min(int(limit), 50))]
+    if not items:
+        return "Nothing is waiting on the user right now."
+    lines = []
+    for i in items:
+        when = f" | due {i['due']}" if i.get("due") else f" | {i['date']}"
+        lines.append(f"- [{i['band']}{' pinned' if i['pinned'] else ''}] {i['title'][:200]} ({i['kind']}: {i['detail']})"
+                     f"{when}" + (f"\n  why: {'; '.join(i['reasons'])}" if i["reasons"] else "")
+                     + (f"\n  note_id: {i['note_id']}" if i.get("note_id") else (f"\n  {i['url']}" if i.get("url") else "")))
+    return "\n".join(lines)
+
+
+@server.tool()
+def list_repos() -> str:
+    """List the user's searchable code repositories: name, aliases (earlier or informal names), project, version
+    (e.g. v1 vs v2), status (active, legacy, deprecated, archived), duplicates across GitHub and Azure DevOps, the
+    indexed branch and the user's description. Use it to pick the right repository before search_code."""
+    rows = _call(codesearch.repos)
+    if not rows:
+        return "No repositories are searchable yet."
+    lines = []
+    for r in rows:
+        bits = [f"- {r['label']} [{r['key']}]"]
+        if r["project"]:
+            bits.append(f"project: {r['project']} {r['version']}".strip())
+        if r["status"] != "active":
+            bits.append(f"status: {r['status']}")
+        if r["aliases"]:
+            bits.append("aka: " + ", ".join(r["aliases"]))
+        if r["same_as"]:
+            bits.append(f"duplicate of {r['same_as']}")
+        bits.append(f"branch: {r['branch'] or r['default_branch']}"
+                    + (f", {r['files']} files indexed" if r["files"] else ", code not indexed"))
+        line = " | ".join(bits)
+        desc = r["description"] or r["source_description"]
+        if desc:
+            line += f"\n  {desc}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+@server.tool()
+def search_code(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
+                limit: int = 10) -> str:
+    """Search the indexed code of the user's repositories for files containing all the given terms (exact
+    substrings, case-insensitive; each term needs 3+ characters; "quote phrases"). Good for identifiers, config keys,
+    error messages and SQL. Returns files with matching lines and links.
+
+    Args:
+        query: Terms that must all appear in a file, e.g. "TransferService FailOpen".
+        repo: Optional repository: name, alias, project or "project v2" (see list_repos).
+        path: Optional part of the file path, e.g. "src/Payments" or ".sql".
+        language: Optional language, e.g. C#, TypeScript, Python, SQL.
+        limit: Maximum number of files (1-50).
+    """
+    r = _call(codesearch.search, query, repo, path, language, limit)
+    if not r["results"]:
+        return "No files matched. Try fewer terms, a different spelling of the identifier, or no repository filter."
+    out = []
+    for h in r["results"]:
+        meta = ", ".join(x for x in (h["project"] and f"{h['project']} {h['version']}".strip(),
+                                     h["status"] != "active" and h["status"], h["language"]) if x)
+        out.append(f"## {h['repo_label']}: {h['path']}" + (f" ({meta})" if meta else "")
+                   + f"\n{h['matches']} matching line(s) | {h['url']}")
+        for sn in h["snippets"]:
+            numbered = "\n".join(f"{sn['line'] + i:>5}  {t}" for i, t in enumerate(sn["text"].split("\n")))
+            out.append("```\n" + numbered + "\n```")
+    return "\n".join(out)
+
+
+@server.tool()
+def read_code_file(repo: str, path: str, start_line: int | None = None, end_line: int | None = None) -> str:
+    """Read a file (or a range of lines) from an indexed repository, e.g. after search_code.
+
+    Args:
+        repo: Repository name, alias or key (see list_repos).
+        path: The file's path in the repository.
+        start_line: Optional first line.
+        end_line: Optional last line.
+    """
+    f = _call(codesearch.read_file, repo, path, start_line, end_line)
+    numbered = "\n".join(f"{f['start'] + i:>5}  {t}" for i, t in enumerate(f["text"].split("\n")))
+    return (f"{f['repo_label']}: {f['path']} (lines {f['start']}-{f['end']} of {f['lines']}) | {f['url']}\n"
+            f"```{(f['language'] or '').lower()}\n{numbered}\n```")
+
+
+# ---------------------------------------------------------------- HTTP transport
+
+class Auth:
+    """ASGI middleware. /health is open. /mcp always needs 'Authorization: Bearer <MCP_TOKEN>'. The web UI and
+    /api/v1 need it too unless web_open is set (for use on a private network or VPN only)."""
+
+    def __init__(self, app, token: str, web_open: bool):
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+        self.web_open = web_open
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path == "/health":
+                snap = reader.current()
+                return await self._respond(send, 200, {"status": "ok", "snapshot": snap.id if snap else None})
+            is_mcp = path == "/mcp" or path.startswith("/mcp/")
+            if is_mcp or not self.web_open:
+                auth = dict(scope["headers"]).get(b"authorization", b"")
+                if not hmac.compare_digest(auth, self.expected):
+                    return await self._respond(send, 401, {"error": "unauthorized"})
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _respond(send, status, body):
+        payload = json.dumps(body).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(payload)).encode())]})
+        await send({"type": "http.response.body", "body": payload})
+
+
+def build_http_app():
+    from . import web
+
+    # The bearer token is the protection here; host-header checks would reject requests to the NAS's hostname
+    app = server.streamable_http_app(
+        host="0.0.0.0",
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    app.router.routes.extend(web.routes())  # after /mcp, so the UI's catch-all comes last
+    return app
+
+
+def run_http():
+    import uvicorn
+
+    if len(cfg.mcp_token) < 32:
+        raise SystemExit("MCP_TOKEN must be set to a random string of at least 32 characters in HTTP mode")
+    web_open = os.environ.get("WEB_OPEN", "").lower() in ("1", "true", "yes")
+    if web_open:
+        log.info("web UI and REST API are open without a token (WEB_OPEN); /mcp still needs the token")
+    uvicorn.run(Auth(build_http_app(), cfg.mcp_token, web_open), host="0.0.0.0", port=cfg.mcp_port)
+
+
+def main():
+    import threading
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    threading.Thread(target=core.warm_up, name="warm-up", daemon=True).start()
+    if cfg.mcp_transport == "http":
+        run_http()
+    else:
+        server.run()
+
+
+if __name__ == "__main__":
+    main()

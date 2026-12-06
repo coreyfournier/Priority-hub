@@ -1,0 +1,1810 @@
+"""PR reviews: fetch a pull request, gather context from notes, sources and code, apply the user's rules with a model,
+and post the comments the user selects.
+
+Flow (one background job per review):
+1. Fetch the PR (GitHub or Azure DevOps): title, description, changed files with diffs, existing discussion, and for
+   Azure DevOps its linked work items.
+2. Plan: a small model turns the PR into search queries (topics, people, decisions, identifiers).
+3. Gather: search notes and ingested sources (meetings, transcripts, chats, email, pages) and other repositories'
+   code through the server's REST API; add the repository catalog's descriptions and the user's rules.
+4. Review: a stronger model returns findings as JSON. Each has a comment to post (self-contained, never quoting
+   private notes) and a private rationale with cited sources, shown only to the user.
+5. Post: only what the user selects, after editing, as inline comments where the line is in the diff.
+"""
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import re
+import threading
+import time
+import traceback
+import urllib.parse
+import uuid
+
+import httpx
+
+log = logging.getLogger("notesearch.hub")
+
+MAX_FILES = 80
+MAX_FILE_DIFF_CHARS = 15_000
+MAX_DIFF_CHARS = 120_000
+MAX_CONTEXT_CHARS = 45_000
+MAX_CODE_CONTEXT_CHARS = 20_000
+MAX_DISCUSSION_CHARS = 12_000   # the newest comments are kept when a PR's discussion is longer
+MAX_CONVENTIONS_CHARS = 16_000  # the repository's own instructions (CLAUDE.md, AGENTS.md, ...)
+CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md")  # also looked for in the folders of the changed files
+ROOT_CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md")
+SEVERITIES = ("blocker", "major", "minor", "nit", "question")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS review_rules (
+    id      TEXT PRIMARY KEY,
+    name    TEXT NOT NULL,
+    text    TEXT NOT NULL,
+    scope   TEXT NOT NULL DEFAULT 'all',   -- all, project:<name>, repo:<key>
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    id        TEXT PRIMARY KEY,
+    pr_url    TEXT NOT NULL,
+    host      TEXT NOT NULL DEFAULT '',
+    repo_key  TEXT NOT NULL DEFAULT '',
+    title     TEXT NOT NULL DEFAULT '',
+    status    TEXT NOT NULL,                -- running, done, failed
+    step      TEXT NOT NULL DEFAULT '',
+    error     TEXT NOT NULL DEFAULT '',
+    focus     TEXT NOT NULL DEFAULT '',
+    pr        TEXT NOT NULL DEFAULT '{}',   -- PR facts shown in the UI (no full diff)
+    context   TEXT NOT NULL DEFAULT '[]',   -- sources used, with ids for the UI
+    result    TEXT NOT NULL DEFAULT '{}',   -- summary, risk, findings
+    posted    TEXT NOT NULL DEFAULT '[]',
+    created   REAL NOT NULL,
+    finished  REAL
+);
+-- what happened on the PR after the review: replies to the reviewer's comments, new comments, resolved threads,
+-- merges; and the reviewer's own replies. Used for notifications and kept as training data.
+CREATE TABLE IF NOT EXISTS review_events (
+    review_id  TEXT NOT NULL,
+    event_id   TEXT NOT NULL,          -- host-specific comment id, or state:<state>
+    kind       TEXT NOT NULL,          -- reply, comment, thread_status, state, my_reply
+    finding_id TEXT NOT NULL DEFAULT '',
+    author     TEXT NOT NULL DEFAULT '',
+    body       TEXT NOT NULL DEFAULT '',
+    url        TEXT NOT NULL DEFAULT '',
+    data       TEXT NOT NULL DEFAULT '{}',
+    created    REAL NOT NULL,
+    seen       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (review_id, event_id)
+);
+-- every thread on a watched PR that you started or took part in (posted here or by hand on the host), with the
+-- latest judgment: resolved, check (they say it's fixed: verify), reply (they need an answer), waiting (on them)
+CREATE TABLE IF NOT EXISTS review_threads (
+    review_id     TEXT NOT NULL,
+    thread        TEXT NOT NULL,
+    path          TEXT NOT NULL DEFAULT '',
+    line          INTEGER,
+    status        TEXT NOT NULL DEFAULT '',
+    finding_id    TEXT NOT NULL DEFAULT '',
+    comments      TEXT NOT NULL DEFAULT '[]',  -- [{author, mine, body, created, event_id}]
+    last_activity TEXT NOT NULL DEFAULT '',     -- newest comment time or status, to know when to judge again
+    verdict       TEXT NOT NULL DEFAULT '',
+    reason        TEXT NOT NULL DEFAULT '',
+    evidence      TEXT NOT NULL DEFAULT '',
+    assessed_for  TEXT NOT NULL DEFAULT '',
+    assessed_at   REAL,
+    PRIMARY KEY (review_id, thread)
+);
+"""
+# columns added to reviews after the first version (added on start-up when missing)
+REVIEW_COLUMNS = {"watch": "INTEGER NOT NULL DEFAULT 0", "last_checked": "REAL", "pr_state": "TEXT NOT NULL DEFAULT ''",
+                  "context_text": "TEXT NOT NULL DEFAULT '[]'", "models": "TEXT NOT NULL DEFAULT '{}'",
+                  "me": "TEXT NOT NULL DEFAULT '{}'"}
+PROMPT_VERSION = "3"  # 3: repo conventions, severity by impact, the existing discussion used  # 2: no guessing from names, evidence quotes, findings checked against the code
+WATCH_DAYS_AFTER_CLOSE = 3
+REPLY_SYSTEM = """You help a senior engineering leader respond quickly to replies on their pull request review comments.
+Write the reviewer's reply: short, direct, professional, in their voice. Use the private context to decide the position,
+but never quote or mention private notes, 1:1s, transcripts, chats or emails, or who said what in them.
+Return JSON only: {"reply": "text to post", "rationale": "private: why, citing [S#] sources"}"""
+
+
+THREAD_SYSTEM = """You follow up on code review comments for a senior engineering leader. For one comment thread you get
+their comment, everything said since, the thread's status, and the current code at that spot in the pull request.
+Decide what the thread needs from them now:
+- "resolved": their point was addressed (the code shows the change, or the answer is reasonable) or no longer applies.
+- "check": the author says it's done or changed, but the code shown doesn't clearly confirm it, or it needs their eyes.
+- "reply": there is a question, pushback, disagreement or partial answer they should respond to.
+Judge from the code when it is given: say whether it shows the fix. Be concrete and brief.
+Return JSON only: {"verdict": "resolved|check|reply", "reason": "one or two sentences", "evidence": "a short quote of the relevant code or reply, or null"}"""
+PR_LINK = re.compile(r"https://(?:github\.com/[\w.\-]+/[\w.\-]+/pull/\d+|dev\.azure\.com/[^\s)\]]+?/pullrequest/\d+"
+                     r"|[\w\-]+\.visualstudio\.com/[^\s)\]]+?/pullrequest/\d+)")
+CHAT_MSG = re.compile(r"^(\d\d:\d\d) ([^:]{1,80}): (.*)$")
+TAG_DAYS = 14  # how far back chats are read for PRs you were tagged on
+RESOLVED_STATES = {"fixed", "closed", "wontfix", "bydesign", "resolved"}
+
+
+VERIFY_SYSTEM = """You check one finding from an automated code review against the actual code before a senior
+engineer sees it. The first reviewer saw only the diff with a few lines around each change, so it may have guessed
+what a variable holds, what a function does or the order things run in from their names.
+You get the finding and the real code at the pull request's latest commit: a window around the flagged line, every
+line in that file that uses the names the finding relies on, and definitions of those names from the PR's other
+changed files.
+Question: does the problem the finding describes actually exist in this code?
+- "yes": the code shown proves the problem is real.
+- "no": the code shown contradicts the finding (for example the variable holds something else, things run in a
+  different order, the value is set elsewhere, or the failing path can't happen). The finding is wrong.
+- "unsure": the code shown is not enough to tell either way.
+Work it out in "reason" first, citing the line numbers you relied on as path:line, then answer. If the problem is real, also judge
+its impact from the code: what actually happens when it occurs (fallbacks, retries, overall deadlines, who notices, is
+data lost). If that makes it less serious than claimed, give the lower severity (minor when it degrades but stays safe).
+Write exactly one JSON object.
+Return JSON only: {"reason": "one to three sentences citing lines", "problem_exists": "yes|no|unsure",
+"severity": "blocker|major|minor|nit|question, or null to keep it"}"""
+CODE_NAME = re.compile(r"`([^`\n]{2,100})`|\b([A-Za-z_][A-Za-z0-9_]*(?:_[A-Za-z0-9_]+|[a-z][A-Z][A-Za-z0-9_]*))\b")
+DEFINES = r"(\b(def|class|function|func|fn|interface|struct|enum|type|void|public|private|protected|internal|static|async|const|let|var)\b[^\n]*\b{n}\b|^\s*{n}\s*[:=])"
+VERIFY_FILE_CHARS = 45_000
+NEAR_LINES = 20  # existing comments this close to a finding's line are compared with it
+DUPLICATE_SYSTEM = """You compare one new code review finding with comments already on the pull request. Is the
+finding the same point as one of them (the same problem, not merely the same area)? Return JSON only:
+{"reason": "one sentence", "same_as": <the number of the matching comment, or null>}"""
+STOPWORDS = set("the a an and or of to in on for is are be it this that with as at by from not no but if then when "
+                "should would could can will may might must there their they them we you your our".split())
+VERIFY_OTHER_CHARS = 15_000
+
+
+def _code_names(text: str) -> list[str]:
+    """Identifiers a finding relies on: every name inside backticks (so `f(df_fe)` gives f and df_fe), and
+    snake_case or camelCase words elsewhere."""
+    out = []
+    skip = {"the", "this", "that", "none", "null", "true", "false", "self", "py", "cs", "js", "ts", "json", "yaml"}
+
+    def add(name):
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{2,}", name) and name not in out and name.lower() not in skip:
+            out.append(name)
+
+    for m in CODE_NAME.finditer(text or ""):
+        if m.group(1):
+            if re.fullmatch(r"[\w./\-]+\.[A-Za-z]{1,5}", m.group(1).strip()):
+                continue  # a file name, e.g. `score.py`
+            for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m.group(1)):
+                add(name)
+        else:
+            add(m.group(2))
+    return out[:12]
+
+
+def _windows(lines: list[str], at: int | None, names: list[str], budget: int, around: int = 60) -> str:
+    """Numbered excerpts: around the flagged line, every use of the names, and longer windows at their definitions."""
+    ranges = []
+    if at:
+        ranges.append((at - around, at + around))
+    for n in names:
+        rx, defs = re.compile(rf"\b{re.escape(n)}\b"), re.compile(DEFINES.replace("{n}", re.escape(n)))
+        hits = [i + 1 for i, l in enumerate(lines) if rx.search(l)]
+        for i in hits[:30]:
+            ranges.append((i - 3, i + 3))
+            if defs.search(lines[i - 1]):
+                ranges.append((i - 2, i + 30))
+    if not ranges:
+        ranges = [(1, 150)]
+    merged = []
+    for lo, hi in sorted((max(1, lo), min(len(lines), hi)) for lo, hi in ranges):
+        if merged and lo <= merged[-1][1] + 2:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    parts, used = [], 0
+    for lo, hi in merged:
+        chunk = "\n".join(f"{n:>6}  {lines[n - 1]}" for n in range(lo, hi + 1))
+        if used + len(chunk) > budget:
+            parts.append("      … (more omitted)")
+            break
+        used += len(chunk)
+        parts.append(chunk)
+    return "\n      …\n".join(parts)
+
+
+# the groups of sources a review can search, by result kind (code is looked up separately)
+SOURCE_GROUPS = {"notes": ("note", "one_on_one", "todo", "meeting", "transcript"),
+                 "messages": ("chat", "email"),
+                 "work": ("page", "work_item", "pull_request", "document")}
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z_][a-z0-9_]{2,}", (text or "").lower()) if w not in STOPWORDS}
+
+
+def _nearby_comments(f: dict, comments: list[dict]) -> list[dict]:
+    """Existing comments that could be the same point as a finding: on the same file within NEAR_LINES lines (or
+    anywhere in that file when either has no line), or for a general finding, comments sharing enough key words."""
+    out = []
+    mine = _words(" ".join([f.get("title", ""), f.get("comment", "")]))
+    for c in comments:
+        if f.get("file") and c.get("path") == f["file"]:
+            if not f.get("line") or not c.get("line") or abs(int(c["line"]) - int(f["line"])) <= NEAR_LINES:
+                out.append(c)
+        elif not f.get("file") and mine:
+            theirs = _words(c.get("text", ""))
+            if theirs and len(mine & theirs) / len(mine | theirs) >= 0.15:
+                out.append(c)
+    return out[:6]
+
+
+class ReviewError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- PR references
+
+def parse_pr(ref: str) -> dict:
+    """GitHub: https://github.com/o/r/pull/12 or o/r#12. Azure DevOps: https://dev.azure.com/org/project/_git/repo/
+    pullrequest/34 (or https://org.visualstudio.com/project/_git/repo/pullrequest/34)."""
+    ref = (ref or "").strip()
+    m = re.match(r"https?://([^/]+)/([^/]+)/([^/]+)/pull/(\d+)", ref)
+    if m and "dev.azure.com" not in m.group(1) and "visualstudio.com" not in m.group(1):
+        return {"host": "github", "web_host": m.group(1), "owner": m.group(2), "repo": m.group(3),
+                "number": int(m.group(4)), "key": f"github:{m.group(2)}/{m.group(3)}"}
+    m = re.match(r"^([\w.\-]+)/([\w.\-]+)#(\d+)$", ref)
+    if m:
+        return {"host": "github", "web_host": "github.com", "owner": m.group(1), "repo": m.group(2),
+                "number": int(m.group(3)), "key": f"github:{m.group(1)}/{m.group(2)}"}
+    m = re.match(r"https?://dev\.azure\.com/([^/]+)/([^/]+)/_git/([^/]+)/pullrequest/(\d+)", ref, re.I)
+    if m:
+        org, project, repo = (urllib.parse.unquote(x) for x in m.group(1, 2, 3))
+        return {"host": "ado", "org": org, "project": project, "repo": repo, "number": int(m.group(4)),
+                "key": f"ado:{org}/{project}/{repo}"}
+    m = re.match(r"https?://([^.]+)\.visualstudio\.com/([^/]+)/_git/([^/]+)/pullrequest/(\d+)", ref, re.I)
+    if m:
+        org, project, repo = m.group(1), urllib.parse.unquote(m.group(2)), urllib.parse.unquote(m.group(3))
+        return {"host": "ado", "org": org, "project": project, "repo": repo, "number": int(m.group(4)),
+                "key": f"ado:{org}/{project}/{repo}"}
+    raise ReviewError("Paste a pull request link: https://github.com/owner/repo/pull/12, owner/repo#12, or "
+                      "https://dev.azure.com/org/project/_git/repo/pullrequest/34")
+
+
+# ---------------------------------------------------------------- diffs with line numbers
+
+def number_patch(patch: str) -> tuple[str, set[int]]:
+    """A unified diff hunk text -> the same text with right-side (new file) line numbers, and the set of right-side
+    lines a comment can be attached to (added and context lines)."""
+    out, valid, right = [], set(), 0
+    for line in patch.splitlines():
+        m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if m:
+            right = int(m.group(1))
+            out.append(line)
+            continue
+        if line.startswith("-"):
+            out.append(f"      {line}")
+        elif line.startswith("+"):
+            out.append(f"{right:>5} {line}")
+            valid.add(right)
+            right += 1
+        else:
+            out.append(f"{right:>5} {line}")
+            valid.add(right)
+            right += 1
+    return "\n".join(out), valid
+
+
+def unified(old: str, new: str, path: str) -> str:
+    return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), f"a/{path}", f"b/{path}", n=3))
+
+
+# ---------------------------------------------------------------- hosts
+
+class GitHub:
+    def __init__(self, settings: dict, secrets: dict):
+        self.api = (settings.get("api_url") or "https://api.github.com").rstrip("/")
+        token = secrets.get("token")
+        if not token:
+            raise ReviewError("the github connector has no token")
+        self.h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"}
+
+    def _get(self, client, path, **params):
+        r = client.get(f"{self.api}{path}", headers=self.h, params=params or None)
+        if r.status_code >= 400:
+            raise ReviewError(f"GitHub {r.status_code} for {path}: {r.text[:200]}")
+        return r.json()
+
+    def fetch(self, client, ref) -> dict:
+        base = f"/repos/{ref['owner']}/{ref['repo']}"
+        pr = self._get(client, f"{base}/pulls/{ref['number']}")
+        files = []
+        for page in range(1, 5):
+            batch = self._get(client, f"{base}/pulls/{ref['number']}/files", per_page=100, page=page)
+            files += batch
+            if len(batch) < 100:
+                break
+        dated, threads = [], {}
+        for c in self._get(client, f"{base}/issues/{ref['number']}/comments", per_page=100):
+            dated.append((c.get("created_at", ""), f"{c['user']['login']} (conversation): {c.get('body') or ''}"))
+            threads[f"ic:{c['id']}"] = {"thread": f"ic:{c['id']}", "author": c["user"]["login"], "path": None,
+                                        "line": None, "status": "", "text": c.get("body") or "", "url": c.get("html_url", "")}
+        for c in self._get(client, f"{base}/pulls/{ref['number']}/comments", per_page=100):
+            where = f"{c.get('path')}:{c.get('line') or c.get('original_line') or ''}"
+            thread = f"reply in thread {c['in_reply_to_id']}" if c.get("in_reply_to_id") else f"thread {c['id']}"
+            dated.append((c.get("created_at", ""), f"{c['user']['login']} on {where} ({thread}): {c.get('body') or ''}"))
+            key = str(c.get("in_reply_to_id") or c["id"])
+            if key in threads:
+                threads[key]["text"] += f"\n{c['user']['login']}: {c.get('body') or ''}"
+            else:
+                threads[key] = {"thread": key, "author": c["user"]["login"], "path": c.get("path"),
+                                "line": c.get("line") or c.get("original_line"), "status": "",
+                                "text": c.get("body") or "", "url": c.get("html_url", "")}
+        try:
+            verdicts = self._get(client, f"{base}/pulls/{ref['number']}/reviews", per_page=100)
+        except ReviewError:
+            verdicts = []  # reviewers' verdicts are a nice-to-have
+        for rv_ in verdicts:
+            state = rv_.get("state", "")
+            if state in ("PENDING", "") or (state == "COMMENTED" and not (rv_.get("body") or "").strip()):
+                continue
+            verdict = {"APPROVED": "approved", "CHANGES_REQUESTED": "requested changes",
+                       "DISMISSED": "review dismissed", "COMMENTED": "commented"}.get(state, state.lower())
+            dated.append((rv_.get("submitted_at", ""), f"{(rv_.get('user') or {}).get('login', '')} {verdict}"
+                                                       + (f": {rv_['body']}" if (rv_.get("body") or "").strip() else "")))
+        discussion = [f"[{when[:10]}] {text}" for when, text in sorted(dated)]
+        return {
+            "title": pr.get("title", ""), "description": pr.get("body") or "", "author": pr["user"]["login"],
+            "url": pr.get("html_url", ""), "source_branch": pr["head"]["ref"], "target_branch": pr["base"]["ref"],
+            "head_commit": pr["head"]["sha"], "state": "merged" if pr.get("merged") else pr.get("state", ""),
+            "files": [{"path": f["filename"], "status": f.get("status", ""), "patch": f.get("patch") or "",
+                       "additions": f.get("additions", 0), "deletions": f.get("deletions", 0)} for f in files],
+            "discussion": discussion, "work_items": [], "comments": list(threads.values()),
+        }
+
+    def post(self, client, ref, pr: dict, body: str, comments: list[dict]) -> dict:
+        """Post one review. Returns {"url", "review_id", "refs": [one per comment: {"kind", "id", "url"}]}."""
+        url = f"{self.api}/repos/{ref['owner']}/{ref['repo']}/pulls/{ref['number']}/reviews"
+        inline_idx = [i for i, c in enumerate(comments) if c.get("file") and c.get("line")]
+        general_idx = [i for i in range(len(comments)) if i not in inline_idx]
+        text = body + "".join(f"\n\n{_general(comments[i])}" for i in general_idx)
+        payload = {"commit_id": pr["head_commit"], "event": "COMMENT", "body": text.strip(),
+                   "comments": [{"path": comments[i]["file"], "line": comments[i]["line"], "side": "RIGHT",
+                                 "body": comments[i]["comment"]} for i in inline_idx]}
+        r = client.post(url, headers=self.h, json=payload)
+        fallback = False
+        if r.status_code == 422 and inline_idx:
+            # a line GitHub doesn't accept as part of the diff: post everything in the review body instead
+            fallback = True
+            payload = {"commit_id": pr["head_commit"], "event": "COMMENT",
+                       "body": (body + "".join(f"\n\n{_general(c)}" for c in comments)).strip(), "comments": []}
+            r = client.post(url, headers=self.h, json=payload)
+        if r.status_code >= 400:
+            raise ReviewError(f"GitHub refused the review ({r.status_code}): {r.text[:300]}. Does the token have "
+                              "Pull requests: read and write?")
+        review = r.json()
+        review_url, review_id = review.get("html_url", ""), review.get("id")
+        refs = [{"kind": "review_body", "id": review_id, "url": review_url} for _ in comments]
+        if not fallback and inline_idx and review_id:
+            made = self._get(client, f"/repos/{ref['owner']}/{ref['repo']}/pulls/{ref['number']}/reviews/"
+                                     f"{review_id}/comments", per_page=100)
+            for i, m in zip(inline_idx, sorted(made, key=lambda x: x.get("id", 0))):
+                refs[i] = {"kind": "review_comment", "id": m["id"], "url": m.get("html_url", review_url)}
+        return {"url": review_url, "review_id": review_id, "refs": refs}
+
+    def me(self, client) -> dict:
+        u = self._get(client, "/user")
+        return {"id": str(u.get("id")), "login": u.get("login", ""), "name": u.get("name") or u.get("login", "")}
+
+    def poll(self, client, ref, since_iso: str | None) -> dict:
+        """PR state plus comments updated since a time: review comments and conversation comments."""
+        base = f"/repos/{ref['owner']}/{ref['repo']}"
+        pr = self._get(client, f"{base}/pulls/{ref['number']}")
+        params = {"per_page": 100, **({"since": since_iso} if since_iso else {})}
+        review_comments = []
+        for page in range(1, 6):  # all of them: a thread's opening comment may be older than the last check
+            batch = self._get(client, f"{base}/pulls/{ref['number']}/comments", per_page=100, page=page)
+            review_comments += batch
+            if len(batch) < 100:
+                break
+        issue_comments = self._get(client, f"{base}/issues/{ref['number']}/comments", **params)
+        out = []
+        for c in review_comments:
+            out.append({"id": f"rc:{c['id']}", "raw_id": c["id"], "kind": "review_comment",
+                        "author": c["user"]["login"], "author_id": str(c["user"].get("id")), "body": c.get("body") or "",
+                        "url": c.get("html_url", ""), "created": c.get("created_at", ""),
+                        "in_reply_to": c.get("in_reply_to_id"), "path": c.get("path"), "line": c.get("line"),
+                        "thread_key": str(c.get("in_reply_to_id") or c["id"])})
+        for c in issue_comments:
+            out.append({"id": f"ic:{c['id']}", "raw_id": c["id"], "kind": "issue_comment",
+                        "author": c["user"]["login"], "author_id": str(c["user"].get("id")), "body": c.get("body") or "",
+                        "url": c.get("html_url", ""), "created": c.get("created_at", ""), "in_reply_to": None})
+        state = "merged" if pr.get("merged") else pr.get("state", "")
+        return {"state": state, "comments": out, "threads": [], "head": (pr.get("head") or {}).get("sha", "")}
+
+    def review_requests(self, client, orgs: list[str]) -> list[dict]:
+        """Open PRs where your review is requested from you personally (not only through a team). GitHub clears the
+        request once you've reviewed."""
+        base = "is:pr is:open user-review-requested:@me archived:false"
+        found = {}
+        for query in ([f"{base} org:{o}" for o in orgs] if orgs else [base]):
+            for it in self._get(client, "/search/issues", q=query, per_page=100, sort="created",
+                                order="asc").get("items", []):
+                if it.get("state") == "open":
+                    found[it["html_url"]] = it
+        return [{"host": "github", "repo": it["repository_url"].split("/repos/", 1)[-1], "number": it["number"],
+                 "title": it.get("title", ""), "url": url, "author": (it.get("user") or {}).get("login", ""),
+                 "created": it.get("created_at", ""), "draft": bool(it.get("draft")), "required": None}
+                for url, it in found.items()]
+
+    def open_for_me(self, client, ref) -> dict | None:
+        """The PR if it's open, you didn't open it, and you haven't reviewed it yet; otherwise None."""
+        me = self.me(client)["login"]
+        base = f"/repos/{ref['owner']}/{ref['repo']}/pulls/{ref['number']}"
+        pr = self._get(client, base)
+        if pr.get("state") != "open" or pr.get("merged") or (pr.get("user") or {}).get("login") == me:
+            return None
+        reviews = self._get(client, f"{base}/reviews", per_page=100)
+        if any((r.get("user") or {}).get("login") == me and r.get("state") != "PENDING" for r in reviews):
+            return None
+        return {"host": "github", "repo": f"{ref['owner']}/{ref['repo']}", "number": ref["number"],
+                "title": pr.get("title", ""), "url": pr.get("html_url", ""), "author": (pr.get("user") or {}).get("login", ""),
+                "created": pr.get("created_at", ""), "draft": bool(pr.get("draft")), "required": None}
+
+    def file_text(self, client, ref, path: str, commit: str) -> str:
+        r = client.get(f"{self.api}/repos/{ref['owner']}/{ref['repo']}/contents/{urllib.parse.quote(path)}",
+                       headers={**self.h, "Accept": "application/vnd.github.raw"}, params={"ref": commit})
+        return r.text if r.status_code < 400 and "\x00" not in r.text[:2000] else ""
+
+    def reply(self, client, ref, event: dict, text: str) -> dict:
+        base = f"{self.api}/repos/{ref['owner']}/{ref['repo']}"
+        if event.get("kind") == "review_comment":
+            root = event.get("in_reply_to") or event["raw_id"]
+            r = client.post(f"{base}/pulls/{ref['number']}/comments/{root}/replies", headers=self.h, json={"body": text})
+        else:
+            r = client.post(f"{base}/issues/{ref['number']}/comments", headers=self.h, json={"body": text})
+        if r.status_code >= 400:
+            raise ReviewError(f"GitHub refused the reply ({r.status_code}): {r.text[:300]}")
+        return {"id": r.json().get("id"), "url": r.json().get("html_url", "")}
+
+
+class AzureDevOps:
+    API = "7.1"
+
+    def __init__(self, settings: dict, secrets: dict):
+        pat = secrets.get("pat")
+        if not pat:
+            raise ReviewError("the azure_devops connector has no personal access token")
+        import base64
+        self.h = {"Authorization": "Basic " + base64.b64encode(f":{pat}".encode()).decode()}
+        self.org_url = (settings.get("org_url") or "").rstrip("/")
+
+    def _base(self, ref) -> str:
+        org = self.org_url or f"https://dev.azure.com/{ref['org']}"
+        return (f"{org}/{urllib.parse.quote(ref['project'])}/_apis/git/repositories/"
+                f"{urllib.parse.quote(ref['repo'])}")
+
+    def _get(self, client, url, raw=False, **params):
+        r = client.get(url, headers=self.h, params={"api-version": self.API, **params})
+        if r.status_code >= 400:
+            raise ReviewError(f"Azure DevOps {r.status_code} for {url.split('/_apis/')[-1]}: {r.text[:200]}")
+        return r.text if raw else r.json()
+
+    def fetch(self, client, ref) -> dict:
+        base = self._base(ref)
+        pr = self._get(client, f"{base}/pullRequests/{ref['number']}")
+        src = (pr.get("lastMergeSourceCommit") or {}).get("commitId")
+        dst = (pr.get("lastMergeTargetCommit") or {}).get("commitId")
+        iterations = self._get(client, f"{base}/pullRequests/{ref['number']}/iterations").get("value", [])
+        changes = []
+        if iterations:
+            it = iterations[-1]["id"]
+            changes = self._get(client, f"{base}/pullRequests/{ref['number']}/iterations/{it}/changes",
+                                **{"$top": "500"}).get("changeEntries", [])
+        files = []
+        for ch in changes[:MAX_FILES]:
+            item = ch.get("item") or {}
+            path = (item.get("path") or "").lstrip("/")
+            if not path or item.get("isFolder"):
+                continue
+            kind = str(ch.get("changeType", ""))
+            old = "" if "add" in kind else self._content(client, base, path, dst)
+            new = "" if "delete" in kind else self._content(client, base, path, src)
+            files.append({"path": path, "status": kind, "patch": unified(old or "", new or "", path)[:MAX_FILE_DIFF_CHARS * 2]})
+        threads = self._get(client, f"{base}/pullRequests/{ref['number']}/threads").get("value", [])
+        dated, existing = [], []
+        for t in threads:
+            tctx = t.get("threadContext") or {}
+            where = tctx.get("filePath", "").lstrip("/")
+            line = (tctx.get("rightFileStart") or tctx.get("leftFileStart") or {}).get("line")
+            status = t.get("status") or "active"
+            texts = [c for c in t.get("comments", []) if c.get("commentType") in ("text", 1) and not c.get("isDeleted")]
+            if texts:
+                existing.append({"thread": str(t["id"]), "author": (texts[0].get("author") or {}).get("displayName", ""),
+                                 "path": where or None, "line": line, "status": status, "url": "",
+                                 "text": "\n".join(f"{(c.get('author') or {}).get('displayName', '')}: "
+                                                   f"{c.get('content') or ''}" for c in texts)[:3000]})
+            for c in t.get("comments", []):
+                if c.get("commentType") == "text" or c.get("commentType") == 1:
+                    dated.append((c.get("publishedDate", ""),
+                                  f"{(c.get('author') or {}).get('displayName', '')}"
+                                  f"{' on ' + where + (':' + str(line) if line else '') if where else ''}"
+                                  f" (thread {t['id']}, {status}): {c.get('content') or ''}"))
+        for v in pr.get("reviewers") or []:
+            vote = {10: "approved", 5: "approved with suggestions", -5: "is waiting for the author",
+                    -10: "rejected"}.get(v.get("vote", 0))
+            if vote:
+                dated.append(("", f"{v.get('displayName', '')} {vote} (current vote)"))
+        discussion = [f"[{when[:10]}] {text}" if when else text for when, text in sorted(dated)]
+        work_items = []
+        refs = self._get(client, f"{base}/pullRequests/{ref['number']}/workitems").get("value", [])
+        if refs:
+            org = self.org_url or f"https://dev.azure.com/{ref['org']}"
+            ids = ",".join(str(w["id"]) for w in refs[:20])
+            wi = self._get(client, f"{org}/_apis/wit/workitems", ids=ids,
+                           fields="System.Title,System.Description,Microsoft.VSTS.Common.AcceptanceCriteria")
+            for w in wi.get("value", []):
+                f = w.get("fields", {})
+                work_items.append(f"#{w['id']} {f.get('System.Title', '')}\n{_strip_html(f.get('System.Description') or '')}"
+                                  f"\n{_strip_html(f.get('Microsoft.VSTS.Common.AcceptanceCriteria') or '')}".strip())
+        return {
+            "title": pr.get("title", ""), "description": pr.get("description") or "",
+            "author": (pr.get("createdBy") or {}).get("displayName", ""),
+            "url": f"{self.org_url or 'https://dev.azure.com/' + ref['org']}/{urllib.parse.quote(ref['project'])}/_git/"
+                   f"{urllib.parse.quote(ref['repo'])}/pullrequest/{ref['number']}",
+            "source_branch": (pr.get("sourceRefName") or "").replace("refs/heads/", ""),
+            "target_branch": (pr.get("targetRefName") or "").replace("refs/heads/", ""),
+            "head_commit": src or "", "state": pr.get("status", ""), "files": files, "discussion": discussion,
+            "work_items": work_items, "comments": existing,
+        }
+
+    def _content(self, client, base, path, commit) -> str:
+        if not commit:
+            return ""
+        r = client.get(f"{base}/items", headers=self.h, params={
+            "path": "/" + path, "versionDescriptor.version": commit, "versionDescriptor.versionType": "commit",
+            "includeContent": "true", "$format": "text", "api-version": self.API})
+        if r.status_code == 404:
+            return ""
+        if r.status_code >= 400:
+            raise ReviewError(f"Azure DevOps {r.status_code} reading {path}")
+        return r.text if "\x00" not in r.text[:2000] else ""
+
+    def post(self, client, ref, pr: dict, body: str, comments: list[dict]) -> dict:
+        url = f"{self._base(ref)}/pullRequests/{ref['number']}/threads"
+        refs, overall = [], None
+        items = ([{"comment": body, "_overall": True}] if body.strip() else []) + comments
+        for c in items:
+            thread = {"comments": [{"parentCommentId": 0, "content": c["comment"], "commentType": 1}],
+                      "status": "active"}
+            if c.get("file") and c.get("line"):
+                thread["threadContext"] = {"filePath": "/" + c["file"],
+                                           "rightFileStart": {"line": c["line"], "offset": 1},
+                                           "rightFileEnd": {"line": c["line"], "offset": 1}}
+            r = client.post(url, headers=self.h, params={"api-version": self.API}, json=thread)
+            if r.status_code >= 400:
+                raise ReviewError(f"Azure DevOps refused a comment ({r.status_code}): {r.text[:300]}. Does the token "
+                                  f"have Code: read and write? {len(refs)} comment(s) were posted before this.")
+            ref_ = {"kind": "thread", "id": r.json().get("id"), "url": pr["url"]}
+            if c.get("_overall"):
+                overall = ref_
+            else:
+                refs.append(ref_)
+        return {"url": pr["url"], "overall": overall, "refs": refs}
+
+    def me(self, client) -> dict:
+        org = self.org_url or ""
+        r = self._get(client, f"{org}/_apis/connectionData", **{"api-version": "7.1-preview"})
+        u = r.get("authenticatedUser") or {}
+        return {"id": u.get("id", ""), "login": u.get("providerDisplayName", ""), "name": u.get("providerDisplayName", "")}
+
+    def poll(self, client, ref, since_iso: str | None) -> dict:
+        base = f"{self._base(ref)}/pullRequests/{ref['number']}"
+        pr = self._get(client, base)
+        threads = self._get(client, f"{base}/threads").get("value", [])
+        comments, thread_states = [], []
+        for t in threads:
+            tctx = t.get("threadContext") or {}
+            line = (tctx.get("rightFileStart") or tctx.get("leftFileStart") or {}).get("line")
+            thread_states.append({"id": t["id"], "status": t.get("status", ""),
+                                  "path": tctx.get("filePath", "").lstrip("/"), "line": line})
+            for c in t.get("comments", []):
+                if c.get("commentType") not in ("text", 1) or c.get("isDeleted"):
+                    continue
+                comments.append({"id": f"t:{t['id']}:{c['id']}", "raw_id": c["id"], "thread": t["id"],
+                                 "kind": "thread_comment", "author": (c.get("author") or {}).get("displayName", ""),
+                                 "author_id": (c.get("author") or {}).get("id", ""), "body": c.get("content") or "",
+                                 "url": "", "created": c.get("publishedDate", ""),
+                                 "in_reply_to": t["id"] if c.get("parentCommentId") else None,
+                                 "path": tctx.get("filePath", "").lstrip("/") or None, "line": line,
+                                 "thread_key": str(t["id"])})
+        return {"state": pr.get("status", ""), "comments": comments, "threads": thread_states,
+                "head": (pr.get("lastMergeSourceCommit") or {}).get("commitId", "")}
+
+    def file_text(self, client, ref, path: str, commit: str) -> str:
+        return self._content(client, self._base(ref), path, commit)
+
+    def review_requests(self, client) -> list[dict]:
+        if not self.org_url:
+            raise ReviewError("the azure_devops connector has no org_url")
+        me = self.me(client)["id"]
+        r = self._get(client, f"{self.org_url}/_apis/git/pullrequests", **{
+            "searchCriteria.reviewerId": me, "searchCriteria.status": "active", "$top": "500"})
+        out = []
+        for pr in r.get("value", []):
+            if pr.get("status") != "active" or (pr.get("createdBy") or {}).get("id") == me:
+                continue
+            mine = next((v for v in pr.get("reviewers") or [] if v.get("id") == me), None)
+            if not mine or mine.get("vote", 0) != 0 or mine.get("hasDeclined"):
+                continue  # only through a group, already voted, or declined
+            repo = pr.get("repository") or {}
+            project = (repo.get("project") or {}).get("name", "")
+            url = (f"{self.org_url}/{urllib.parse.quote(project)}/_git/{urllib.parse.quote(repo.get('name', ''))}"
+                   f"/pullrequest/{pr['pullRequestId']}")
+            out.append({"host": "ado", "repo": f"{project}/{repo.get('name', '')}", "number": pr["pullRequestId"],
+                        "title": pr.get("title", ""), "url": url,
+                        "author": (pr.get("createdBy") or {}).get("displayName", ""),
+                        "created": pr.get("creationDate", ""), "draft": bool(pr.get("isDraft")),
+                        "required": bool(mine.get("isRequired"))})
+        return out
+
+    def open_for_me(self, client, ref) -> dict | None:
+        """The PR if it's active, you didn't create it, and you haven't voted or declined; otherwise None."""
+        me = self.me(client)["id"]
+        pr = self._get(client, f"{self._base(ref)}/pullRequests/{ref['number']}")
+        if pr.get("status") != "active" or (pr.get("createdBy") or {}).get("id") == me:
+            return None
+        mine = next((v for v in pr.get("reviewers") or [] if v.get("id") == me), None)
+        if mine and (mine.get("vote", 0) != 0 or mine.get("hasDeclined")):
+            return None
+        org = self.org_url or f"https://dev.azure.com/{ref['org']}"
+        return {"host": "ado", "repo": f"{ref['project']}/{ref['repo']}", "number": ref["number"],
+                "title": pr.get("title", ""),
+                "url": f"{org}/{urllib.parse.quote(ref['project'])}/_git/{urllib.parse.quote(ref['repo'])}/pullrequest/{ref['number']}",
+                "author": (pr.get("createdBy") or {}).get("displayName", ""), "created": pr.get("creationDate", ""),
+                "draft": bool(pr.get("isDraft")), "required": bool(mine and mine.get("isRequired"))}
+
+    def reply(self, client, ref, event: dict, text: str) -> dict:
+        thread = event.get("thread")
+        url = f"{self._base(ref)}/pullRequests/{ref['number']}/threads"
+        if thread:
+            r = client.post(f"{url}/{thread}/comments", headers=self.h, params={"api-version": self.API},
+                            json={"content": text, "parentCommentId": event.get("raw_id") or 1, "commentType": 1})
+        else:
+            r = client.post(url, headers=self.h, params={"api-version": self.API},
+                            json={"comments": [{"parentCommentId": 0, "content": text, "commentType": 1}],
+                                  "status": "active"})
+        if r.status_code >= 400:
+            raise ReviewError(f"Azure DevOps refused the reply ({r.status_code}): {r.text[:300]}")
+        return {"id": r.json().get("id"), "url": ""}
+
+
+def _general(c: dict) -> str:
+    where = f"**{c['file']}{':' + str(c['line']) if c.get('line') else ''}** - " if c.get("file") else ""
+    return where + c["comment"]
+
+
+def _strip_html(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s or "")).strip()
+
+
+# ---------------------------------------------------------------- prompts
+
+PLAN_SYSTEM = ("You help a senior engineering leader review pull requests. Given a PR, list what to look up in their "
+               "notes, meeting transcripts, chats, emails, design pages and other code repositories so the review "
+               "reflects decisions already made. Return JSON only.")
+REVIEW_SYSTEM = """You are reviewing a pull request on behalf of a senior engineering leader, using their review rules
+and the context found in their notes, meeting transcripts, chats, emails, design pages and code.
+
+Return JSON only, in this shape:
+{"summary": "2-4 sentences: what the PR does and your overall view",
+ "risk": "low" | "medium" | "high",
+ "findings": [{"file": "path/in/repo or null", "line": <right-side line number from the diff, or null>,
+               "severity": "blocker" | "major" | "minor" | "nit" | "question",
+               "rule": <rule number or null>, "title": "short label",
+               "comment": "the comment to post on the PR",
+               "rationale": "private explanation for the reviewer, citing sources like [S3]",
+               "evidence": "the exact line(s) from the diff that show the problem, copied verbatim",
+               "impact": "what actually happens when it occurs, given the surrounding code",
+               "already_raised_by": "name of whoever already raised this in the PR's discussion, or null",
+               "sources": ["S3", ...]}],
+ "overall_comment": "optional short comment for the PR as a whole, or empty"}
+
+Rules for findings:
+- Report real problems and important questions only; prefer a few high-value findings over many small ones. No praise.
+- Check every applicable review rule. Cite the rule number when a finding comes from a rule.
+- Use the context: when notes, transcripts or design pages record how something must work (a decision, a requirement,
+  something a person said), check the PR against it and flag mismatches with the source in the rationale.
+- "line" must be a numbered line shown in that file's diff (the number at the start of the line); otherwise null.
+- Only claim what the code shown proves. The diff shows a few lines around each change, not whole files: never infer
+  what a variable holds, what a function does, or the order things run in from names alone. If a finding depends on
+  code you can't see (a definition, an earlier assignment, a caller), say so in the rationale and phrase the comment as
+  a question rather than a claim.
+- Rate severity by impact, not by the kind of problem. First work out what actually happens when it occurs: is
+  there a fallback, retry or default; does an overall deadline or limit contain it; who would notice; can data be lost,
+  corrupted or exposed. Write that in "impact". blocker: data loss or corruption, a security hole, an outage, or
+  breaking a stated requirement. major: wrong behaviour users or operations will hit. minor: degraded, slower or
+  costlier but safe (e.g. it falls back to the previous behaviour). nit: style and naming. question: you need the
+  author's intent.
+- Use the existing discussion on the PR. Don't raise a concern someone already raised that is still open: if you
+  would, set "already_raised_by" to their name and say in the rationale what you'd add. Don't re-raise a thread that is
+  fixed or closed unless the code shows the problem is still there. If a reply claims something ("handled elsewhere",
+  "can't happen") that the code you can see contradicts, say so.
+- The repository's conventions (its CLAUDE.md, AGENTS.md and similar files, when given) are rules too: flag changes
+  that break them and name the file in the rationale.
+- "evidence" must be copied verbatim from the diff. Every finding is checked against the full code afterwards, and
+  findings the code contradicts are dropped.
+- The "comment" is posted publicly on the PR under the reviewer's name. Make it self-contained and professional. Never
+  quote or mention private notes, 1:1s, transcripts, chats or emails, or who said what in them; state the expectation
+  as the reviewer's own position (e.g. "This flow should fail open when the risk service is down").
+- The "rationale" is private: explain why, and cite sources by their [S#] labels. Don't invent sources."""
+
+
+def _plan_prompt(pr: dict, repo: dict | None) -> str:
+    files = "\n".join(f"- {f['path']} ({f['status']}, +{f.get('additions', '?')}/-{f.get('deletions', '?')})"
+                      for f in pr["files"][:MAX_FILES])
+    diff = "\n".join(f["patch"][:3000] for f in pr["files"][:15])[:20000]
+    repo_bit = ""
+    if repo:
+        repo_bit = (f"Repository: {repo['label']} ({repo['full_name']}); project {repo['project']} {repo['version']}; "
+                    f"{repo['description']}\n")
+    return (f"{repo_bit}PR title: {pr['title']}\nPR description:\n{pr['description'][:4000]}\n\n"
+            + (f"Linked work items:\n" + "\n".join(pr["work_items"])[:4000] + "\n\n" if pr["work_items"] else "")
+            + f"Changed files:\n{files}\n\nDiff excerpt:\n{diff}\n\n"
+            'Return JSON: {"note_queries": [up to 6 short search queries for decisions, requirements, designs and '
+            'discussions about this change, e.g. a process name, feature or system name], "people": [people likely '
+            'involved, if named], "code_queries": [up to 4 exact identifiers (class, function, table or config names) '
+            'worth looking up in other repositories]}')
+
+
+def _diff_text(pr: dict) -> tuple[str, dict[str, set[int]]]:
+    parts, valid, used = [], {}, 0
+    for f in pr["files"]:
+        numbered, lines = number_patch(f["patch"] or "")
+        valid[f["path"]] = lines
+        if not numbered:
+            parts.append(f"### {f['path']} ({f['status']}, no text diff)")
+            continue
+        if len(numbered) > MAX_FILE_DIFF_CHARS:
+            numbered = numbered[:MAX_FILE_DIFF_CHARS] + "\n… (diff truncated)"
+        if used + len(numbered) > MAX_DIFF_CHARS:
+            parts.append(f"### {f['path']} (diff omitted: the PR is large)")
+            continue
+        used += len(numbered)
+        parts.append(f"### {f['path']} ({f['status']})\n{numbered}")
+    return "\n\n".join(parts), valid
+
+
+def _discussion_text(discussion: list[str]) -> str:
+    """The PR's discussion, oldest first; when it's long, the newest comments are kept."""
+    kept, used = [], 0
+    for line in reversed(discussion):
+        if used + len(line) > MAX_DISCUSSION_CHARS:
+            break
+        kept.append(line)
+        used += len(line)
+    left_out = len(discussion) - len(kept)
+    return (f"({left_out} earlier comment(s) not shown)\n" if left_out else "") + "\n".join(reversed(kept))
+
+
+def _conventions_text(conventions: list[dict]) -> str:
+    return "\n\n".join(f"### {c['path']}\n{c['text']}" for c in conventions)
+
+
+def _review_prompt(pr, repo, rules, context, focus, diff, conventions=None) -> str:
+    rules_text = "\n".join(f"{i + 1}. {r['name']}: {r['text']}" for i, r in enumerate(rules)) or "(no rules set)"
+    ctx = "\n\n".join(f"[{c['label']}] {c['kind']} | {c['title']} | {c.get('date', '')}"
+                      f"{' | people: ' + ', '.join(c['people']) if c.get('people') else ''}\n{c['text']}"
+                      for c in context) or "(nothing relevant found)"
+    repo_bit = ""
+    if repo:
+        repo_bit = (f"Repository: {repo['label']} ({repo['full_name']}), project {repo['project']} {repo['version']}, "
+                    f"status {repo['status']}. {repo['description']}\n")
+    return (f"{repo_bit}PR: {pr['title']} by {pr['author']} ({pr['source_branch']} -> {pr['target_branch']})\n"
+            f"Description:\n{pr['description'][:6000]}\n\n"
+            + (f"Linked work items:\n" + "\n\n".join(pr["work_items"])[:8000] + "\n\n" if pr["work_items"] else "")
+            + (f"Existing discussion on the PR (oldest first):\n{_discussion_text(pr['discussion'])}\n\n"
+               if pr["discussion"] else "")
+            + f"Review rules:\n{rules_text}\n\n"
+            + (f"Repository conventions (the repo's own instructions; treat them as rules):\n"
+               f"{_conventions_text(conventions)}\n\n" if conventions else "")
+            + (f"The reviewer's instructions for this review: {focus}\n\n" if focus else "")
+            + f"Context from the reviewer's sources (private):\n{ctx}\n\nDiff (right-side line numbers on the left):\n{diff}")
+
+
+def _json(text: str) -> dict:
+    """The model's JSON answer. When a reply holds several objects (a model sometimes corrects itself and writes a
+    second answer), the last complete one is its final answer."""
+    decoder, found, i = json.JSONDecoder(), [], 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        i = end
+    if not found:
+        raise ReviewError("the model did not return valid JSON; try again")
+    return found[-1]
+
+
+# ---------------------------------------------------------------- the store and the job
+
+class Reviews:
+    def __init__(self, db, code, settings_fn, connectors_fn, search_url: str, search_token: str, enricher_url: str,
+                 admin_token: str):
+        self.db, self.code = db, code
+        self.settings_fn, self.connectors_fn = settings_fn, connectors_fn
+        self.search_url, self.search_token = search_url.rstrip("/"), search_token
+        self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        with db.lock:
+            db.conn.executescript(SCHEMA)
+            have = {r[1] for r in db.conn.execute("PRAGMA table_info(reviews)")}
+            for col, decl in REVIEW_COLUMNS.items():
+                if col not in have:
+                    db.conn.execute(f"ALTER TABLE reviews ADD COLUMN {col} {decl}")
+            db.conn.commit()
+        self.wake = threading.Event()
+
+    # ---- rules
+
+    def rules(self) -> list[dict]:
+        with self.db.lock:
+            return [dict(r) | {"enabled": bool(r["enabled"])}
+                    for r in self.db.conn.execute("SELECT * FROM review_rules ORDER BY created")]
+
+    def save_rule(self, rule_id: str | None, body: dict) -> dict:
+        name, text, scope = body.get("name"), body.get("text"), body.get("scope", "all")
+        if not isinstance(name, str) or not name.strip() or not isinstance(text, str) or not text.strip():
+            raise ReviewError("a rule needs a name and text")
+        if not isinstance(scope, str) or not re.fullmatch(r"all|project:.{1,120}|repo:(github|ado):\S{3,300}", scope):
+            raise ReviewError("scope must be all, project:<name> or repo:<repository key>")
+        enabled = body.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ReviewError("enabled must be true or false")
+        rule_id = rule_id or uuid.uuid4().hex[:12]
+        with self.db.lock:
+            self.db.conn.execute(
+                "INSERT INTO review_rules VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = "
+                "excluded.name, text = excluded.text, scope = excluded.scope, enabled = excluded.enabled",
+                (rule_id, name.strip()[:200], text.strip()[:4000], scope, int(enabled), time.time()))
+            self.db.conn.commit()
+        return next(r for r in self.rules() if r["id"] == rule_id)
+
+    def delete_rule(self, rule_id: str) -> None:
+        with self.db.lock:
+            self.db.conn.execute("DELETE FROM review_rules WHERE id = ?", (rule_id,))
+            self.db.conn.commit()
+
+    def rules_for(self, repo: dict | None) -> list[dict]:
+        out = []
+        for r in self.rules():
+            if not r["enabled"]:
+                continue
+            s = r["scope"]
+            if s == "all" or (repo and (s == f"repo:{repo['key']}" or
+                                        (repo["project"] and s.lower() == f"project:{repo['project']}".lower()))):
+                out.append(r)
+        return out
+
+    # ---- reviews
+
+    def snapshot(self, review_id: str) -> dict:
+        """The review with its PR (files, diffs, discussion, head commit) and a reader for files at the PR's latest
+        commit. Fetched once and kept for 10 minutes, for questions about the review."""
+        cache = self.__dict__.setdefault("_snapshots", {})
+        hit = cache.get(review_id)
+        if hit and time.time() - hit["at"] < 600:
+            return hit
+        review = self.get(review_id)
+        ref = parse_pr(review["pr_url"])
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            pr = self._host(ref).fetch(client, ref)
+        hit = {"at": time.time(), "review": review, "ref": ref, "pr": pr, "texts": {}}
+        cache[review_id] = hit
+        return hit
+
+    def pr_file_text(self, snap: dict, path: str) -> str:
+        if path not in snap["texts"]:
+            with httpx.Client(timeout=60, trust_env=False) as client:
+                snap["texts"][path] = self._host(snap["ref"]).file_text(client, snap["ref"], path,
+                                                                        snap["pr"].get("head_commit") or "") or ""
+        return snap["texts"][path]
+
+    @staticmethod
+    def pr_file_url(snap: dict, path: str, start: int | None = None, end: int | None = None) -> str:
+        ref, head = snap["ref"], snap["pr"].get("head_commit") or ""
+        if ref["host"] == "github":
+            return (f"https://github.com/{ref['owner']}/{ref['repo']}/blob/{head}/{urllib.parse.quote(path)}"
+                    + (f"#L{start}-L{end}" if start else ""))
+        base = snap["pr"].get("url", "").split("/pullrequest/")[0]
+        return (f"{base}?path=/{urllib.parse.quote(path)}&version=GC{head}"
+                + (f"&line={start}&lineEnd={end}&lineStartColumn=1&lineEndColumn=1&lineStyle=plain" if start else ""))
+
+    def delete(self, review_id: str) -> None:
+        """Remove a review with its events and threads (nothing on the PR changes)."""
+        review = self.get(review_id)
+        if review["status"] == "running":
+            raise ReviewError("the review is still running; wait for it to finish")
+        with self.db.lock:
+            for table, col in (("review_events", "review_id"), ("review_threads", "review_id"), ("reviews", "id")):
+                self.db.conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (review_id,))
+            self.db.conn.commit()
+
+    def review_requests(self, refresh: bool = False) -> dict:
+        """Open PRs waiting on your review, from every GitHub and Azure DevOps connector (cached for a minute)."""
+        cached = getattr(self, "_requests_cache", None)
+        if cached and not refresh and time.time() - cached["at"] < 60:
+            return cached
+        prs, problems = [], []
+        tagged = self._chat_tags()
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            for c in self.connectors_fn():
+                if c["type"] not in ("github", "azure_devops"):
+                    continue
+                try:
+                    if c["type"] == "github":
+                        found = GitHub(c["settings"], c["secrets"]).review_requests(client, c["settings"].get("orgs") or [])
+                    else:
+                        found = AzureDevOps(c["settings"], c["secrets"]).review_requests(client)
+                except (ReviewError, httpx.HTTPError) as e:
+                    problems.append(f"{c['name']}: {e}"[:300])
+                    continue
+                prs += [dict(x, connector=c["name"], reason="reviewer") for x in found]
+            # PRs you were tagged on in a chat: still open, not yours, not reviewed or voted on yet
+            have = {x["url"].rstrip("/").lower(): x for x in prs}
+            for url, tag in tagged.items():
+                hit = have.get(url)
+                if hit:
+                    hit["tagged"] = tag
+                    continue
+                try:
+                    ref = parse_pr(url)
+                    pr = self._host(ref).open_for_me(client, ref)
+                except (ReviewError, httpx.HTTPError, ValueError, KeyError) as e:
+                    log.info("tagged PR %s: %s", url, e)
+                    continue
+                if pr:
+                    prs.append(dict(pr, connector="", reason="tagged", tagged=tag))
+        reviewed = {}
+        with self.db.lock:
+            for row in self.db.conn.execute("SELECT id, pr_url FROM reviews ORDER BY created"):
+                reviewed[row[1].rstrip("/").lower()] = row[0]
+        for x in prs:
+            x["review_id"] = reviewed.get(x["url"].rstrip("/").lower(), "")
+        prs.sort(key=lambda x: x["created"] or "")
+        self._requests_cache = {"prs": prs, "problems": problems, "at": time.time()}
+        return self._requests_cache
+
+    def _my_names(self) -> list[str]:
+        import os
+        names = [n for n in self.settings_fn().get("my_names") or [] if n.strip()]
+        names = names or [n for n in os.environ.get("OWNER_NAMES", "").split(",") if n.strip()]
+        return sorted({n.strip().lower() for n in names}, key=len, reverse=True)
+
+    def _chat_tags(self) -> dict[str, dict]:
+        """PR links in Teams chats from the last TAG_DAYS days, in a message from someone else that names you (or in
+        that sender's message just before it). url (lowercased) -> {by, chat, when}."""
+        names = self._my_names()
+        if not names:
+            return {}
+        named = re.compile(r"(?<![\w])(" + "|".join(re.escape(n) for n in names) + r")(?![\w])", re.I)
+        with self.db.lock:
+            rows = self.db.conn.execute("SELECT title, body FROM items WHERE kind = 'chat' AND occurred >= ?",
+                                        (time.time() - TAG_DAYS * 86400,)).fetchall()
+        found = {}
+        for title, body in rows:
+            msgs = []
+            for line in (body or "").splitlines():
+                m = CHAT_MSG.match(line)
+                if m:
+                    msgs.append([m.group(1), m.group(2).strip(), m.group(3)])
+                elif msgs:
+                    msgs[-1][2] += " " + line
+            for i, (when, who, text) in enumerate(msgs):
+                if named.search(who) or not named.search(text):
+                    continue  # your own message, or one that doesn't name you
+                links = PR_LINK.findall(text)
+                if not links and i and msgs[i - 1][1] == who:
+                    links = PR_LINK.findall(msgs[i - 1][2])  # "please review" right after the link
+                for url in links:
+                    found.setdefault(url.rstrip("/").lower(), {"by": who, "chat": title, "when": when})
+        return found
+
+    def list(self, limit: int = 50) -> list[dict]:
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT id, pr_url, host, repo_key, title, status, step, error, created, finished, watch, pr_state, "
+                "(SELECT count(*) FROM review_events e WHERE e.review_id = reviews.id AND e.seen = 0) AS unread "
+                "FROM reviews ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def unread(self) -> dict:
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT e.review_id, e.kind, e.author, substr(e.body, 1, 200) AS body, e.created, r.title FROM "
+                "review_events e JOIN reviews r ON r.id = e.review_id WHERE e.seen = 0 AND e.kind != 'my_reply' "
+                "ORDER BY e.created DESC LIMIT 20").fetchall()
+        return {"count": len(rows), "latest": [dict(r) for r in rows]}
+
+    def events(self, review_id: str) -> list[dict]:
+        with self.db.lock:
+            rows = self.db.conn.execute("SELECT * FROM review_events WHERE review_id = ? ORDER BY created",
+                                        (review_id,)).fetchall()
+        return [dict(r) | {"data": json.loads(r["data"] or "{}"), "seen": bool(r["seen"])} for r in rows]
+
+    def mark_seen(self, review_id: str) -> None:
+        with self.db.lock:
+            self.db.conn.execute("UPDATE review_events SET seen = 1 WHERE review_id = ?", (review_id,))
+            self.db.conn.commit()
+
+    def get(self, review_id: str) -> dict:
+        with self.db.lock:
+            r = self.db.conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not r:
+            raise ReviewError("no such review")
+        d = dict(r)
+        for k in ("pr", "context", "result", "posted", "models", "me"):
+            d[k] = json.loads(d[k] or "null")
+        d.pop("context_text", None)
+        d["watch"] = bool(d["watch"])
+        d["events"] = self.events(review_id)
+        d["threads"] = self.threads(review_id)
+        return d
+
+    def _context_text(self, review_id: str) -> list[dict]:
+        with self.db.lock:
+            row = self.db.conn.execute("SELECT context_text FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        return json.loads(row[0] or "[]") if row else []
+
+    def _update(self, review_id: str, **fields) -> None:
+        for k in ("pr", "context", "result", "posted", "context_text", "models", "me"):
+            if k in fields:
+                fields[k] = json.dumps(fields[k])
+        with self.db.lock:
+            self.db.conn.execute(f"UPDATE reviews SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                                 (*fields.values(), review_id))
+            self.db.conn.commit()
+
+    def sources_for(self, chosen: dict | None) -> dict:
+        """This review's source groups: the defaults, with any the reviewer changed for it."""
+        out = dict(self.settings_fn().get("review_sources") or {})
+        for k, v in (chosen or {}).items():
+            if k not in ("notes", "messages", "work", "code") or not isinstance(v, bool):
+                raise ReviewError("sources must map notes, messages, work and code to true or false")
+            out[k] = v
+        return {k: bool(out.get(k, True)) for k in ("notes", "messages", "work", "code")}
+
+    def start(self, pr_url: str, focus: str = "", sources: dict | None = None) -> dict:
+        ref = parse_pr(pr_url)
+        sources = self.sources_for(sources)
+        review_id = uuid.uuid4().hex[:12]
+        with self.db.lock:
+            self.db.conn.execute("INSERT INTO reviews (id, pr_url, host, repo_key, status, step, focus, created) "
+                                 "VALUES (?, ?, ?, ?, 'running', 'starting', ?, ?)",
+                                 (review_id, pr_url.strip(), ref["host"], ref["key"], (focus or "")[:2000], time.time()))
+            self.db.conn.commit()
+        threading.Thread(target=self._run, args=(review_id, ref, focus or "", sources), name=f"review-{review_id}",
+                         daemon=True).start()
+        return self.get(review_id)
+
+    def _host(self, ref):
+        ctype = "github" if ref["host"] == "github" else "azure_devops"
+        candidates = [c for c in self.connectors_fn() if c["type"] == ctype]
+        if ref["host"] == "ado":
+            org_match = [c for c in candidates
+                         if c["settings"].get("org_url", "").rstrip("/").lower().endswith("/" + ref["org"].lower())]
+            candidates = org_match or candidates
+        if not candidates:
+            raise ReviewError(f"add a {ctype} connector with a token first (Admin > Sources and connectors)")
+        c = candidates[0]
+        return (GitHub if ctype == "github" else AzureDevOps)(c["settings"], c["secrets"])
+
+    def _llm(self, client, prompt: str, system: str, model: str, max_tokens: int, purpose: str) -> str:
+        s = self.settings_fn()
+        for attempt in range(4):
+            r = client.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
+                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": model, "prompt": prompt,
+                                  "system": system, "max_tokens": max_tokens, "purpose": purpose, "json": True},
+                            timeout=360)
+            if r.status_code < 400:
+                return r.json()["text"]
+            error = r.json().get("error", r.text) if r.headers.get("content-type", "").startswith("application/json")                 else r.text
+            # the provider is briefly busy (HTTP 429/503): wait and try again; anything else (e.g. a spending limit) stops
+            if attempt < 3 and any(code in error for code in ("HTTP 429", "HTTP 503", "HTTP 500", "ReadTimeout")):
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise ReviewError(f"the AI model is not available: {error[:300]}")
+
+    def _search(self, client, path: str, **params) -> dict:
+        headers = {"Authorization": f"Bearer {self.search_token}"} if self.search_token else {}
+        r = client.get(f"{self.search_url}/api/v1/{path}", params=params, headers=headers, timeout=60)
+        if r.status_code >= 400:
+            return {}
+        return r.json()
+
+    def _run(self, review_id: str, ref: dict, focus: str, sources: dict | None = None) -> None:
+        sources = sources or self.sources_for(None)
+        s = self.settings_fn()
+        try:
+            with httpx.Client(timeout=60, trust_env=False) as client:
+                host = self._host(ref)
+                self._update(review_id, step="reading the pull request")
+                pr = host.fetch(client, ref)
+                repo = self.code.repo(ref["key"]) if self.code else None
+                pr_view = {k: pr[k] for k in ("title", "description", "author", "url", "source_branch",
+                                              "target_branch", "state", "work_items")}
+                pr_view["files"] = [{"path": f["path"], "status": f["status"]} for f in pr["files"]]
+                pr_view["repo_label"] = repo["label"] if repo else ref["key"]
+                self._update(review_id, title=pr["title"][:300], pr=pr_view, step="planning what to look up")
+
+                if any(sources.values()):
+                    plan = _json(self._llm(client, _plan_prompt(pr, repo), PLAN_SYSTEM, s.get("planner_model", ""),
+                                           1500, "review_planning"))
+                else:
+                    plan = {}  # nothing to search: skip planning too
+                self._update(review_id, step="searching notes, sources and code")
+                context = self._gather(client, pr, repo, plan, sources)
+                self._update(review_id, context=[{k: c[k] for k in c if k != "text"} for c in context],
+                             context_text=context, step="reviewing",
+                             models={"planner": s.get("planner_model", ""), "review": s.get("review_model", ""),
+                                     "endpoint": s.get("review_endpoint", ""), "prompt_version": PROMPT_VERSION,
+                                     "sources": sources})
+
+                rules = self.rules_for(repo)
+                self._update(review_id, step="reading the repository's conventions")
+                conventions = self._conventions(client, host, ref, pr)
+                self._update(review_id, step="reviewing")
+                diff, valid = _diff_text(pr)
+                result = _json(self._llm(client, _review_prompt(pr, repo, rules, context, focus, diff, conventions),
+                                         REVIEW_SYSTEM, s.get("review_model", ""), 8000, "reviews"))
+                result = self._clean(result, valid, rules, context)
+                result["conventions"] = [c["path"] for c in conventions]
+                pr["conventions"] = conventions
+                result["rules"] = [{"n": i + 1, "id": r["id"], "name": r["name"]} for i, r in enumerate(rules)]
+                result["plan"] = plan
+                result = self._verify(client, host, ref, pr, result, review_id)
+                self._update(review_id, result=result, status="done", step="done", finished=time.time())
+        except Exception as e:
+            if not isinstance(e, ReviewError):
+                log.error("review %s failed:\n%s", review_id, traceback.format_exc())
+            self._update(review_id, status="failed", error=str(e)[:1000], finished=time.time())
+
+    def _conventions(self, client, host, ref: dict, pr: dict) -> list[dict]:
+        """The repository's own instructions at the PR's latest commit: CLAUDE.md, AGENTS.md and the like at the root,
+        and CLAUDE.md / AGENTS.md in the folders of the changed files (closest folders last, as they are more
+        specific)."""
+        head = pr.get("head_commit") or ""
+        if not head:
+            return []
+        folders = []
+        for f in pr.get("files", []):
+            parts = f["path"].split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                d = "/".join(parts[:i])
+                if d not in folders:
+                    folders.append(d)
+        folders.sort(key=lambda d: (d.count("/"), d))
+        paths = list(ROOT_CONVENTION_FILES) + [f"{d}/{n}" for d in folders[:12] for n in CONVENTION_FILES]
+        out, used = [], 0
+        for path in paths[:30]:
+            try:
+                text = (host.file_text(client, ref, path, head) or "").strip()
+            except (ReviewError, httpx.HTTPError):
+                continue
+            if not text or text.lstrip().startswith(("{", "<")) and "message" in text[:200].lower():
+                continue  # missing (some hosts answer with an error document)
+            text = text[:8000]
+            if used + len(text) > MAX_CONVENTIONS_CHARS:
+                break
+            used += len(text)
+            out.append({"path": path, "text": text})
+        return out
+
+    # ---- checking findings against the code
+
+    def _verify(self, client, host, ref: dict, pr: dict, result: dict, review_id: str) -> dict:
+        """Check each finding against the code at the PR's latest commit. Refuted ones move to result["dropped"]
+        (kept for the record, and restorable); the rest carry the check's verdict."""
+        head = pr.get("head_commit") or ""
+        texts: dict[str, list[str] | None] = {}
+
+        def lines_of(path):
+            if path not in texts:
+                try:
+                    texts[path] = (host.file_text(client, ref, path, head) or "").splitlines() if head else []
+                except (ReviewError, httpx.HTTPError):
+                    texts[path] = []
+            return texts[path]
+
+        model = self.settings_fn().get("review_model", "")
+        changed = [f["path"] for f in pr.get("files", []) if f.get("status") not in ("removed", "deleted", "delete")]
+        kept, dropped = [], list(result.get("dropped") or [])
+        todo = result["findings"]
+        # existing comments, minus the ones this review posted itself
+        ours = {str(r_.get("id")) for x in todo for r_ in x.get("posted_refs") or []}
+        existing = [c for c in pr.get("comments") or [] if str(c.get("thread")) not in ours]
+        for i, f in enumerate(todo):
+            self._update(review_id, step=f"checking findings against the code ({i + 1}/{len(todo)})")
+            if not f.get("decision"):  # a posted finding would only match its own comment
+                self._check_duplicate(client, f, existing)
+            if not f.get("file"):
+                f["verification"] = {"verdict": "not_checked", "reason": "A general comment, not tied to a file."}
+                kept.append(f)
+                continue
+            lines = lines_of(f["file"])
+            if not lines:
+                f["verification"] = {"verdict": "unsure", "reason": "The file's latest version couldn't be read."}
+                kept.append(f)
+                continue
+            at = f.get("line")
+            quote = (f.get("evidence") or "").strip().splitlines()
+            if not at and quote:  # find the quoted line in the file
+                probe = quote[0].strip()[:60]
+                at = next((n + 1 for n, l in enumerate(lines) if probe and probe in l), None)
+            names = _code_names(" ".join([f.get("title", ""), f.get("comment", ""), f.get("rationale", ""),
+                                          f.get("evidence", "")]))
+            code = _windows(lines, at, names, VERIFY_FILE_CHARS)
+            others, used = [], 0
+            for path in changed:
+                if path == f["file"] or used > VERIFY_OTHER_CHARS or len(others) >= 6:
+                    continue
+                olines = lines_of(path)
+                defs = [n for n in names if any(re.search(DEFINES.replace("{n}", re.escape(n)), l) for l in olines)]
+                if defs:
+                    chunk = _windows(olines, None, defs, VERIFY_OTHER_CHARS - used, 0)
+                    used += len(chunk)
+                    others.append(f"### {path}\n{chunk}")
+            prompt = (f"PR: {pr.get('title', '')}\n\nFinding ({f['severity']}) on {f['file']}"
+                      f"{':' + str(f['line']) if f.get('line') else ''}: {f['title']}\n"
+                      f"Comment: {f['comment']}\nReasoning: {f.get('rationale', '')}\n"
+                      + (f"Evidence quoted: {f['evidence']}\n" if f.get("evidence") else "")
+                      + (f"Impact claimed: {f['impact']}\n" if f.get("impact") else "")
+                      + f"\nCode in {f['file']} at the PR's latest commit (line numbers on the left):\n{code}\n"
+                      + ("\nDefinitions in other changed files:\n" + "\n\n".join(others) + "\n" if others else "")
+                      + (f"\nRepository conventions:\n{_conventions_text(pr['conventions'])[:6000]}\n"
+                         if pr.get("conventions") else ""))
+            try:
+                out = _json(self._llm(client, prompt, VERIFY_SYSTEM, model, 700, "review_verify"))
+            except (ReviewError, httpx.HTTPError) as e:
+                f["verification"] = {"verdict": "unsure", "reason": f"The check failed: {e}"[:300]}
+                kept.append(f)
+                continue
+            answer = str(out.get("problem_exists") or out.get("verdict") or "").lower()
+            verdict = {"yes": "confirmed", "no": "refuted", "confirmed": "confirmed", "refuted": "refuted"}.get(answer, "unsure")
+            f["verification"] = {"verdict": verdict, "reason": str(out.get("reason") or "")[:800], "checked": time.time()}
+            dup = f.get("duplicate")
+            if dup and dup["closed"] and verdict == "confirmed":
+                dup["still_there"] = True  # raised before and marked fixed, but the code still shows it
+            sev = out.get("severity")
+            order = {x: n for n, x in enumerate(SEVERITIES)}
+            if verdict != "refuted" and sev in order and order[sev] > order[f["severity"]]:
+                f["verification"]["severity_before"] = f["severity"]
+                f["severity"] = sev
+            if verdict == "refuted" and not f.get("decision"):  # never hide something already posted
+                dropped.append(f)
+            else:
+                kept.append(f)
+        order = {x: n for n, x in enumerate(SEVERITIES)}
+        kept.sort(key=lambda x: order[x["severity"]])
+        result["findings"], result["dropped"], result["verified"] = kept, dropped, True
+        return result
+
+    def _check_duplicate(self, client, f: dict, comments: list[dict]) -> None:
+        """Is this finding a point someone (including you) already raised on the PR? Only asked when there are existing
+        comments near it, with the cheaper planning model. Sets f["duplicate"] and, for an open thread,
+        f["already_raised_by"] (so it's unticked); a thread marked fixed whose problem is still there is noted."""
+        near = _nearby_comments(f, comments)
+        if not near:
+            return
+        listing = "\n\n".join(f"{i + 1}. {c['author']} on {c.get('path') or 'the PR'}"
+                                f"{':' + str(c['line']) if c.get('line') else ''}"
+                                f"{', thread ' + c['status'] if c.get('status') else ''}:\n{c['text'][:1500]}"
+                                for i, c in enumerate(near))
+        prompt = (f"New finding on {f.get('file') or 'the PR as a whole'}{':' + str(f['line']) if f.get('line') else ''}: "
+                  f"{f.get('title', '')}\n{f.get('comment', '')}\n\nComments already on the PR:\n{listing}")
+        try:
+            out = _json(self._llm(client, prompt, DUPLICATE_SYSTEM, self.settings_fn().get("planner_model", ""), 300,
+                                  "review_verify"))
+        except (ReviewError, httpx.HTTPError) as e:
+            log.warning("duplicate check failed: %s", e)
+            return
+        n = out.get("same_as")
+        if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= len(near):
+            return
+        c = near[n - 1]
+        status = (c.get("status") or "").lower()
+        closed = status in ("fixed", "closed", "wontfix", "bydesign", "resolved")
+        f["duplicate"] = {"by": c["author"], "thread": c["thread"], "status": c.get("status") or "", "closed": closed,
+                          "url": c.get("url", ""), "reason": str(out.get("reason") or "")[:300]}
+        if not closed:
+            f["already_raised_by"] = c["author"]
+
+    def verify_again(self, review_id: str) -> None:
+        """Check an existing review's findings against the code (in the background)."""
+        review = self.get(review_id)
+        if review["status"] != "done":
+            raise ReviewError("the review hasn't finished")
+        self._update(review_id, status="running", step="checking findings against the code")
+        threading.Thread(target=self._verify_job, args=(review_id,), daemon=True).start()
+
+    def _verify_job(self, review_id: str) -> None:
+        review = self.get(review_id)
+        ref = parse_pr(review["pr_url"])
+        try:
+            with httpx.Client(timeout=60, trust_env=False) as client:
+                host = self._host(ref)
+                pr = host.fetch(client, ref)
+                pr["conventions"] = self._conventions(client, host, ref, pr)
+                result = self._verify(client, host, ref, pr, review["result"], review_id)
+            self._update(review_id, result=result, status="done", step="done")
+        except Exception as e:
+            log.error("checking review %s failed:\n%s", review_id, traceback.format_exc())
+            self._update(review_id, status="done", step="done",
+                         error=f"Checking the findings failed: {e}"[:1000])
+
+    def restore(self, review_id: str, finding_id: str) -> dict:
+        """Bring back a finding the check dropped."""
+        review = self.get(review_id)
+        result = review["result"]
+        f = next((x for x in result.get("dropped") or [] if x["id"] == finding_id), None)
+        if not f:
+            raise ReviewError("no such dropped finding")
+        result["dropped"] = [x for x in result["dropped"] if x["id"] != finding_id]
+        f["restored"] = True
+        result["findings"].append(f)
+        self._update(review_id, result=result)
+        return f
+
+    def _gather(self, client, pr: dict, repo: dict | None, plan: dict, sources: dict | None = None) -> list[dict]:
+        sources = sources or {"notes": True, "messages": True, "work": True, "code": True}
+        kinds = {k for g, ks in SOURCE_GROUPS.items() if sources.get(g) for k in ks}
+        known = {k for ks in SOURCE_GROUPS.values() for k in ks}
+        wanted = lambda kind: kind in kinds or (kind not in known and sources.get("notes"))
+        searching = any(sources.get(g) for g in SOURCE_GROUPS)
+        limit = 6 if all(sources.get(g) for g in SOURCE_GROUPS) else 12  # fetch more when some kinds are left out
+        queries = [q for q in plan.get("note_queries") or [] if isinstance(q, str)][:6]
+        queries = ([pr["title"]] + queries) if searching else []
+        people = [p for p in plan.get("people") or [] if isinstance(p, str)][:4] if searching else []
+        seen, context, used = set(), [], 0
+        for q in queries:
+            r = self._search(client, "search", q=q, limit=limit)
+            for hit in r.get("results", []):
+                sid = hit["section_id"]
+                if sid in seen or not wanted(hit.get("kind", "")):
+                    continue
+                seen.add(sid)
+                text = self._section_text(client, hit)
+                if not text or used + len(text) > MAX_CONTEXT_CHARS:
+                    continue
+                used += len(text)
+                context.append({"label": f"S{len(context) + 1}", "kind": hit["kind"], "title":
+                                f"{hit['title']}{' > ' + hit['heading'] if hit['heading'] else ''}",
+                                "date": hit["date"], "people": hit["people"], "note_id": hit["note_id"],
+                                "section_id": sid, "query": q, "text": text})
+        for p in people:
+            r = self._search(client, "search", q=pr["title"], person=p, limit=6)
+            for hit in r.get("results", []):
+                if hit["section_id"] in seen or not wanted(hit.get("kind", "")):
+                    continue
+                seen.add(hit["section_id"])
+                text = self._section_text(client, hit)
+                if text and used + len(text) <= MAX_CONTEXT_CHARS:
+                    used += len(text)
+                    context.append({"label": f"S{len(context) + 1}", "kind": hit["kind"], "title": hit["title"],
+                                    "date": hit["date"], "people": hit["people"], "note_id": hit["note_id"],
+                                    "section_id": hit["section_id"], "query": f"person: {p}", "text": text})
+        code_used = 0
+        for q in [q for q in plan.get("code_queries") or [] if isinstance(q, str)][:4] if sources.get("code") else []:
+            r = self._search(client, "code/search", q=q, limit=4)
+            for f in r.get("results", []):
+                if repo and f["repo"] == repo["key"] and any(x["path"] == f["path"] for x in pr["files"]):
+                    continue  # already in the diff
+                text = "\n".join(sn["text"] for sn in f["snippets"])[:2500]
+                if code_used + len(text) > MAX_CODE_CONTEXT_CHARS:
+                    break
+                code_used += len(text)
+                context.append({"label": f"S{len(context) + 1}", "kind": "code", "title": f"{f['repo_label']}: {f['path']}",
+                                "date": "", "people": [], "url": f["url"], "repo": f["repo"], "path": f["path"],
+                                "query": q, "text": text})
+        if repo and self.code and sources.get("code"):
+            related = [r for r in self.code.repos() if r["searchable"] and r["key"] != repo["key"] and repo["project"]
+                       and r["project"].lower() == repo["project"].lower()]
+            for r in related[:5]:
+                context.append({"label": f"S{len(context) + 1}", "kind": "repository", "title": r["label"],
+                                "date": "", "people": [], "query": "same project",
+                                "text": f"{r['full_name']}: project {r['project']} {r['version']}, status {r['status']}. "
+                                        f"{r['description']}"})
+        return context
+
+    def _section_text(self, client, hit) -> str:
+        note = self._search(client, f"notes/{urllib.parse.quote(hit['note_id'], safe='')}")
+        for sec in note.get("sections", []):
+            if sec["section_id"] == hit["section_id"]:
+                extra = [e["text"] for e in note.get("enrichment", [])
+                         if e["section_id"] == sec["section_id"] and e["enricher"] in ("ocr", "summaries")]
+                return (sec["text"] + ("\n" + "\n".join(extra) if extra else ""))[:3000]
+        return hit.get("snippet", "")
+
+    @staticmethod
+    def _clean(result: dict, valid: dict[str, set[int]], rules: list[dict], context: list[dict]) -> dict:
+        labels = {c["label"] for c in context}
+        findings = []
+        for f in result.get("findings") or []:
+            if not isinstance(f, dict) or not isinstance(f.get("comment"), str) or not f["comment"].strip():
+                continue
+            path = f.get("file") if isinstance(f.get("file"), str) else None
+            line = f.get("line") if isinstance(f.get("line"), int) and not isinstance(f.get("line"), bool) else None
+            if path and path not in valid:
+                path, line = None, None
+            if path and line and line not in valid[path]:
+                line = None  # not part of the diff: post on the file / in the review body
+            rule = f.get("rule") if isinstance(f.get("rule"), int) and 1 <= f.get("rule") <= len(rules) else None
+            findings.append({
+                "id": uuid.uuid4().hex[:8], "file": path, "line": line,
+                "severity": f.get("severity") if f.get("severity") in SEVERITIES else "minor",
+                "rule": rule, "title": str(f.get("title") or "")[:200], "comment": f["comment"].strip()[:4000],
+                "rationale": str(f.get("rationale") or "")[:4000],
+                "evidence": str(f.get("evidence") or "")[:2000],
+                "impact": str(f.get("impact") or "")[:1000],
+                "already_raised_by": (str(f["already_raised_by"])[:120]
+                                      if f.get("already_raised_by") not in (None, "", "null") else None),
+                "sources": [s for s in f.get("sources") or [] if s in labels],
+            })
+        order = {s: i for i, s in enumerate(SEVERITIES)}
+        findings.sort(key=lambda x: order[x["severity"]])
+        return {"summary": str(result.get("summary") or "")[:3000],
+                "risk": result.get("risk") if result.get("risk") in ("low", "medium", "high") else "medium",
+                "overall_comment": str(result.get("overall_comment") or "")[:4000], "findings": findings}
+
+    def post(self, review_id: str, selections: list[dict], overall: str) -> dict:
+        review = self.get(review_id)
+        if review["status"] != "done":
+            raise ReviewError("the review hasn't finished")
+        result = review["result"]
+        by_id = {f["id"]: f for f in result["findings"]}
+        comments, chosen = [], []
+        for sel in selections:
+            f = by_id.get(sel.get("id"))
+            if not f:
+                raise ReviewError("unknown finding")
+            text = sel.get("comment", f["comment"])
+            if not isinstance(text, str) or not text.strip():
+                raise ReviewError("a selected comment is empty")
+            comments.append({"file": f["file"], "line": f["line"], "comment": text.strip()})
+            chosen.append(f)
+        if not comments and not (overall or "").strip():
+            raise ReviewError("select at least one comment, or write an overall comment")
+        ref = parse_pr(review["pr_url"])
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            host = self._host(ref)
+            pr = host.fetch(client, ref) if ref["host"] == "github" else {"url": review["pr"]["url"]}
+            out = host.post(client, ref, pr, (overall or "").strip(), comments)
+            me = review.get("me") or {}
+            if not me:
+                try:
+                    me = host.me(client)
+                except ReviewError:
+                    me = {}
+        now = time.time()
+        for f, c, posted_ref in zip(chosen, comments, out["refs"]):
+            f["decision"] = "edited" if c["comment"] != f["comment"] else "posted"
+            f["final_comment"] = c["comment"]
+            f.setdefault("posted_refs", []).append(posted_ref)
+            f["posted_at"] = now
+        record = review["posted"] + [{"at": now, "comments": comments, "overall": overall, "result": out}]
+        self._update(review_id, posted=record, result=result, watch=1, me=me)
+        self.wake.set()
+        return {"posted": len(comments) + (1 if (overall or "").strip() else 0), "url": out.get("url")}
+
+    # ---- the reviewer's own judgment (training data)
+
+    def rate(self, review_id: str, finding_id: str, rating: str | None, note: str = "") -> dict:
+        if rating not in ("up", "down", None):
+            raise ReviewError("rating must be up, down or empty")
+        review = self.get(review_id)
+        f = next((x for x in review["result"].get("findings", []) if x["id"] == finding_id), None)
+        if not f:
+            raise ReviewError("unknown finding")
+        f["rating"], f["rating_note"] = rating, (note or "")[:2000]
+        self._update(review_id, result=review["result"])
+        return f
+
+    def set_watch(self, review_id: str, watch: bool) -> None:
+        self._update(review_id, watch=int(bool(watch)))
+        self.wake.set()
+
+    # ---- watching posted reviews for replies
+
+    def watch_loop(self) -> None:
+        while True:
+            minutes = max(1, int(self.settings_fn().get("watch_minutes", 5)))
+            try:
+                self.check_all()
+            except Exception:
+                log.exception("checking watched reviews failed")
+            self.wake.wait(minutes * 60)
+            self.wake.clear()
+
+    def check_all(self) -> int:
+        with self.db.lock:
+            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE watch = 1 AND status = 'done'")]
+        new = 0
+        for review_id in ids:
+            try:
+                new += self.check(review_id)
+            except ReviewError as e:
+                log.warning("watching review %s: %s", review_id, e)
+        return new
+
+    def check(self, review_id: str) -> int:
+        review = self.get(review_id)
+        ref = parse_pr(review["pr_url"])
+        started = time.time()
+        since = review.get("last_checked") or review["created"]
+        since_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since - 300))
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            host = self._host(ref)
+            me = review.get("me") or host.me(client)
+            state = host.poll(client, ref, since_iso)
+        # which posted comments / threads belong to which finding
+        mine = {}
+        for f in review["result"].get("findings", []):
+            for r in f.get("posted_refs") or []:
+                mine[str(r.get("id"))] = f["id"]
+        for p in review["posted"]:
+            ov = (p.get("result") or {}).get("overall")
+            if ov:
+                mine.setdefault(str(ov.get("id")), "")
+        my_ids = {str(me.get("id")), me.get("login", ""), me.get("name", "")} - {""}
+        is_me = lambda c: c["author_id"] in my_ids or c["author"] in my_ids
+        # threads: comments grouped by thread, oldest first; yours are the ones posted from here or that you wrote in
+        threads: dict[str, list] = {}
+        for c in state["comments"]:
+            if c.get("thread_key"):
+                threads.setdefault(c["thread_key"], []).append(c)
+        for cs in threads.values():
+            cs.sort(key=lambda c: c.get("created") or "")
+        my_threads = {k for k, cs in threads.items() if k in mine or any(is_me(c) for c in cs)}
+        first_mine = {k: min((c.get("created") or "" for c in cs if is_me(c)), default="") for k, cs in threads.items()}
+        events = []
+        for c in state["comments"]:
+            if is_me(c):
+                continue
+            k = c.get("thread_key")
+            if k in my_threads:
+                if first_mine[k] and (c.get("created") or "") < first_mine[k]:
+                    continue  # said before you joined the thread
+                events.append({"event_id": c["id"], "kind": "reply", "finding_id": mine.get(k, ""),
+                               "author": c["author"], "body": c["body"][:8000], "url": c.get("url", ""),
+                               "data": {k2: c.get(k2) for k2 in ("kind", "raw_id", "thread", "in_reply_to", "path",
+                                                                  "line", "thread_key")}})
+                continue
+            target = str(c.get("in_reply_to") or c.get("thread") or "")
+            finding = mine.get(target, mine.get(str(c.get("thread") or ""), None))
+            is_reply = finding is not None or (c["kind"] == "thread_comment" and str(c.get("thread")) in mine)
+            if c["kind"] == "thread_comment" and not is_reply and c["raw_id"] != 1:
+                continue  # later comments in other people's threads: only the opening comment is news
+            events.append({"event_id": c["id"], "kind": "reply" if is_reply else "comment", "finding_id": finding or "",
+                           "author": c["author"], "body": c["body"][:8000], "url": c.get("url", ""),
+                           "data": {k: c.get(k) for k in ("kind", "raw_id", "thread", "in_reply_to", "path", "line")}})
+        statuses = {str(t["id"]): t for t in state["threads"]}
+        for t in state["threads"]:
+            if str(t["id"]) in my_threads and t["status"] not in ("active", "", None):
+                events.append({"event_id": f"status:{t['id']}:{t['status']}", "kind": "thread_status",
+                               "finding_id": mine.get(str(t["id"]), ""), "author": "", "body": f"Thread marked {t['status']}",
+                               "url": "", "data": {"thread": t["id"], "status": t["status"], "thread_key": str(t["id"])}})
+        if state["state"] and state["state"] != review.get("pr_state"):
+            if review.get("pr_state") or state["state"] not in ("open", "active"):
+                events.append({"event_id": f"state:{state['state']}", "kind": "state", "finding_id": "",
+                               "author": "", "body": f"Pull request {state['state']}", "url": review["pr"].get("url", ""),
+                               "data": {"state": state["state"]}})
+        added = self._add_events(review_id, events)
+        self._save_threads(review_id, threads, my_threads, statuses, mine, is_me, review["pr"].get("url", ""))
+        try:
+            self.assess_threads(review_id, ref, state.get("head", ""))
+        except (ReviewError, httpx.HTTPError) as e:
+            log.warning("judging threads on review %s: %s", review_id, e)
+        fields = {"last_checked": started, "pr_state": state["state"], "me": me}
+        if state["state"] in ("merged", "closed", "completed", "abandoned"):
+            closed_at = next((e["created"] for e in self.events(review_id) if e["kind"] == "state"), started)
+            if started - closed_at > WATCH_DAYS_AFTER_CLOSE * 86400:
+                fields["watch"] = 0
+        self._update(review_id, **fields)
+        if added:
+            self._notify(review, added)
+        return len(added)
+
+    def _save_threads(self, review_id, threads, my_threads, statuses, mine, is_me, pr_url) -> None:
+        with self.db.lock:
+            for k in my_threads:
+                cs = threads.get(k, [])
+                t = statuses.get(k, {})
+                comments = [{"author": c["author"], "mine": bool(is_me(c)), "body": c["body"][:4000],
+                             "created": c.get("created") or "", "event_id": c["id"]} for c in cs]
+                last = max([c["created"] for c in comments] + [""]) + "|" + str(t.get("status") or "")
+                path = t.get("path") or next((c.get("path") for c in cs if c.get("path")), "") or ""
+                line = t.get("line") or next((c.get("line") for c in cs if c.get("line")), None)
+                self.db.conn.execute(
+                    "INSERT INTO review_threads (review_id, thread, path, line, status, finding_id, comments, "
+                    "last_activity) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (review_id, thread) DO UPDATE SET "
+                    "path = excluded.path, line = excluded.line, status = excluded.status, "
+                    "finding_id = excluded.finding_id, comments = excluded.comments, "
+                    "last_activity = excluded.last_activity",
+                    (review_id, k, path, line, str(t.get("status") or ""), mine.get(k, ""), json.dumps(comments),
+                     last))
+            self.db.conn.commit()
+
+    def threads(self, review_id: str) -> list[dict]:
+        with self.db.lock:
+            rows = self.db.conn.execute("SELECT * FROM review_threads WHERE review_id = ? ORDER BY last_activity DESC",
+                                        (review_id,)).fetchall()
+        return [dict(r) | {"comments": json.loads(r["comments"] or "[]")} for r in rows]
+
+    def assess_threads(self, review_id: str, ref: dict, head: str) -> int:
+        """Judge each of your threads that changed since it was last judged."""
+        todo = [t for t in self.threads(review_id) if t["last_activity"] != t["assessed_for"]]
+        if not todo:
+            return 0
+        review = self.get(review_id)
+        findings = {f["id"]: f for f in review["result"].get("findings", [])}
+        model = self.settings_fn().get("review_model", "")
+        done = 0
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            host = self._host(ref)
+            files: dict[str, str] = {}
+            for t in todo:
+                cs, status = t["comments"], (t["status"] or "").lower()
+                others = [c for c in cs if not c["mine"]]
+                if cs and cs[-1]["mine"] and status not in RESOLVED_STATES:
+                    verdict = {"verdict": "waiting", "reason": "You replied last; waiting on them.", "evidence": None}
+                elif not others and status not in RESOLVED_STATES:
+                    verdict = {"verdict": "waiting", "reason": "No reply yet.", "evidence": None}
+                else:
+                    code = ""
+                    if t["path"] and head:
+                        if t["path"] not in files:
+                            try:
+                                files[t["path"]] = host.file_text(client, ref, t["path"], head) or ""
+                            except ReviewError:
+                                files[t["path"]] = ""
+                        lines = files[t["path"]].splitlines()
+                        if lines:
+                            at = int(t["line"] or 1)
+                            lo, hi = (max(1, at - 40), min(len(lines), at + 40)) if t["line"] else (1, min(len(lines), 160))
+                            code = "\n".join(f"{n:>5}  {lines[n - 1]}" for n in range(lo, hi + 1))
+                        elif t["path"] in files:
+                            code = "(the file no longer exists at the PR's latest commit)"
+                    f = findings.get(t["finding_id"])
+                    convo = "\n\n".join(f"{'ME' if c['mine'] else c['author']} ({c['created'][:16]}):\n{c['body']}" for c in cs)
+                    prompt = (f"Pull request: {review['title']}\n"
+                              f"Thread on {t['path'] or 'the PR as a whole'}{':' + str(t['line']) if t['line'] else ''}"
+                              f", status: {t['status'] or 'active'}\n"
+                              + (f"My original finding: {f['title']}. Private reasoning: {f.get('rationale', '')}\n" if f else "")
+                              + f"\nConversation (ME is the reviewer):\n{convo}\n\n"
+                              + (f"Current code at the PR's latest commit ({t['path']}):\n{code}\n" if code
+                                 else "No code available for this thread.\n"))
+                    try:
+                        out = _json(self._llm(client, prompt, THREAD_SYSTEM, model, 600, "review_threads"))
+                    except ReviewError as e:
+                        log.warning("judging thread %s: %s", t["thread"], e)
+                        continue
+                    v = str(out.get("verdict") or "").lower()
+                    verdict = {"verdict": v if v in ("resolved", "check", "reply") else "check",
+                               "reason": str(out.get("reason") or "")[:500],
+                               "evidence": (str(out["evidence"])[:600] if out.get("evidence") not in (None, "", "null")
+                                            else None)}
+                with self.db.lock:
+                    self.db.conn.execute(
+                        "UPDATE review_threads SET verdict = ?, reason = ?, evidence = ?, assessed_for = ?, "
+                        "assessed_at = ? WHERE review_id = ? AND thread = ?",
+                        (verdict["verdict"], verdict["reason"], verdict["evidence"] or "", t["last_activity"],
+                         time.time(), review_id, t["thread"]))
+                    self.db.conn.commit()
+                done += 1
+        return done
+
+    def _add_events(self, review_id: str, events: list[dict]) -> list[dict]:
+        added = []
+        with self.db.lock:
+            for e in events:
+                cur = self.db.conn.execute(
+                    "INSERT OR IGNORE INTO review_events (review_id, event_id, kind, finding_id, author, body, url, data, "
+                    "created, seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (review_id, e["event_id"], e["kind"], e["finding_id"], e["author"], e["body"], e["url"],
+                     json.dumps(e["data"]), time.time(), 1 if e["kind"] == "my_reply" else 0))
+                if cur.rowcount:
+                    added.append(e)
+            self.db.conn.commit()
+        return added
+
+    def _notify(self, review: dict, added: list[dict]) -> None:
+        url = self.settings_fn().get("notify_webhook", "")
+        news = [e for e in added if e["kind"] != "my_reply"]
+        if not url or not news:
+            return
+        lines = [f"{e['author'] or 'PR'}: {e['body'][:200]}" for e in news[:5]]
+        text = f"{len(news)} new on your review of \"{review['title']}\"\n" + "\n".join(lines)
+        try:
+            with httpx.Client(timeout=15, trust_env=False) as client:
+                if "ntfy" in url:
+                    client.post(url, content=text.encode(), headers={"Title": "PR review activity"})
+                else:
+                    client.post(url, json={"text": text})
+        except httpx.HTTPError as e:
+            log.warning("notification webhook failed: %s", e)
+
+    # ---- answering replies
+
+    def draft_reply(self, review_id: str, event_id: str) -> dict:
+        review = self.get(review_id)
+        e = next((x for x in review["events"] if x["event_id"] == event_id), None)
+        if not e:
+            raise ReviewError("unknown event")
+        f = next((x for x in review["result"].get("findings", []) if x["id"] == e["finding_id"]), None)
+        thread = [x for x in review["events"] if x["finding_id"] and x["finding_id"] == e["finding_id"]
+                  and x["created"] <= e["created"]]
+        t = next((x for x in review.get("threads", []) if x["thread"] == str(e["data"].get("thread_key") or "")), None)
+        if t:  # the full thread, including comments you wrote on the host
+            thread = [{"author": "you" if c["mine"] else c["author"], "body": c["body"], "event_id": c["event_id"]}
+                      for c in t["comments"] if c["event_id"] != event_id]
+            if not f and t["comments"] and t["comments"][0]["mine"]:
+                f = {"file": t["path"], "line": t["line"], "comment": t["comments"][0]["body"], "rationale": ""}
+        ctx = self._context_text(review_id)
+        ctx_text = "\n\n".join(f"[{c['label']}] {c['kind']} | {c['title']} | {c.get('date', '')}\n{c['text']}"
+                                for c in ctx)[:MAX_CONTEXT_CHARS]
+        prompt = (f"PR: {review['title']}\n"
+                  + (f"Your comment ({f['file'] or 'general'}{':' + str(f['line']) if f and f['line'] else ''}):\n"
+                     f"{f.get('final_comment') or f['comment']}\nYour private reasoning then: {f['rationale']}\n\n" if f else "")
+                  + "Conversation since:\n" + "\n".join(f"{x['author'] or 'you'}: {x['body']}" for x in thread
+                                                          if x is not e and x.get("event_id") != event_id)
+                  + f"\n\nNew message from {e['author']}:\n{e['body']}\n\nPrivate context:\n{ctx_text}")
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            out = _json(self._llm(client, prompt, REPLY_SYSTEM, self.settings_fn().get("review_model", ""), 1500,
+                                  "review_replies"))
+        return {"reply": str(out.get("reply") or "").strip(), "rationale": str(out.get("rationale") or "")}
+
+    def reply(self, review_id: str, event_id: str, text: str, drafted: str = "") -> dict:
+        if not isinstance(text, str) or not text.strip():
+            raise ReviewError("the reply is empty")
+        review = self.get(review_id)
+        e = next((x for x in review["events"] if x["event_id"] == event_id), None)
+        if not e:
+            raise ReviewError("unknown event")
+        ref = parse_pr(review["pr_url"])
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            out = self._host(ref).reply(client, ref, {**e["data"], **{"kind": e["data"].get("kind")}}, text.strip())
+        self._add_events(review_id, [{"event_id": f"mine:{out.get('id') or uuid.uuid4().hex[:8]}", "kind": "my_reply",
+                                      "finding_id": e["finding_id"], "author": "", "body": text.strip(),
+                                      "url": out.get("url", ""), "data": {"in_reply_to_event": event_id,
+                                                                          "drafted": drafted or ""}}])
+        with self.db.lock:
+            self.db.conn.execute("UPDATE review_events SET seen = 1 WHERE review_id = ? AND event_id = ?",
+                                 (review_id, event_id))
+            self.db.conn.commit()
+        return out
+
+    # ---- training data
+
+    def export(self):
+        """One JSON line per finding: the inputs, the model's output, what the reviewer did with it, and what
+        happened next on the PR. For evaluating and improving the review process later."""
+        with self.db.lock:
+            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE status = 'done' ORDER BY created")]
+        for review_id in ids:
+            r = self.get(review_id)
+            ctx = self._context_text(review_id)
+            base = {"review_id": review_id, "pr_url": r["pr_url"], "repo": r["repo_key"], "title": r["title"],
+                    "pr": r["pr"], "focus": r["focus"], "models": r["models"], "rules": r["result"].get("rules", []),
+                    "context": ctx, "summary": r["result"].get("summary"), "risk": r["result"].get("risk"),
+                    "pr_state": r.get("pr_state"), "created": r["created"]}
+            for f in r["result"].get("findings", []) + [
+                    dict(x, decision="dropped_by_check") for x in r["result"].get("dropped", [])]:
+                conv = [{k: e[k] for k in ("kind", "author", "body", "created")} | {"drafted": e["data"].get("drafted")}
+                        for e in r["events"] if e["finding_id"] == f["id"]]
+                yield json.dumps({**base, "finding": {k: f.get(k) for k in (
+                    "file", "line", "severity", "rule", "title", "comment", "rationale", "evidence", "impact",
+                    "already_raised_by", "duplicate", "sources", "verification", "restored")},
+                    "decision": f.get("decision", "not_posted"), "final_comment": f.get("final_comment"),
+                    "rating": f.get("rating"), "rating_note": f.get("rating_note"), "conversation": conv},
+                    ensure_ascii=False) + "\n"

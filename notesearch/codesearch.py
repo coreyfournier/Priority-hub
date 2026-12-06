@@ -1,0 +1,176 @@
+"""Code search over the hub's published code snapshot (code.db: repository catalog + files with a trigram index).
+
+Read-only: the snapshot is opened with immutable=1, straight from the published volume.
+"""
+import json
+import os
+import re
+import sqlite3
+import threading
+import urllib.parse
+from pathlib import Path
+
+from .core import QueryError
+
+CODE_DIR = Path(os.environ.get("HUB_PUBLISHED_DIR", "/hub-published")) / "code"
+_lock = threading.RLock()  # _db() is called while the lock is held
+_open = {"id": None, "conn": None}
+
+
+def _db() -> sqlite3.Connection:
+    try:
+        snap = (CODE_DIR / "CURRENT").read_text().strip()
+    except (FileNotFoundError, NotADirectoryError):
+        raise QueryError("No code has been indexed yet. Allow repositories in Admin > Repositories.", 503)
+    with _lock:
+        if _open["id"] != snap:
+            path = CODE_DIR / "snapshots" / snap / "code.db"
+            conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            old, _open["conn"], _open["id"] = _open["conn"], conn, snap
+            if old:
+                old.close()
+        return _open["conn"]
+
+
+def _repo_dict(r) -> dict:
+    d = dict(r)
+    d["aliases"] = json.loads(d.get("aliases") or "[]")
+    d["external"] = json.loads(d.get("external") or "{}")
+    label = d["aliases"][0] if d["aliases"] else d["name"]
+    d["label"] = f"{label} {d['version']}".strip() if d.get("version") else label
+    return d
+
+
+def repos(include_hidden: bool = False) -> list[dict]:
+    """The catalog: searchable repositories (all when include_hidden), with what you said about them."""
+    with _lock:
+        rows = _db().execute("SELECT * FROM repos ORDER BY lower(project), lower(full_name)").fetchall()
+    out = []
+    for r in map(_repo_dict, rows):
+        if not include_hidden and not r["searchable"]:
+            continue
+        out.append({k: r[k] for k in ("key", "label", "full_name", "host", "aliases", "description", "project",
+                                      "version", "status", "same_as", "branch", "default_branch", "web_url",
+                                      "indexed_commit", "files", "searchable", "index_code", "source_description")})
+    return out
+
+
+def _resolve(repo: str | None) -> list[str] | None:
+    """Repository keys matching a name, alias, project or 'project version' (e.g. "transfer service v2")."""
+    if not repo:
+        return None
+    want = repo.strip().lower()
+    keys = []
+    for r in repos():
+        names = [r["key"], r["full_name"], r["full_name"].rsplit("/", 1)[-1], r["label"], *r["aliases"]]
+        if r["project"]:
+            names += [r["project"], f"{r['project']} {r['version']}".strip()]
+        names = [n.lower() for n in names if n]
+        if want in names or any(want in n for n in names):
+            keys.append(r["key"])
+    if not keys:
+        raise QueryError(f"No searchable repository matches {repo!r}. list_repos shows the names and aliases.", 404)
+    return keys
+
+
+def _terms(query: str) -> list[str]:
+    terms = [a or b for a, b in re.findall(r'"([^"]+)"|(\S+)', query or "")]
+    return [t for t in terms if t.strip()]
+
+
+def _file_url(r: dict, path: str, line: int | None) -> str:
+    base = r.get("web_url") or ""
+    commit = r.get("indexed_commit") or r.get("branch") or r.get("default_branch")
+    if r["host"] == "github" and base:
+        return f"{base}/blob/{commit}/{urllib.parse.quote(path)}" + (f"#L{line}" if line else "")
+    if r["host"] == "ado" and base:
+        q = {"path": "/" + path, "version": f"GC{commit}"}
+        if line:
+            q.update(line=line, lineEnd=line, lineStartColumn=1, lineEndColumn=200, lineStyle="plain")
+        return f"{base}?{urllib.parse.urlencode(q)}"
+    return base
+
+
+def search(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
+           limit: int = 20, context: int = 2) -> dict:
+    """Files containing every term (substring match, case-insensitive; terms need 3+ characters), best first,
+    with the matching lines."""
+    terms = _terms(query)
+    long_terms = [t for t in terms if len(t) >= 3]
+    if not long_terms:
+        raise QueryError("Search for at least one word of 3 or more characters (e.g. a function or class name).")
+    limit = max(1, min(int(limit), 50))
+    keys = _resolve(repo)
+    catalog = {r["key"]: r for r in repos()}
+    match = " AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
+    sql = ("SELECT f.id, f.repo, f.path, f.language, f.content, bm25(files_fts, 8.0, 1.0) AS score FROM files_fts "
+           "JOIN files f ON f.id = files_fts.rowid WHERE files_fts MATCH ?")
+    args: list = [match]
+    allowed = [k for k in (keys or catalog) if k in catalog]
+    if not allowed:
+        return {"results": [], "total": 0}
+    sql += f" AND f.repo IN ({','.join('?' * len(allowed))})"
+    args += allowed
+    if path:
+        sql += " AND f.path LIKE ?"
+        args.append("%" + path.strip().replace("*", "%") + "%")
+    if language:
+        sql += " AND lower(f.language) = lower(?)"
+        args.append(language.strip())
+    sql += " ORDER BY score LIMIT ?"
+    args.append(limit * 3)
+    with _lock:
+        try:
+            rows = _db().execute(sql, args).fetchall()
+        except sqlite3.OperationalError as e:
+            raise QueryError(f"Could not run that code search: {e}")
+    lowered = [t.lower() for t in terms]
+    results = []
+    for row in rows:
+        lines = row["content"].splitlines()
+        hits = [i for i, line in enumerate(lines) if any(t in line.lower() for t in lowered)]
+        if short := [t for t in lowered if len(t) < 3]:  # short terms are checked here, not by the index
+            if not all(t in row["content"].lower() for t in short):
+                continue
+        windows, last_end = [], -1
+        for i in hits:
+            start, end = max(0, i - context), min(len(lines), i + context + 1)
+            if start <= last_end and windows:
+                windows[-1]["end"] = end
+            else:
+                windows.append({"start": start, "end": end})
+            last_end = end
+            if len(windows) >= 4:
+                break
+        r = catalog[row["repo"]]
+        results.append({
+            "repo": r["key"], "repo_label": r["label"], "project": r["project"], "version": r["version"],
+            "status": r["status"], "path": row["path"], "language": row["language"],
+            "url": _file_url(r, row["path"], hits[0] + 1 if hits else None),
+            "matches": len(hits),
+            "snippets": [{"line": w["start"] + 1, "text": "\n".join(lines[w["start"]:w["end"]])} for w in windows],
+        })
+        if len(results) >= limit:
+            break
+    return {"results": results, "total": len(results)}
+
+
+def read_file(repo: str, path: str, start: int | None = None, end: int | None = None) -> dict:
+    keys = _resolve(repo)
+    with _lock:
+        row = None
+        for k in keys:
+            row = _db().execute("SELECT repo, path, language, content FROM files WHERE repo = ? AND path = ?",
+                                (k, path.strip().lstrip("/"))).fetchone()
+            if row:
+                break
+    if not row:
+        raise QueryError(f"No file {path} in {repo}.", 404)
+    lines = row["content"].splitlines()
+    s = max(1, int(start or 1))
+    e = min(len(lines), int(end or len(lines)))
+    r = {x["key"]: x for x in repos()}[row["repo"]]
+    return {"repo": r["key"], "repo_label": r["label"], "path": row["path"], "language": row["language"],
+            "lines": len(lines), "start": s, "end": e, "text": "\n".join(lines[s - 1:e]),
+            "url": _file_url(r, row["path"], s)}
