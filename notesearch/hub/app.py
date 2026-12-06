@@ -196,6 +196,40 @@ class Publisher:
                 shutil.rmtree(p, ignore_errors=True)
 
 
+def send_notification(url: str, title: str, text: str, click: str = "") -> None:
+    """A message to the notification webhook: ntfy (plain text with a title), or Teams/Slack-style {"text"}."""
+    with httpx.Client(timeout=15, trust_env=False) as client:
+        if "ntfy" in url:
+            headers = {"Title": title.encode("utf-8").decode("latin-1", "ignore"), "Tags": "bell"}
+            if click:
+                headers["Click"] = click
+            r = client.post(url, content=text.encode(), headers=headers)
+        else:
+            r = client.post(url, json={"text": f"{title}\n{text}"})
+        r.raise_for_status()
+
+
+def focus_watch(priorities, settings_fn, every: int = 300) -> None:
+    """Every few minutes: note new Focus items, and announce the ones in the chosen bands."""
+    def notify(items):
+        url = settings_fn().get("notify_webhook", "")
+        if not url:
+            return
+        top = items[:5]
+        lines = [f"{i['band']} · {i['title'][:120]}" + (f" ({i['reasons'][0]})" if i.get("reasons") else "") for i in top]
+        more = f"\n…and {len(items) - 5} more" if len(items) > 5 else ""
+        app_url = (settings_fn().get("agent_hub_url") or "").replace(":8767", ":8765")
+        send_notification(url, f"{len(items)} new in Focus" if len(items) > 1 else f"New in Focus ({items[0]['band']})",
+                          "\n".join(lines) + more, (app_url.rstrip("/") + "/#/focus") if app_url else "")
+    time.sleep(90)  # after start-up
+    while True:
+        try:
+            priorities.check_new(notify)
+        except Exception:
+            log.exception("checking Focus for new items failed")
+        time.sleep(every)
+
+
 def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: str, ingest_token: str,
               code: CodeStore | None = None, reviews: Reviews | None = None,
               priorities: Priorities | None = None, ask: Ask | None = None, day=None) -> Starlette:
@@ -635,7 +669,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         q = request.query_params
         try:
             bands = {b for b in q.get("bands", "").split(",") if b in ("P1", "P2", "P3", "P4")} or None
-            kinds = {k for k in q.get("kinds", "").split(",") if k in ("todo", "next_step", "message", "review")} or None
+            kinds = {k for k in q.get("kinds", "").split(",") if k in ("todo", "next_step", "message", "review", "ticket")} or None
             days = int(q["days"]) if q.get("days") else None
             limit = int(q["limit"]) if q.get("limit") else None
         except ValueError:
@@ -643,7 +677,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         data = await run_in_threadpool(priorities.list, show, bands, days, kinds, limit)
         data["settings"] = {k: db.settings()[k] for k in ("priority_days", "priority_request_days", "vip_people",
                                                           "urgent_words", "priority_ai", "my_names", "report_watch",
-                                                          "report_day_pct", "report_week_pct")}
+                                                          "report_day_pct", "report_week_pct", "focus_notify")}
+        data["settings"]["notify_webhook_set"] = bool(db.settings().get("notify_webhook"))
         data["settings"]["my_names_effective"] = priorities.my_names()
         return JSONResponse(data)
 
@@ -789,6 +824,25 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err("day must be YYYY-MM-DD")
         return JSONResponse({"ok": True})
 
+    async def prio_new(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        try:
+            since = float(request.query_params.get("since") or 0)
+        except ValueError:
+            return err("since must be a time (seconds)")
+        return JSONResponse({"items": await run_in_threadpool(priorities.new_since, since), "now": time.time()})
+
+    async def prio_notify_test(request):
+        url = db.settings().get("notify_webhook", "")
+        if not url:
+            return err("set the notification address first")
+        try:
+            await run_in_threadpool(send_notification, url, "Priority Hub", "Test: notifications from Focus reach you here.")
+        except Exception as e:
+            return err(f"sending failed: {e}", 502)
+        return JSONResponse({"ok": True})
+
     async def me(request):
         return JSONResponse({"names": priorities.my_names() if priorities else [], "display": db.settings()["display"]})
 
@@ -872,6 +926,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/review-rules/{rule_id}", review_call(rules_delete), methods=["DELETE"]),
         Route("/priorities", prio_list, methods=["GET"]),
         Route("/priorities/state", prio_state, methods=["POST"]),
+        Route("/priorities/new", prio_new, methods=["GET"]),
+        Route("/priorities/notify-test", prio_notify_test, methods=["POST"]),
         Route("/priorities/notes", prio_notes, methods=["GET"]),
         Route("/priorities/notes", prio_note_add, methods=["POST"]),
         Route("/priorities/notes/{note_id:int}", prio_note_delete, methods=["DELETE"]),
@@ -954,6 +1010,8 @@ def main() -> None:
     ask = Ask(db, db.settings, reviews.search_url, reviews.search_token, reviews.enricher_url, admin_token,
               priorities, today=lambda: datetime.now(cfg.tz).date(), owner_names=cfg.owner_names)
     ask.reviews = reviews  # questions about a PR review
+    priorities.tz = cfg.tz
+    threading.Thread(target=focus_watch, args=(priorities, db.settings), name="focus-watch", daemon=True).start()
     from .day import Day
     day = Day(db, notes, priorities, cfg.tz, reviews.search_url, reviews.search_token)
     uvicorn.run(build_app(db, notes, publisher, admin_token, ingest_token, code, reviews, priorities, ask, day),

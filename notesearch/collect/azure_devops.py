@@ -15,7 +15,8 @@ from .base import CollectError, HTTPError, basic, http, iso, parse_time, utc_now
 API_VERSION = "7.1"
 FIELDS = ["System.Id", "System.Title", "System.WorkItemType", "System.State", "System.AssignedTo",
           "System.CreatedBy", "System.ChangedDate", "System.TeamProject", "System.Description",
-          "Microsoft.VSTS.Common.AcceptanceCriteria", "System.Tags"]
+          "Microsoft.VSTS.Common.AcceptanceCriteria", "System.Tags", "Microsoft.VSTS.Common.Priority",
+          "Microsoft.VSTS.Scheduling.DueDate", "Microsoft.VSTS.Scheduling.TargetDate", "System.IterationPath"]
 
 
 def _who(value) -> str:
@@ -126,7 +127,10 @@ def _work_items(ctx, org, headers, since) -> None:
                 "url": f"{org}/{urllib.parse.quote(project)}/_workitems/edit/{w['id']}", "container": project,
                 "people": [p for p in (assigned, _who(f.get("System.CreatedBy"))) if p],
                 "occurred": f.get("System.ChangedDate") or iso(utc_now()),
-                "metadata": {"state": state, "type": wtype},
+                "metadata": {"state": state, "type": wtype, "assigned_to": assigned,
+                             "priority": f.get("Microsoft.VSTS.Common.Priority"),
+                             "due": f.get("Microsoft.VSTS.Scheduling.DueDate") or f.get("Microsoft.VSTS.Scheduling.TargetDate") or "",
+                             "iteration": f.get("System.IterationPath", "")},
             })
 
 

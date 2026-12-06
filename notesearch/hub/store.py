@@ -85,7 +85,8 @@ HUB_DEFAULTS = {
     "vip_people": [],              # people whose involvement raises priority
     "urgent_words": [],            # extra words that mark something urgent
     "priority_ai": False,          # ask the planner model to rate urgency and importance (cached, metered)
-    "priority_summary": True,      # summarize a chat or email when you open it in Focus (planner model, cached, metered)
+    "priority_summary": True,
+    "focus_notify": ["P1", "P2"],  # announce new Focus items in these bands (through notify_webhook)      # summarize a chat or email when you open it in Focus (planner model, cached, metered)
     # automated reports in Teams chats: text their first line contains; each is read once (planner model, metered)
     "report_watch": ["Anomaly Report"],
     "report_day_pct": 10,          # a number changing this much vs the prior day's report is called to your attention
@@ -253,6 +254,8 @@ class HubDB:
             if key == "agent_hub_url" and (not isinstance(value, str) or (value and not re.fullmatch(
                     r"https?://[A-Za-z0-9.\-]+(:\d{1,5})?/?", value))):
                 raise ValueError("agent_hub_url must be an address such as http://nas.local:8767")
+            if key == "focus_notify" and (not isinstance(value, list) or not set(value) <= {"P1", "P2", "P3", "P4"}):
+                raise ValueError("focus_notify must be a list of P1, P2, P3, P4")
             if key in ("report_day_pct", "report_week_pct") and (
                     not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value <= 1000):
                 raise ValueError(f"{key} must be a percentage above 0")

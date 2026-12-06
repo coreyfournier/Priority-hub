@@ -682,3 +682,5 @@ details.repo summary > * { min-width: 0; }
 .day-steps li.clickable:hover { color: var(--accent); }
 .next-up.clickable:hover { box-shadow: 0 0 0 2px var(--accent-soft, #e6ecff); }
 .day-quote { font-style: italic; color: var(--muted); font-size: 12.5px; font-weight: 400; margin: 2px 0 4px; }
+
+.badge.new-item { background: var(--p1, #c62828); color: #fff; }

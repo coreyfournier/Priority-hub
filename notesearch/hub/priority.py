@@ -108,6 +108,13 @@ CREATE TABLE IF NOT EXISTS priority_ai (
     result  TEXT NOT NULL,
     created REAL NOT NULL
 );
+-- when each Focus item first appeared (for "new" markers and notifications)
+CREATE TABLE IF NOT EXISTS priority_seen (
+    key        TEXT PRIMARY KEY,
+    first_seen REAL NOT NULL,
+    band       TEXT NOT NULL DEFAULT '',
+    notified   REAL
+);
 -- what you did about an item: a dated log, kept after the item leaves Focus (with its title, for recall)
 CREATE TABLE IF NOT EXISTS priority_notes (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -347,6 +354,33 @@ class Priorities:
                         "extra": {"review_id": r["review_id"], "event_id": r["event_id"]}})
         return out
 
+    # ------------------------------------------------------------ Azure DevOps tickets assigned to you
+
+    CLOSED = {"closed", "done", "removed", "resolved", "completed", "cut", "won't fix", "wontfix", "rejected"}
+
+    def _tickets(self) -> list[dict]:
+        with self.db.lock:
+            rows = self.db.conn.execute("SELECT item_id, title, body, url, container, occurred, metadata FROM items "
+                                        "WHERE kind = 'work_item'").fetchall()
+        out = []
+        for r in rows:
+            meta = json.loads(r["metadata"] or "{}")
+            assigned = meta.get("assigned_to") or (re.search(r"Assigned to ([^<·]+?)\s*(?:·|<|$)", r["body"] or "") or [None, ""])[1]
+            state = (meta.get("state") or "").strip()
+            if not self.is_mine(assigned) or state.lower() in self.CLOSED:
+                continue
+            due = (meta.get("due") or "")[:10] or None
+            out.append({"key": f"ticket:{r['item_id']}", "kind": "ticket", "title": r["title"],
+                        "detail": " · ".join(x for x in (meta.get("type"), state, r["container"]) if x),
+                        "date": datetime.fromtimestamp(r["occurred"], self.tz_or_none()).date().isoformat(), "due": due,
+                        "people": [], "note_id": r["item_id"], "section_id": "", "url": r["url"], "waiting": False,
+                        "text": "", "extra": {"item_id": r["item_id"], "priority": meta.get("priority"), "state": state,
+                                              "type": meta.get("type") or ""}})
+        return out
+
+    def tz_or_none(self):
+        return getattr(self, "tz", None)
+
     def _requests(self) -> list[dict]:
         days = int(self.settings_fn().get("priority_request_days", 7))
         since = time.time() - days * 86400
@@ -500,6 +534,21 @@ class Priorities:
         elif c["extra"].get("verdict") == "check":
             reasons.append(c["extra"].get("reason") or "check their change")
         age = (today - written).days
+        if c["kind"] == "ticket":
+            score += 8
+            reasons.append("assigned to you in Azure DevOps")
+            prio = c["extra"].get("priority")
+            if prio in (1, "1"):
+                score += 20
+                reasons.append("ADO priority 1")
+            elif prio in (2, "2"):
+                score += 10
+                reasons.append("ADO priority 2")
+            if (c["extra"].get("type") or "").lower() == "bug":
+                score += 5
+                reasons.append("bug")
+            if c["extra"].get("state", "").lower() in ("blocked", "in review", "active", "in progress", "committed"):
+                reasons.append(c["extra"]["state"].lower())
         if c["kind"] == "next_step":
             score += 10
             reasons.append("assigned to you in a meeting")
@@ -513,6 +562,9 @@ class Priorities:
             if c["extra"].get("earlier_copies"):
                 score += 5
                 reasons.append("carried over")
+        elif c["kind"] == "ticket" and age <= 1:
+            score += 5
+            reasons.append("updated " + ("today" if age == 0 else "yesterday"))
         elif c["kind"] in ("email", "chat") and age > 2:
             score -= min(15, age * 2)  # old messages fade unless something else marks them
         return max(0.0, min(100.0, score)), reasons, due.isoformat() if due else None
@@ -703,7 +755,7 @@ class Priorities:
         """The ranked list. Filters (open items only): bands (P1..P4), days (written in the last N days), kinds (todo,
         next_step, message, review), limit. Pinned items and items due within a week are always kept."""
         s = self.settings_fn()
-        candidates = self._todos() + self._steps() + self._review_activity() + self._requests()
+        candidates = self._todos() + self._steps() + self._review_activity() + self._requests() + self._tickets()
         if self.reports:
             try:
                 candidates += self.reports.candidates(int(s.get("priority_request_days", 7)))
@@ -739,7 +791,9 @@ class Priorities:
                         manual=st.get("override_score") is not None or bool(st.get("band")))
             out.append(item)
         counts = self._note_counts()
+        seen = self._seen()
         for i in out:
+            i["first_seen"] = seen.get(i["key"])
             n = counts.get(i["key"])
             i["notes"] = {"count": n[0], "last": n[1], "last_at": n[2]} if n else None
         out.sort(key=lambda i: (not i["pinned"], -i["effective"], i["date"] or ""))
@@ -748,12 +802,12 @@ class Priorities:
             cutoff = (self.today() - timedelta(days=days)).isoformat() if days else ""
             soon = (self.today() + timedelta(days=7)).isoformat()
             group = {"todo": "todo", "ns_todo": "todo", "next_step": "next_step", "email": "message", "chat": "message", "report": "message",
-                     "review_reply": "review"}
+                     "review_reply": "review", "ticket": "ticket"}
 
             def keep(i):
                 if i["pinned"] or (i.get("due") and i["due"] <= soon):
                     return True
-                return ((not bands or i["band"] in bands) and (not days or (i["date"] or "") >= cutoff)
+                return ((not bands or i["band"] in bands) and (not days or i["kind"] == "ticket" or (i["date"] or "") >= cutoff)
                         and (not kinds or group.get(i["kind"], "todo") in kinds))
             out = [i for i in out if keep(i)]
         matching = len(out)
@@ -764,6 +818,45 @@ class Priorities:
                      "notes": ({"count": counts[k][0], "last": counts[k][1], "last_at": counts[k][2]} if k in counts else None)}
                     for k, st in states.items() if st.get("done") and k not in {i["key"] for i in out}][:50]
         return {"items": out, "ai": use_ai, "generated": now, "total": total, "matching": matching}
+
+    # ------------------------------------------------------------ new items: first seen, and announced
+
+    def _seen(self) -> dict[str, float]:
+        with self.db.lock:
+            return dict(self.db.conn.execute("SELECT key, first_seen FROM priority_seen").fetchall())
+
+    def check_new(self, notify=None) -> list[dict]:
+        """Record items that appeared since the last check; announce the new ones in the chosen bands (notify(items)).
+        The first check only records what's there, so a fresh start doesn't announce everything."""
+        items = [i for i in self.list("open")["items"] if i["status"] == "open"]
+        now = time.time()
+        with self.db.lock:
+            known = dict(self.db.conn.execute("SELECT key, first_seen FROM priority_seen").fetchall())
+            first_run = not known and not self.db.conn.execute("SELECT 1 FROM priority_seen LIMIT 1").fetchone()
+            fresh = [i for i in items if i["key"] not in known]
+            for i in fresh:
+                self.db.conn.execute("INSERT OR IGNORE INTO priority_seen (key, first_seen, band, notified) VALUES (?, ?, ?, ?)",
+                                     (i["key"], now, i["band"], now if first_run else None))
+            self.db.conn.commit()
+        if first_run:
+            return []
+        bands = set(self.settings_fn().get("focus_notify") or [])
+        news = [i for i in fresh if i["band"] in bands]
+        if news and notify:
+            try:
+                notify(news)
+                with self.db.lock:
+                    self.db.conn.executemany("UPDATE priority_seen SET notified = ? WHERE key = ?", [(now, i["key"]) for i in news])
+                    self.db.conn.commit()
+            except Exception:
+                log.exception("Focus notification failed")
+        return news
+
+    def new_since(self, since: float) -> list[dict]:
+        with self.db.lock:
+            rows = self.db.conn.execute("SELECT key, first_seen, band FROM priority_seen WHERE first_seen > ? ORDER BY first_seen DESC LIMIT 100",
+                                        (since,)).fetchall()
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------ action notes
 

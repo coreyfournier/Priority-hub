@@ -2635,24 +2635,53 @@ async function updateReviewBadge() {
     tab.querySelector(".tab-badge")?.remove();
     if (u.count) tab.append(h("span", { class: "tab-badge", title: u.latest.map(x => `${x.author}: ${x.body}`).join("\n") }, String(u.count)));
     // the menu is usually closed: show a dot on its button too
-    const btn = document.getElementById("menu-btn");
-    btn.classList.toggle("has-badge", !!u.count);
-    btn.title = u.count ? `${u.count} new PR review repl${u.count === 1 ? "y" : "ies"}` : "";
+    menuDot("reviews", u.count ? `${u.count} new PR review repl${u.count === 1 ? "y" : "ies"}` : "");
   } catch { /* hub not reachable: no badge */ }
 }
+
+// The menu button's dot: on while anything has news (review replies, new Focus items)
+const menuNews = {};
+function menuDot(source, text) {
+  if (text) menuNews[source] = text; else delete menuNews[source];
+  const btn = document.getElementById("menu-btn");
+  btn.classList.toggle("has-badge", Object.keys(menuNews).length > 0);
+  btn.title = Object.values(menuNews).join("; ");
+}
+
+// New Focus items since you last looked at Focus (the hub notes each item's first appearance every few minutes)
+const focusSeenAt = () => Number(localStorage.getItem("focusSeenAt") || 0);
+async function updateFocusBadge() {
+  const tab = document.querySelector('.drawer a[data-view="focus"]');
+  if (!tab) return;
+  if (!focusSeenAt()) localStorage.setItem("focusSeenAt", String(Date.now() / 1000));  // first visit: nothing is new
+  try {
+    const r = await api(`${HUB}/priorities/new`, { since: focusSeenAt() });
+    const n = r.items.length;
+    tab.querySelector(".tab-badge")?.remove();
+    if (n) tab.append(h("span", { class: "tab-badge", title: `${n} new since you last looked` }, String(n)));
+    menuDot("focus", n ? `${n} new in Focus` : "");
+  } catch { /* hub not reachable: no badge */ }
+}
+updateFocusBadge();
+setInterval(updateFocusBadge, 120000);
 updateReviewBadge();
 setInterval(updateReviewBadge, 60000);
 
 // ---------------------------------------------------------------- Focus (priorities)
 
-const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report" };
+const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report", ticket: "ADO ticket" };
 
-const FOCUS_DEFAULTS = { bands: "P1,P2,P3", days: 14, kinds: "todo,next_step,message,review" };
+const FOCUS_DEFAULTS = { bands: "P1,P2,P3", days: 14, kinds: "todo,next_step,message,review,ticket" };
 const FOCUS_PAGE = 25;
 let focusLimit = FOCUS_PAGE;
 
 function focusFilters() {
-  try { return { ...FOCUS_DEFAULTS, ...JSON.parse(localStorage.getItem("focusFilters") || "{}") }; }
+  try {
+    const saved = JSON.parse(localStorage.getItem("focusFilters") || "{}");
+    // filters saved before tickets existed: show tickets too (once; after that, your choice stands)
+    if (saved.kinds && !saved.kinds.includes("ticket") && !saved.ticketsAdded) { saved.kinds += ",ticket"; saved.ticketsAdded = true; localStorage.setItem("focusFilters", JSON.stringify(saved)); }
+    return { ...FOCUS_DEFAULTS, ...saved };
+  }
   catch { return { ...FOCUS_DEFAULTS }; }
 }
 
@@ -2669,7 +2698,7 @@ function focusFilterBar(f, data) {
   return h("div", { class: "focus-filters" },
     h("label", { class: "inline muted small" }, "Priority ", sel(f.bands, [["", "All"], ["P1", "P1 only"], ["P1,P2", "P1–P2"], ["P1,P2,P3", "P1–P3"]], v => save({ bands: v }))),
     h("label", { class: "inline muted small" }, "Going back ", sel(f.days, [[7, "7 days"], [14, "14 days"], [30, "30 days"], [90, "90 days"], [0, "any time"]], v => save({ days: Number(v) }))),
-    h("span", { class: "chips" }, kindChip("todo", "To-dos"), kindChip("next_step", "Meeting next steps"), kindChip("message", "Chats and email"), kindChip("review", "PR reviews")),
+    h("span", { class: "chips" }, kindChip("todo", "To-dos"), kindChip("next_step", "Meeting next steps"), kindChip("message", "Chats and email"), kindChip("review", "PR reviews"), kindChip("ticket", "Tickets")),
     hidden > 0 ? h("span", { class: "muted small" }, `${hidden} hidden by filters · `, h("a", { href: "#", onclick: e => { e.preventDefault(); save({ bands: "", days: 0, kinds: FOCUS_DEFAULTS.kinds }); } }, "show all")) : null);
 }
 
@@ -2689,6 +2718,12 @@ async function viewFocus(params) {
   try { data = await api(`${HUB}/priorities`, query); } catch (err) { return failed(root, err); }
   const items = data.items;
   const tabs = focusTabs(show);
+  if (show === "open") {
+    const seenAt = focusSeenAt();
+    items.forEach(i => { i.isNew = !!(seenAt && i.first_seen && i.first_seen > seenAt); });
+    localStorage.setItem("focusSeenAt", String(data.generated || Date.now() / 1000));
+    setTimeout(updateFocusBadge, 500);
+  }
   const parts = [h("div", { class: "row" }, h("h2", { class: "page-h grow" }, "Focus"), tabs,
     h("button", { class: "btn small", onclick: () => { lastListKey = null; render(); } }, "Refresh")),
     show === "open" ? focusFilterBar(f, data) : null,
@@ -2762,7 +2797,7 @@ function prioRow(it, idx, items, show) {
   const row = h("div", { class: "prio prio-" + (it.band || "P4") + (it.pinned ? " pinned" : "") + (tagged ? " tagged" : ""), draggable: show === "open" ? "true" : "false", "data-key": it.key },
     h("span", { class: "grip", title: "Drag to reorder" }, "⋮⋮"),
     h("div", { class: "prio-main", onclick: open },
-      h("div", { class: "prio-title" }, it.pinned ? "📌 " : "", tagged ? h("span", { class: "badge tag-you", title: `${it.extra.tagged_by} tagged you` }, "@ you") : null, tagged ? " " : "", inline(it.title)),
+      h("div", { class: "prio-title" }, it.pinned ? "📌 " : "", it.isNew ? h("span", { class: "badge new-item", title: "New since you last looked" }, "New") : null, it.isNew ? " " : "", tagged ? h("span", { class: "badge tag-you", title: `${it.extra.tagged_by} tagged you` }, "@ you") : null, tagged ? " " : "", inline(it.title)),
       h("div", { class: "meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), h("span", null, it.detail),
         it.due ? h("span", { class: "badge " + (it.due <= isoDay(new Date()) ? "sev-blocker" : "sev-major") }, `due ${fmtDate(it.due, false)}`) : h("span", null, fmtDate(it.date, false)),
         it.manual ? h("span", { class: "muted small" }, "set by you") : null),
@@ -3134,6 +3169,9 @@ function focusSettings(s, aiOn) {
   const days = h("input", { type: "number", min: 1, max: 365, value: s.priority_days });
   const reqDays = h("input", { type: "number", min: 1, max: 365, value: s.priority_request_days });
   const ai = h("input", { type: "checkbox", checked: s.priority_ai });
+  const notifyBands = ["P1", "P2", "P3", "P4"].map(b => h("label", { class: "inline" }, h("input", { type: "checkbox", value: b, checked: (s.focus_notify || []).includes(b) }), " " + b));
+  const hook = h("input", { placeholder: s.notify_webhook_set ? "set (type to replace; empty field keeps it)" : "https://ntfy.sh/your-private-topic", size: 40 });
+  const hookNote = h("span", { class: "save-note" });
   const watch = h("input", { value: (s.report_watch || []).join(", "), placeholder: "e.g. Anomaly Report, SQL Queries Report", size: 40 });
   const dayPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_day_pct });
   const weekPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_week_pct });
@@ -3148,13 +3186,25 @@ function focusSettings(s, aiOn) {
       h("label", { class: "inline" }, ai, " AI assessment of urgency and importance (cached; counts toward spend)"),
       h("a", { class: "small", href: "#/admin?section=ai" }, "All AI features and their models")),
     h("p", { class: "sub" }, "Automated reports in Teams chats (a message whose first line contains one of these): each is read once by the planner model (cached; counts toward spend), and its numbers are compared with the prior day's and the week-earlier report. A problem it flags, or a change over these thresholds, puts it in P1/P2; an all-clear stays in P4."),
+    h("p", { class: "sub" }, "Tell me when a new item arrives: new items show a ", h("b", null, "New"), " tag and a count on the menu. ",
+      "To be told on your phone, send them to a notification address: the ntfy app (install it, subscribe to a private topic name, and use https://ntfy.sh/<that topic>) or a Teams workflow webhook. Notifications include item titles."),
+    h("div", { class: "row" }, h("span", { class: "muted small" }, "Notify for new items in:"), ...notifyBands),
+    h("div", { class: "row" }, h("label", { class: "grow" }, "Notification address", hook),
+      h("button", { class: "btn small", type: "button", onclick: async () => {
+        try {
+          if (hook.value.trim()) await send("PATCH", `${HUB}/admin/settings`, { notify_webhook: hook.value.trim() });
+          await send("POST", `${HUB}/priorities/notify-test`, {}); flash(hookNote, "Sent a test");
+        } catch (err) { flash(hookNote, err.message, false); }
+      } }, "Save and send a test"), hookNote),
     h("div", { class: "row" }, h("label", { class: "grow" }, "Reports to watch", watch),
       h("label", null, "Change vs prior day (%)", dayPct), h("label", null, "Change vs a week earlier (%)", weekPct)),
     h("div", { class: "row" }, h("button", { class: "btn primary small", onclick: async () => {
       try {
         await send("PATCH", `${HUB}/admin/settings`, { vip_people: list(vips.value), urgent_words: list(words.value), my_names: list(myNames.value),
           priority_days: Number(days.value), priority_request_days: Number(reqDays.value), priority_ai: ai.checked,
-          report_watch: list(watch.value), report_day_pct: Number(dayPct.value), report_week_pct: Number(weekPct.value) });
+          report_watch: list(watch.value), report_day_pct: Number(dayPct.value), report_week_pct: Number(weekPct.value),
+          focus_notify: notifyBands.map(l => l.querySelector("input")).filter(i => i.checked).map(i => i.value),
+          ...(hook.value.trim() ? { notify_webhook: hook.value.trim() } : {}) });
         flash(note, "Saved"); lastListKey = null; setTimeout(render, 400);
       } catch (err) { flash(note, err.message, false); }
     } }, "Save"), note));
