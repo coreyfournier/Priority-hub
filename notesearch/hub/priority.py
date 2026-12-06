@@ -32,16 +32,21 @@ log = logging.getLogger("notesearch.hub")
 
 BANDS = (("P1", 70), ("P2", 45), ("P3", 25), ("P4", 0))
 BAND_SCORE = {"P1": 85.0, "P2": 57.0, "P3": 35.0, "P4": 15.0}
-URGENT_WORDS = ["urgent", "asap", "immediately", "blocker", "blocking", "outage", "incident", "prod down",
+URGENT_WORDS = ["urgent", "asap", "as soon as possible", "immediately", "blocker", "blocking", "outage", "incident", "prod down",
                 "sev1", "sev 1", "p0", "p1", "escalat", "critical", "deadline", "overdue", "customer impact",
                 "compliance", "audit", "security"]
 # Production counts only when it's the subject and something is wrong with it: a sentence that names prod and a
 # problem, and doesn't say prod is unaffected ("It doesn't change prod", "no impact on production").
 PROD = re.compile(r"\b(prod|production|live site|live environment)\b", re.I)
+# Strong words name a failure wherever they are in the sentence; weak ones ("missing", "issue", "slow") only when prod
+# is the subject ("an issue in prod", "prod is slow"), so "the doc is missing a prod definition" doesn't count.
 PROD_PROBLEM = re.compile(r"\b(down|broken|broke|breaking|fail(s|ed|ing|ure|ures)?|errors?|erroring|exceptions?|outage|"
-                          r"incident|issues?|problems?|bugs?|not working|isn'?t working|degraded|crash(ed|es|ing)?|"
-                          r"5\d\ds?|timeouts?|timing out|hotfix|roll(ed)? ?back|impact(ed)?|affected|stuck|missing|"
-                          r"wrong|alerts?|alarm|paged|on fire|spik(e|ed|ing)|slow(ness)?)\b", re.I)
+                          r"incident|not working|isn'?t working|degraded|crash(ed|es|ing)?|5\d\ds?|timeouts?|"
+                          r"timing out|hotfix|roll(ed)? ?back|alarm|paged|on fire)\b", re.I)
+PROD_WEAK = re.compile(r"\b(issues?|problems?|bugs?|impact(ed)?|affected|stuck|missing|wrong|alerts?|"
+                       r"spik(e|ed|ing)|slow(ness)?)\b", re.I)
+PROD_SUBJECT = re.compile(r"\b(in|on|from|hit(ting)?|hits) (the )?(prod|production|live site)\b|"
+                          r"\b(prod|production|live site) (is|are|was|were|has|have|keeps?|seems?|looks?)\b", re.I)
 PROD_SAFE = re.compile(r"\b(no|not|never|neither|nor|without|nothing|doesn'?t|does not|don'?t|won'?t|isn'?t|"
                        r"aren'?t|wasn'?t|didn'?t|hasn'?t|haven'?t|safe|unaffected|unchanged)\b", re.I)
 
@@ -49,9 +54,27 @@ PROD_SAFE = re.compile(r"\b(no|not|never|neither|nor|without|nothing|doesn'?t|do
 def prod_problem(text: str) -> str | None:
     """The first sentence that reports something wrong in production, or None."""
     for sentence in re.split(r"(?<=[.!?])\s+|\s+/\s+|\n+", text):
-        if PROD.search(sentence) and PROD_PROBLEM.search(sentence) and not PROD_SAFE.search(sentence):
+        if PROD.search(sentence) and not PROD_SAFE.search(sentence) and (
+                PROD_PROBLEM.search(sentence) or (PROD_WEAK.search(sentence) and PROD_SUBJECT.search(sentence))):
             return sentence.strip()
     return None
+
+
+# "to escalate", "escalate when ...", "escalation process": instructions, not something escalated
+PROCEDURAL = re.compile(r"\bto escalate\b|\bescalate (when|if|to)\b|\bescalation (path|process|policy|procedure|"
+                        r"matrix|steps|contacts?|plan)\b", re.I)
+
+
+def same_step(a: str, b: str) -> bool:
+    """Two next steps that say the same thing (most of their words in common)."""
+    wa, wb = (set(re.findall(r"[a-z0-9]{3,}", t.lower())) - STEP_STOP for t in (a, b))
+    if not wa or not wb:
+        return False
+    return len(wa & wb) / len(wa | wb) >= 0.6 or (min(len(wa), len(wb)) >= 3 and (wa <= wb or wb <= wa))
+
+
+STEP_STOP = {"the", "and", "for", "with", "into", "that", "this", "all", "any", "are", "will", "can", "from", "possible",
+             "soon", "everything", "relevant", "materials", "get", "make", "sure", "need", "needs"}
 
 
 REQUEST = re.compile(r"\b(can you|could you|would you|please|need you|need your|action required|your approval|"
@@ -103,6 +126,23 @@ BLOCKER_WORDS = re.compile(r"\b(blocker|blocking|blocked|critical|escalat\w*)\b"
 AI_SYSTEM = ("You triage a senior engineering leader's incoming work. For each item, rate urgency (how soon it must be "
              "handled) and importance (impact on the business, people or delivery), each 1-5, give a due date if "
              "the text implies one, and a reason of at most 12 words. Return JSON only.")
+
+
+def _objects(text: str) -> list[dict]:
+    """Every complete JSON object in a model's reply, in order (it sometimes writes several, or wraps them in prose)."""
+    decoder, found, i = json.JSONDecoder(), [], 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            return found
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i += 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+        i = end
 
 
 def due_from_text(text: str, written: date) -> date | None:
@@ -200,7 +240,16 @@ class Priorities:
     def _steps(self) -> list[dict]:
         days = int(self.settings_fn().get("priority_days", 30))
         out = []
-        for i in self.next_steps(days, mine_only=True)["items"]:
+        steps = sorted(self.next_steps(days, mine_only=True)["items"], key=lambda i: (i["date"] or "", i["key"]))
+        for i in steps:
+            dup = next((o for o in out if same_step(o["title"], i["text"])), None)
+            if dup:  # said again (in the same or a later meeting): one item, which remembers the others
+                dup["extra"].setdefault("same_as", []).append(i["key"])
+                if i["meeting"] != dup["extra"]["meeting"]:
+                    dup["extra"].setdefault("also_from", []).append(i["meeting"])
+                if i.get("due") and (not dup["due"] or i["due"] < dup["due"]):
+                    dup["due"] = i["due"]
+                continue
             out.append({"key": i["key"], "kind": "next_step", "title": i["text"],
                         "detail": f"from {i['meeting']}", "date": i["date"], "due": i.get("due"), "people": [],
                         "note_id": i["note_id"], "section_id": i.get("section_id") or "", "url": i.get("url") or "",
@@ -287,8 +336,19 @@ class Priorities:
                 "SELECT item_id, kind, title, body, url, people, occurred, container FROM items WHERE kind IN "
                 "('email', 'chat') AND occurred >= ? ORDER BY occurred DESC LIMIT 400", (since,)).fetchall()
         out = []
+        chat_name = lambda title: re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", title or "")
+        chat_day = lambda title: (re.search(r"\((\d{4}-\d\d-\d\d)\)$", title or "") or [None, ""])[1]
+        # the days you wrote in each chat: a chat day is answered once you've written there on a later day
+        mine_on = {}
+        for r in rows:
+            if r["kind"] == "chat" and any(re.search(rf"^\d\d:\d\d {re.escape(o)}:", r["body"], re.M | re.I)
+                                           for o in self.owners):
+                mine_on.setdefault(chat_name(r["title"]), set()).add(chat_day(r["title"]))
+        group_seen = set()  # group requests and blockers: one item per chat, the latest day (rows are newest first)
         for r in rows:
             body = r["body"]
+            if r["kind"] == "chat" and any(d > chat_day(r["title"]) for d in mine_on.get(chat_name(r["title"]), ())):
+                continue  # you've written in this chat since
             if r["kind"] == "chat" and self.reports:
                 body = self.reports.strip(body)  # automated reports are scored on their own (reports.py)
             if r["kind"] == "email":
@@ -317,8 +377,9 @@ class Priorities:
                         blockers = outage or [l for l in others if BLOCKER_WORDS.search(l.split(":", 2)[-1])]
                         asks = [] if blockers else [l for l in others if GROUP_ASK.search(l.split(":", 2)[-1])]
                         blockers = blockers or asks
-                        if not blockers:
+                        if not blockers or chat_name(r["title"]) in group_seen:
                             continue
+                        group_seen.add(chat_name(r["title"]))
                         who = (re.match(r"^\d\d:\d\d ([^:]+):", blockers[-1]) or [None, ""])[1]
                         out.append({"key": f"item:{r['item_id']}", "kind": "chat", "title": r["title"],
                                     "detail": f"From {who}" if who else r["container"], "text": chr(10).join(blockers)[:3000],
@@ -329,6 +390,8 @@ class Priorities:
                                               "alert": "outage" if outage else "request" if asks else "blocker"}})
                         continue
                     text, sender = chr(10).join(tag_lines), tagger
+                elif len(json.loads(r["people"] or "[]")) > 2 and last_mine < 0 and not tag_lines:
+                    continue  # a small group chat you haven't joined in that day and nobody named you in
             tagged_by = tagger if r["kind"] == "chat" else ""
             if not REQUEST.search(text[:4000]) and not tagged_by:
                 continue  # neither a request nor a tag
@@ -350,7 +413,9 @@ class Priorities:
             # an outage reported in a group chat: needs your attention while it's fresh, even if nobody asked you
             age = (self.today() - date.fromisoformat(c["date"])).days if c.get("date") else 0
             who = c["extra"].get("sender") or "someone"
-            return (75.0 if age <= 1 else 30.0), [f"outage reported by {who} in a group chat"], None
+            if age <= 1:
+                return 75.0, [f"outage reported by {who} in a group chat"], None
+            return 15.0, [f"outage mentioned by {who} in a group chat, {age} days ago"], None
         if alert == "blocker":
             return 5.0, ["blocker mentioned in a group chat (not addressed to you)"], None
         if alert == "request":
@@ -359,7 +424,7 @@ class Priorities:
         today = self.today()
         reasons, score = [], 10.0
         written = date.fromisoformat(c["date"]) if c.get("date") else today
-        text = f"{c['title']}\n{c.get('text', '')}"
+        text = c.get("text", "") if c["kind"] == "chat" else f"{c['title']}\n{c.get('text', '')}"  # a chat's name isn't a message
         due = date.fromisoformat(c["due"][:10]) if c.get("due") else due_from_text(text, written)
         if ai and ai.get("due"):
             try:
@@ -385,7 +450,10 @@ class Priorities:
             if ai.get("reason"):
                 reasons.append("AI: " + ai["reason"])
         else:
-            words = [w for w in URGENT_WORDS + list(s.get("urgent_words") or []) if w and w.lower() in text.lower()]
+            plain = PROCEDURAL.sub(" ", text).lower()
+            words = [w for w in URGENT_WORDS + list(s.get("urgent_words") or []) if w and w.lower() in plain]
+            if "as soon as possible" in words and "asap" in words:
+                words.remove("as soon as possible")
             if prod_problem(text):
                 words.append("production problem")
             if words:
@@ -412,6 +480,9 @@ class Priorities:
         if c["kind"] == "next_step":
             score += 10
             reasons.append("assigned to you in a meeting")
+            if c["extra"].get("also_from") or c["extra"].get("same_as"):
+                again = c["extra"].get("also_from") or []
+                reasons.append(f"also in {', '.join(again[:2])}" if again else "said more than once")
         if c["kind"] in ("todo", "ns_todo", "next_step") and age > 0:
             score += min(15, age / 2)
             if age >= 7:
@@ -457,9 +528,14 @@ class Priorities:
             if r.status_code >= 400:
                 log.warning("priority assessment unavailable: %s", r.text[:200])
                 return
-            text = r.json()["text"]
-            m = re.search(r"\{.*\}", text, re.S)
-            items = json.loads(m.group(0) if m else text).get("items", [])
+            items = []
+            for obj in _objects(r.json()["text"]):  # one {"items": [...]}, or one object per item, or both
+                if isinstance(obj.get("items"), list):
+                    items += [x for x in obj["items"] if isinstance(x, dict)]
+                elif "n" in obj:
+                    items.append(obj)
+            if not items:
+                log.warning("priority assessment: no ratings in the reply")
             now = time.time()
             with self.db.lock:
                 for it in items:
@@ -620,6 +696,8 @@ class Priorities:
         for c in candidates:
             score, reasons, due = self._score(c, s, cache.get(self._hash(c)))
             st = states.get(c["key"], {})
+            if not st.get("done"):  # a duplicate next step you marked done counts for the merged item
+                st = next((states[k] for k in c["extra"].get("same_as", []) if states.get(k, {}).get("done")), st)
             effective = st.get("override_score")
             if effective is None and st.get("band"):
                 effective = BAND_SCORE[st["band"]]
