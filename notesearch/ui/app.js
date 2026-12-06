@@ -159,7 +159,7 @@ function failed(el, err) { el.replaceChildren(h("div", { class: "error" }, err.m
 function route() {
   const raw = location.hash.replace(/^#\/?/, "");
   const [view, qs] = raw.split("?");
-  return { view: view || "search", params: new URLSearchParams(qs || "") };
+  return { view: view || "today", params: new URLSearchParams(qs || "") };
 }
 
 function go(view, params, replace = false) {
@@ -251,7 +251,7 @@ function render() {
   if (listKey !== lastListKey) {
     lastListKey = listKey;
     if (view !== "notes") window.onbeforeunload = null;
-    const views = { search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk };
+    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk };
     (views[view] || viewSearch)(listParams);
   }
   const noteKey = params.get("note") ? `${params.get("note")}|${params.get("s") || ""}|${params.get("q") || ""}` : "";
@@ -782,7 +782,7 @@ async function send(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body) });
   let data;
   try { data = await res.json(); } catch { data = {}; }
-  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status, data });
   return data;
 }
 
@@ -2863,6 +2863,168 @@ function reportTable(r) {
       : h("div", { class: "muted small" }, "No numbers in this report."),
     h("div", { class: "muted small" }, `Called out when a number changes ${r.day_threshold}% or more from the prior day's report, or ${r.week_threshold}% from the report a week earlier (change these under "How priority is decided").`
       + (!r.compared_day && !r.compared_week ? " No earlier report with numbers to compare with yet." : "")));
+}
+
+// ---------------------------------------------------------------- Today: the day as a timeline, notes around it
+
+const isoDayOf = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const DAY_ICON = { email: "✉", chat: "💬", pull_request: "⎇", work_item: "☰", document: "📄", done: "✓", action: "📝", note: "🗒" };
+const DAY_KIND = { email: "Email", chat: "Chat", pull_request: "Pull request", work_item: "Work item", document: "Document",
+  done: "Done in Focus", action: "Action note" };
+
+async function viewToday(params) {
+  const today = isoDayOf(new Date());
+  const day = /^\d{4}-\d\d-\d\d$/.test(params.get("d") || "") ? params.get("d") : today;
+  const root = h("div", { class: "list-inner today" });
+  listPane.replaceChildren(root);
+  loading(root);
+  let r;
+  try { r = await api(`${HUB}/day/${day}`); } catch (err) { return failed(root, err); }
+  const shift = n => { const d = new Date(day + "T12:00:00"); d.setDate(d.getDate() + n); return isoDayOf(d); };
+  const nav = h("div", { class: "row day-nav" },
+    h("button", { class: "btn small", type: "button", title: "Previous day", onclick: () => go("today", { d: shift(-1) }) }, "‹"),
+    h("h2", { class: "page-h grow" }, day === today ? "Today" : r.weekday, h("span", { class: "muted day-date" }, " ", fmtDate(day, true))),
+    day !== today ? h("button", { class: "btn small", type: "button", onclick: () => go("today", {}) }, "Today") : null,
+    h("button", { class: "btn small", type: "button", title: "Next day", onclick: () => go("today", { d: shift(1) }) }, "›"));
+  const c = r.counts;
+  const summary = h("div", { class: "muted small" }, [c.events && `${c.events} meeting${c.events === 1 ? "" : "s"}`,
+    c.recordings && `${c.recordings} recorded`, c.chats && `${c.chats} chat${c.chats === 1 ? "" : "s"}`,
+    c.emails && `${c.emails} email${c.emails === 1 ? "" : "s"}`].filter(Boolean).join(" · ") || "Nothing on the calendar or in the inbox for this day.",
+    r.daily_note ? [" · ", h("a", { href: `#/notes?id=${encodeURIComponent(r.daily_note.id)}` }, "Open the whole daily note")] : null);
+  const dayNotes = h("section", { class: "day-card day-notes" }, h("div", { class: "day-card-head" }, h("b", null, "Day notes")),
+    sectionBox(day, "Day notes", "Day notes", r.day_notes, "Plans, thoughts, anything for the day…"));
+  // the timeline, with a "now" line on today
+  const list = h("div", { class: "day-timeline" });
+  const nowHM = new Date().toTimeString().slice(0, 5);
+  let nowShown = day !== today;
+  for (const e of r.timeline) {
+    if (!nowShown && e.time && e.time > nowHM) { list.append(h("div", { class: "day-now" }, h("span", null, `Now · ${clock(nowHM)}`))); nowShown = true; }
+    list.append(e.type === "event" || e.type === "recording" || e.type === "section" ? dayEvent(day, e, day === today, false, r.targets) : dayRow(e, day, r.targets));
+  }
+  if (!nowShown) list.append(h("div", { class: "day-now" }, h("span", null, `Now · ${clock(nowHM)}`)));
+  const add = h("button", { class: "btn small", type: "button", onclick: () => {
+    const when = prompt("Time (HH:MM)", nowHM);
+    if (!when || !/^\d{1,2}:\d\d$/.test(when.trim())) return;
+    const title = prompt("What is it? (e.g. Call with Sam)", "");
+    if (title === null) return;
+    const hm = when.trim().padStart(5, "0");
+    const heading = `${hm} · ${title.trim() || "Note"}`;
+    const e = { type: "section", key: `section:${heading}`, heading, notes: "", time: hm, title: title.trim() || "Note" };
+    const card = dayEvent(day, e, false, true, r.targets);
+    const after = [...list.children].find(x => (x.dataset.time || "") > hm);
+    list.insertBefore(card, after || null);
+    card.querySelector("textarea")?.focus();
+  } }, "+ Note at a time");
+  const written = r.written.length ? h("section", { class: "day-card" }, h("div", { class: "day-card-head" }, h("b", null, "Notes written this day")),
+    h("ul", { class: "day-written" }, r.written.map(n => h("li", null, h("a", { href: "#", onclick: ev => { ev.preventDefault(); showNote(n.note_id, null, ""); } },
+      n.daily ? "🗒 " : "", n.title), n.detail ? h("span", { class: "muted small" }, ` · ${n.detail}`) : null)))) : null;
+  root.replaceChildren(nav, summary, dayNotes, h("div", { class: "row" }, add), list, written);
+  if (day === today) list.querySelector(".day-now")?.scrollIntoView({ block: "center" });
+}
+
+// A meeting (or a recording, or a note at a time): time, title, join link, the recording, and your notes on it
+// Put an item with a meeting ("" = automatic, "none" = on its own), then redraw the day
+async function linkItem(day, itemId, target) {
+  try { await send("PUT", `${HUB}/day/${day}/link`, { item_id: itemId, target }); lastListKey = null; render(); }
+  catch (err) { alert(err.message); }
+}
+
+function linkPicker(day, itemId, targets, current, { automatic = false, label = "Link to a meeting…" } = {}) {
+  const sel = h("select", { class: "day-link", title: "Which meeting this belongs to", onclick: e => e.stopPropagation(),
+    onchange: e => { e.stopPropagation(); if (e.target.value !== "__") linkItem(day, itemId, e.target.value === "_auto" ? "" : e.target.value); } },
+    h("option", { value: "__" }, label),
+    (targets || []).filter(t => t.key !== current).map(t => h("option", { value: t.key }, t.label)),
+    automatic ? h("option", { value: "none" }, "On its own (no meeting)") : null,
+    automatic ? h("option", { value: "_auto" }, "Automatic (by time and title)") : null);
+  return sel;
+}
+
+function dayEvent(day, e, isToday, editNow, targets) {
+  const start = e.start ? new Date(e.start) : null, end = e.end ? new Date(e.end) : null;
+  const now = new Date();
+  const live = isToday && start && end && now >= new Date(start - 15 * 60000) && now <= end;
+  const range = e.type === "event" && start && end && !e.all_day ? `${clock(e.time)}–${clock(end.toTimeString().slice(0, 5))}` : e.all_day ? "All day" : clock(e.time || "");
+  const recs = (e.recordings || []).map(rec => h("details", { class: "day-rec", open: !!rec.summary && !e.notes },
+    h("summary", null, "🎥 Recorded", rec.summary ? " · summary" : "", rec.transcript_id ? " · transcript" : "", rec.next_steps.length ? ` · ${rec.next_steps.length} next step${rec.next_steps.length === 1 ? "" : "s"}` : ""),
+    rec.summary ? h("div", { class: "day-summary" }, inline(rec.summary.slice(0, 1500))) : null,
+    rec.next_steps.length ? h("ul", { class: "day-steps" }, rec.next_steps.map(s => h("li", { class: s.mine ? "mine" : "" },
+      s.text, s.owner ? h("span", { class: "muted small" }, ` · ${s.mine ? "you" : s.owner}`) : null, s.due ? h("span", { class: "muted small" }, ` · due ${fmtDate(s.due, false)}`) : null))) : null,
+    h("div", { class: "row" },
+      rec.summary_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.summary_id, null, "") }, "Open the summary") : null,
+      rec.transcript_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.transcript_id, null, "") }, "Transcript") : null,
+      rec.item_ids && rec.item_ids.length ? linkPicker(day, rec.item_ids[0], targets, e.key,
+        { automatic: true, label: rec.linked_by_hand ? "Belongs here (set by you) · change…" : "Belongs to… (matched automatically)" }) : null)));
+  const heading = `${e.time || "00:00"} · ${e.title}`;
+  return h("section", { class: "day-card day-event" + (live ? " live" : "") + (e.type === "recording" ? " unplanned" : ""), "data-time": e.time || "" },
+    h("div", { class: "day-card-head" },
+      h("span", { class: "day-time" }, range),
+      h("b", { class: "grow" }, e.title),
+      live && e.join_url ? h("a", { class: "btn small primary", href: e.join_url, target: "_blank", rel: "noopener noreferrer" }, "Join") : null),
+    e.type === "event" ? h("div", { class: "muted small" }, [e.location, e.people && e.people.length ? `${e.people.length} people` : ""].filter(Boolean).join(" · ")) : null,
+    e.type === "recording" ? h("div", { class: "muted small" }, "Recorded, not on your calendar") : null,
+    ...recs,
+    (e.linked || []).length ? h("div", { class: "day-linked" }, h("div", { class: "muted small" }, "Linked to this meeting"),
+      e.linked.map(x => dayRow(x, day, targets, e.key))) : null,
+    sectionBox(day, e.key, heading, e.notes || "", "Add notes…", editNow));
+}
+
+// One section of the day's note: shown as text, edited in place, saved on its own
+function sectionBox(day, key, heading, text, placeholder, editNow) {
+  const box = h("div", { class: "day-section" });
+  let base = text || "";
+  const show = () => box.replaceChildren(base
+    ? h("div", { class: "note-body md-preview day-notes-text", title: "Edit", onclick: edit }, ...renderMarkdown(base, null, null))
+    : h("button", { class: "linkish day-add", type: "button", onclick: edit }, placeholder));
+  function edit() {
+    const ta = h("textarea", { rows: Math.max(3, base.split("\n").length + 1), placeholder });
+    ta.value = base;
+    const msg = h("span", { class: "save-note" });
+    const save = async (force) => {
+      try {
+        const res = await send("PUT", `${HUB}/day/${day}/section`, { key, heading, text: ta.value, base_text: force ? null : base });
+        base = res.text; show();
+      } catch (err) {
+        if (err.status !== 409) return flash(msg, err.message, false);
+        // changed elsewhere: show theirs, keep yours in the box
+        const current = (err.data && err.data.current) || "";
+        box.querySelector(".day-conflict")?.remove();
+        box.prepend(h("div", { class: "ed-conflict day-conflict" }, h("b", null, "Changed elsewhere since you opened it. "), "Theirs:",
+          h("div", { class: "note-body md-preview" }, ...renderMarkdown(current || "(empty)", null, null)),
+          h("div", { class: "row" },
+            h("button", { class: "btn small", type: "button", onclick: () => save(true) }, "Keep mine"),
+            h("button", { class: "btn small", type: "button", onclick: () => { base = current; show(); } }, "Use theirs"))));
+      }
+    };
+    ta.addEventListener("keydown", e => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(false); }
+      if (e.key === "Escape") show();
+    });
+    box.replaceChildren(ta, h("div", { class: "row" },
+      h("button", { class: "btn small primary", type: "button", onclick: () => save(false) }, "Save"),
+      h("button", { class: "btn small", type: "button", onclick: show }, "Cancel"),
+      h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
+    ta.focus();
+  }
+  if (editNow) edit(); else show();
+  return box;
+}
+
+// Everything else of the day: one line each, opening the message, PR or note
+function dayRow(e, day, targets, linkedTo) {
+  const open = () => {
+    if ((e.type === "chat" || e.type === "email") && e.item_id)
+      return showFocusContext({ key: `item:${e.item_id}`, kind: e.type, title: e.title, detail: e.detail || "", reasons: [], band: "", extra: { item_id: e.item_id } });
+    if (e.item_id) return showNote(e.item_id, null, "");
+    if (e.url) window.open(e.url, "_blank", "noopener");
+  };
+  const clickable = !!(e.item_id || e.url);
+  return h("div", { class: "day-row" + (clickable ? " clickable" : ""), "data-time": e.time || "", onclick: clickable ? open : null },
+    h("span", { class: "day-time" }, clock(e.time || "")),
+    h("span", { class: "day-icon", title: DAY_KIND[e.type] || e.type }, DAY_ICON[e.type] || "•"),
+    h("span", { class: "grow day-row-text" }, h("span", null, e.title), e.detail ? h("span", { class: "muted small" }, ` · ${e.detail}`) : null),
+    e.item_id && day && linkedTo ? h("button", { class: "btn small", type: "button", title: "Unlink from this meeting",
+      onclick: ev => { ev.stopPropagation(); linkItem(day, e.item_id, ""); } }, "Unlink") : null,
+    e.item_id && day && !linkedTo && (targets || []).length ? linkPicker(day, e.item_id, targets, null, { label: "Link…" }) : null);
 }
 
 // ---------------------------------------------------------------- Focus action notes: what you did about an item

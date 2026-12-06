@@ -639,3 +639,41 @@ details.repo summary > * { min-width: 0; }
 .md-table { border-collapse: collapse; margin: 8px 0; max-width: 100%; display: block; overflow-x: auto; }
 .md-table th, .md-table td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
 .md-table th { background: var(--accent-soft, #eef2ff); }
+
+/* Today: the day as a timeline */
+.today .day-nav { align-items: center; }
+.today .day-date { font-size: .6em; font-weight: 500; }
+.day-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin: 10px 0; }
+.day-card-head { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.day-notes { border-left: 4px solid var(--accent); }
+.day-event { border-left: 4px solid var(--p3, #3457d5); }
+.day-event.unplanned { border-left-color: var(--p4, #7b8592); }
+.day-event.live { box-shadow: 0 0 0 2px var(--accent); }
+.day-time { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 4.6em; font-size: 13px; }
+.day-section { margin-top: 6px; }
+.day-section textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); font: inherit; }
+.day-notes-text { cursor: text; padding: 2px 0; }
+.day-add { color: var(--muted); font-style: italic; text-decoration: none; padding: 4px 0; }
+.day-rec { margin: 6px 0; }
+.day-rec > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.day-summary { white-space: pre-wrap; font-size: 13.5px; margin: 6px 0; max-height: 14em; overflow: auto; }
+.day-steps { margin: 4px 0 6px 18px; font-size: 13.5px; }
+.day-steps li.mine { font-weight: 600; }
+.day-row { display: flex; gap: 8px; align-items: baseline; padding: 6px 4px 6px 18px; border-bottom: 1px solid var(--line); }
+.day-row.clickable { cursor: pointer; }
+.day-row.clickable:hover { background: var(--accent-soft, #eef2ff); }
+.day-icon { width: 1.4em; text-align: center; }
+.day-row-text { min-width: 0; overflow-wrap: anywhere; }
+.day-now { display: flex; align-items: center; gap: 8px; color: var(--p1, #c62828); font-size: 12px; font-weight: 600; margin: 8px 0; }
+.day-now::before, .day-now::after { content: ""; flex: 1; border-top: 2px solid currentColor; }
+.day-written { margin: 4px 0 0 18px; }
+
+.day-link { max-width: 11em; font-size: 12px; padding: 2px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.day-rec .day-link { max-width: 18em; }
+.day-linked { margin: 6px 0; padding: 4px 0 0; border-top: 1px dashed var(--line); }
+.day-linked .day-row { padding-left: 4px; }
+/* rows keep their text readable; the link picker drops below when space is short */
+.day-row { flex-wrap: wrap; }
+.day-row .day-row-text { flex: 1 1 12em; }
+.day-row .day-link, .day-row > .btn { margin-left: auto; }

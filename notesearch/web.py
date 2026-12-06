@@ -233,6 +233,8 @@ HUB_ALLOWED = [
     ("POST", re.compile(r"priorities/notes")),
     ("DELETE", re.compile(r"priorities/notes/\d+")),
     ("GET", re.compile(r"me")),
+    ("GET", re.compile(r"day/\d{4}-\d\d-\d\d")),
+    ("PUT", re.compile(r"day/\d{4}-\d\d-\d\d/(section|link)")),
     ("GET", re.compile(r"next-steps")),
     ("POST", re.compile(r"links")),
     ("GET", re.compile(r"ask(/export|/[0-9a-f]{12})?")),

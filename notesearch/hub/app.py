@@ -198,7 +198,7 @@ class Publisher:
 
 def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: str, ingest_token: str,
               code: CodeStore | None = None, reviews: Reviews | None = None,
-              priorities: Priorities | None = None, ask: Ask | None = None) -> Starlette:
+              priorities: Priorities | None = None, ask: Ask | None = None, day=None) -> Starlette:
     code = code or publisher.code
     admin_expected = f"Bearer {admin_token}".encode()
     ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
@@ -749,6 +749,46 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err("no such note", 404)
         return JSONResponse({"ok": True})
 
+    # ------------------------------------------------------------ the Day page
+
+    async def day_get(request):
+        if day is None:
+            return err("the Day page is not configured", 503)
+        try:
+            return JSONResponse(await run_in_threadpool(day.build, request.path_params["day"]))
+        except ValueError:
+            return err("day must be YYYY-MM-DD")
+
+    async def day_section(request):
+        if day is None:
+            return err("the Day page is not configured", 503)
+        from .day import _Conflict
+        try:
+            b = await body_json(request)
+            base = b.get("base_text")
+            res = await run_in_threadpool(day.save_section, request.path_params["day"], str(b.get("key") or ""),
+                                          str(b.get("heading") or ""), str(b.get("text") or ""),
+                                          None if base is None else str(base))
+        except _Conflict as e:
+            return JSONResponse({"error": str(e), "current": e.current}, 409)
+        except NoteError as e:
+            return err(str(e), e.status)
+        except ValueError:
+            return err("day must be YYYY-MM-DD")
+        return JSONResponse(res)
+
+    async def day_link(request):
+        if day is None:
+            return err("the Day page is not configured", 503)
+        try:
+            b = await body_json(request)
+            await run_in_threadpool(day.link, request.path_params["day"], str(b.get("item_id") or ""), str(b.get("target") or ""))
+        except NoteError as e:
+            return err(str(e), e.status)
+        except ValueError:
+            return err("day must be YYYY-MM-DD")
+        return JSONResponse({"ok": True})
+
     async def me(request):
         return JSONResponse({"names": priorities.my_names() if priorities else [], "display": db.settings()["display"]})
 
@@ -838,6 +878,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/priorities/reorder", prio_reorder, methods=["POST"]),
         Route("/priorities/context", prio_context, methods=["GET"]),
         Route("/me", me, methods=["GET"]),
+        Route("/day/{day}", day_get, methods=["GET"]),
+        Route("/day/{day}/section", day_section, methods=["PUT"]),
+        Route("/day/{day}/link", day_link, methods=["PUT"]),
         Route("/priorities/summary", prio_summary, methods=["POST"]),
         Route("/next-steps", next_steps, methods=["GET"]),
         Route("/links", set_link, methods=["POST"]),
@@ -911,6 +954,8 @@ def main() -> None:
     ask = Ask(db, db.settings, reviews.search_url, reviews.search_token, reviews.enricher_url, admin_token,
               priorities, today=lambda: datetime.now(cfg.tz).date(), owner_names=cfg.owner_names)
     ask.reviews = reviews  # questions about a PR review
-    uvicorn.run(build_app(db, notes, publisher, admin_token, ingest_token, code, reviews, priorities, ask),
+    from .day import Day
+    day = Day(db, notes, priorities, cfg.tz, reviews.search_url, reviews.search_token)
+    uvicorn.run(build_app(db, notes, publisher, admin_token, ingest_token, code, reviews, priorities, ask, day),
                 host="0.0.0.0",
                 port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning")

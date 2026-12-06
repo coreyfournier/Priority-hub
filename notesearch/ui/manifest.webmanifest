@@ -2,7 +2,7 @@
   "name": "Priority Hub",
   "short_name": "Priority Hub",
   "description": "Search, Focus and Ask across your notes, meetings, chats and code.",
-  "start_url": "./#/focus",
+  "start_url": "./#/today",
   "scope": "./",
   "display": "standalone",
   "background_color": "#f6f7f9",
@@ -13,6 +13,7 @@
     {"src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
   ],
   "shortcuts": [
+    {"name": "Today", "url": "./#/today"},
     {"name": "Focus", "url": "./#/focus"},
     {"name": "Ask", "url": "./#/ask"},
     {"name": "Search", "url": "./#/search"}

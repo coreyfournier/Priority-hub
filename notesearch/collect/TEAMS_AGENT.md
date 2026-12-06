@@ -1,11 +1,12 @@
-# Teams through Claude: an agent that copies chats and meeting transcripts into NoteSearch
+# Teams through Claude: an agent that copies chats, meeting transcripts and your calendar into NoteSearch
 
 Use this when you can't register an app in Microsoft Entra (which the `graph` connector needs) but you do have
 Claude's Microsoft 365 connector. A Claude Code session on your work PC checks Teams on a schedule and pushes new chat
 messages and meeting transcripts to the hub. They are then handled like everything else: search, Focus, next steps
 from transcripts, links to note sections, Ask.
 
-Mail and calendar are not part of this: the Outlook desktop connector already brings those in.
+It also copies your calendar (yesterday to a week ahead), so each day's meetings appear on the Today page, ready
+for notes. Mail is not part of this: the Outlook desktop connector brings that in.
 
 ## One-time setup
 
@@ -97,6 +98,33 @@ Part B: meeting transcripts
    in metadata.
    If the connector can't reach transcripts at all, skip Part B and say so in your report.
 
+Part C: calendar (one item per event, for the Day page)
+5a. With the Microsoft 365 connector, list my calendar events from the start of yesterday to 7 days from now
+    ({TIME_ZONE}). Include meetings I organize, accept or haven't answered, all-day events, and each occurrence of a
+    recurring meeting as its own event. Send every one each run: the hub replaces an event it already has, so a moved,
+    renamed or cancelled meeting is corrected.
+5b. Write one JSON file to the outbox with all of them (several items in one file is fine):
+   {"connector": "teams-agent", "items": [{
+      "id": "<event id>|<start, ISO 8601>",
+      "kind": "meeting",
+      "format": "text",
+      "container": "Calendar",
+      "title": "<subject>",
+      "body": "When: <start ISO 8601 with time zone> to <end ISO 8601 with time zone>\nOrganizer: <name>\nAttendees: <names, comma separated>\nLocation: <location>\n\n<the invitation's text as plain text, without the join instructions boilerplate>",
+      "url": "<the event's web link, if any>",
+      "people": ["<organizer and every attendee's display name>"],
+      "occurred": "<start, ISO 8601 with time zone>",
+      "modified": "<the event's last modified time, if known>",
+      "metadata": {"start": "<start ISO 8601 with time zone>", "end": "<end ISO 8601 with time zone>",
+                   "all_day": <true or false>, "location": "<location>", "join_url": "<Teams or Zoom join link, if any>",
+                   "organizer": "<name>", "my_response": "<accepted, tentative, declined, none or organizer>",
+                   "cancelled": <true if the event is cancelled, else false>, "series_id": "<recurring series id, if any>",
+                   "via": "claude-m365-connector"}
+   }]}
+   Use the event's real start and end times; never round them. For an all-day event, start and end are midnight
+   {TIME_ZONE} of its first day and of the day after its last.
+   If the connector can't reach the calendar, skip Part C and say so in your report.
+
 Sending
 6. At the start of every run, first resend any files still in the outbox the same way as below.
 7. Send each outbox file with PowerShell:
@@ -108,8 +136,8 @@ Sending
    exist yet): read it (in PowerShell, catch the error and read $_.ErrorDetails.Message) and quote it in your report.
 8. Set last_check to the time this run started (only if you got the chat list from Microsoft 365) and save the state
    file.
-9. Finish with one short line: how many chats and transcripts you checked, how many items you sent, and any that
-   failed and why. Do not show message or transcript text in that report.
+9. Finish with one short line: how many chats, transcripts and calendar events you checked, how many items you sent,
+   and any that failed and why. Do not show message, transcript or event text in that report.
 
 Only read from Microsoft 365. Never send, change, react to or delete anything in Teams or elsewhere in Microsoft 365,
 and never send its content anywhere except the hub address above.
@@ -122,4 +150,6 @@ and never send its content anywhere except the hub address above.
 - Search for a phrase from today's chat: it should come back as a "Teams chat" result for today's date.
 - Open a long meeting transcript in the reader and compare its end with the one in Teams. If the agent marked one
   `"complete": false`, its metadata says what went wrong.
-- Running it again doesn't make copies: a chat day or transcript that is sent again replaces the earlier one.
+- Running it again doesn't make copies: a chat day, transcript or calendar event that is sent again replaces the earlier
+  one.
+- The **Today** page shows today's meetings from the calendar; a Zoom recording of one appears under it.

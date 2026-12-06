@@ -20,7 +20,9 @@ from pathlib import Path
 MAX_HISTORY = 50
 MAX_NOTE_CHARS = 2_000_000
 MAX_FILE_BYTES = 25_000_000
-FIELDS = ("title", "notebook", "tags", "created", "modified", "source")  # source: where an imported note came from
+# source: where an imported note came from; day and sections: a daily note (its date, and which section is which meeting)
+FIELDS = ("title", "notebook", "tags", "created", "modified", "source", "day", "sections")
+OPTIONAL = {"source", "day", "sections"}  # written only when set
 _ID = re.compile(r"n_[0-9]{8}_[a-z0-9]{6}")
 _FILE = re.compile(r"[\w][\w.\- ]{0,120}")
 
@@ -36,7 +38,7 @@ class NoteError(Exception):
 
 def _front(meta: dict, body: str) -> str:
     head = "\n".join(f"{k}: {json.dumps(meta[k], ensure_ascii=False)}" for k in FIELDS
-                     if k in meta and (k != "source" or meta[k]))
+                     if k in meta and (k not in OPTIONAL or meta[k]))
     return f"---\n{head}\n---\n{body}"
 
 
@@ -78,7 +80,8 @@ class NoteStore:
         meta, body = _parse(path.read_text(encoding="utf-8"))
         return {"id": note_id, "title": meta.get("title", ""), "notebook": meta.get("notebook", ""),
                 "tags": meta.get("tags", []), "created": meta.get("created", 0), "modified": meta.get("modified", 0),
-                "source": meta.get("source", ""), "body": body}
+                "source": meta.get("source", ""), "day": meta.get("day", ""), "sections": meta.get("sections") or {},
+                "body": body}
 
     def list(self) -> list[dict]:
         """Every note's summary, newest first. A file is parsed again only when its size or time changed."""
@@ -98,7 +101,7 @@ class NoteStore:
                 except (NoteError, OSError, UnicodeDecodeError):
                     continue
                 first = next((l.strip("# ").strip() for l in n["body"].splitlines() if l.strip()), "")
-                hit = (sig, {k: n[k] for k in ("id", "title", "notebook", "tags", "created", "modified")}
+                hit = (sig, {k: n[k] for k in ("id", "title", "notebook", "tags", "created", "modified", "day")}
                        | {"preview": first[:160], "chars": len(n["body"])})
                 cache[path.stem] = hit
             out.append(hit[1])
