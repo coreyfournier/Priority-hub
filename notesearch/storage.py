@@ -106,11 +106,14 @@ def measure(roots: dict[str, Path]) -> dict:
             total, files = folder_size(root)
             dbs = []
             for db in sorted(root.rglob("*.db")):
-                if db.is_file() and _current_snapshot(db):
+                if db.is_file() and _current_snapshot(db) and "backups" not in db.relative_to(root).parts:
                     dbs.append({"name": str(db.relative_to(root)), **db_stats(db)})
             snaps = [d for d in root.rglob("snapshots") if d.is_dir()]
             out[label] = {"path": str(root), "bytes": total, "files": files, "databases": dbs,
                           "snapshots": sum(len([x for x in d.iterdir() if x.is_dir()]) for d in snaps)}
+            if (root / "backups").is_dir():
+                from . import backup
+                out[label]["backups"] = backup.status(root / "backups")
         result = {"measured": time.time(), "folders": out}
         _last[tuple(sorted((k, str(v)) for k, v in roots.items()))] = result
         return result

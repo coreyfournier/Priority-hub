@@ -20,7 +20,7 @@ from pathlib import Path
 MAX_HISTORY = 50
 MAX_NOTE_CHARS = 2_000_000
 MAX_FILE_BYTES = 25_000_000
-FIELDS = ("title", "notebook", "tags", "created", "modified")
+FIELDS = ("title", "notebook", "tags", "created", "modified", "source")  # source: where an imported note came from
 _ID = re.compile(r"n_[0-9]{8}_[a-z0-9]{6}")
 _FILE = re.compile(r"[\w][\w.\- ]{0,120}")
 
@@ -32,7 +32,8 @@ class NoteError(Exception):
 
 
 def _front(meta: dict, body: str) -> str:
-    head = "\n".join(f"{k}: {json.dumps(meta[k], ensure_ascii=False)}" for k in FIELDS if k in meta)
+    head = "\n".join(f"{k}: {json.dumps(meta[k], ensure_ascii=False)}" for k in FIELDS
+                     if k in meta and (k != "source" or meta[k]))
     return f"---\n{head}\n---\n{body}"
 
 
@@ -74,7 +75,7 @@ class NoteStore:
         meta, body = _parse(path.read_text(encoding="utf-8"))
         return {"id": note_id, "title": meta.get("title", ""), "notebook": meta.get("notebook", ""),
                 "tags": meta.get("tags", []), "created": meta.get("created", 0), "modified": meta.get("modified", 0),
-                "body": body}
+                "source": meta.get("source", ""), "body": body}
 
     def list(self) -> list[dict]:
         out = []
@@ -140,7 +141,7 @@ class NoteStore:
             shutil.copy2(path, hist / f"{current['modified']:.3f}.md")
             for old in sorted(hist.glob("*.md"))[:-MAX_HISTORY]:
                 old.unlink(missing_ok=True)
-            meta = {k: current[k] for k in FIELDS}
+            meta = {k: current[k] for k in FIELDS if k in current}
             meta.update(self._clean(data))
             meta["modified"] = max(time.time(), float(current["modified"]) + 0.001)
             body = data["body"] if "body" in data else current["body"]

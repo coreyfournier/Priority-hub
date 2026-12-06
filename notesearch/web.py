@@ -248,6 +248,7 @@ HUB_ALLOWED = [
     ("GET", re.compile(r"notes/n_\w+/history(/[0-9.]+)?")),
     ("POST", re.compile(r"notes/n_\w+/files")),
     ("GET", re.compile(r"notes/n_\w+/files/[^/]+")),
+    ("GET", re.compile(r"notes-preview(/n_\w+(/files/[^/]+)?)?")),
 ]
 
 

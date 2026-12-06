@@ -634,3 +634,8 @@ details.repo summary > * { min-width: 0; }
 .ed-visual .ProseMirror li[data-item-type="task"][data-checked="true"]::before { content: "✓"; color: #fff; background: var(--accent);
   border-color: var(--accent); font-size: .8em; line-height: 1.15em; text-align: center; }
 .ed-visual .ProseMirror li[data-item-type="task"][data-checked="true"] > p { text-decoration: line-through; color: var(--muted); }
+
+/* Markdown preview: tables */
+.md-table { border-collapse: collapse; margin: 8px 0; max-width: 100%; display: block; overflow-x: auto; }
+.md-table th, .md-table td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+.md-table th { background: var(--accent-soft, #eef2ff); }

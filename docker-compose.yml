@@ -1,7 +1,10 @@
 # NoteSearch: search and local enrichment of Synology Note Station notes for Claude (see ARCHITECTURE.md).
 # Synology Container Manager project "notes", folder /volume1/docker/notes.
 # Secrets come from .env in the same folder: MCP_TOKEN, ADMIN_TOKEN, AGENT_TOKEN, INGEST_TOKEN (and optionally
-# OWNER_NAMES).
+# OWNER_NAMES, TZ).
+# Data that can't be recreated lives in ./data next to this file (back up this folder): data/hub (hub.db, code.db,
+# the new notes), data/enricher (enrich.db), data/collector; each service also writes nightly consistent copies of its
+# databases to its backups/ folder. Everything in named volumes is rebuilt automatically.
 # Images are pulled via 127.0.0.1 so Docker on the NAS accepts the plain-HTTP registry without extra config.
 name: notes
 
@@ -81,7 +84,7 @@ services:
       OLLAMA_NUM_THREAD: "4"
     volumes:
       - published:/published:ro
-      - enrich-data:/data
+      - ./data/enricher:/data         # enrich.db (settings, spend, results) and its nightly backups
       - enrich-published:/enrich-published
     networks: [enrich, admin]
     healthcheck:
@@ -112,7 +115,7 @@ services:
       ENRICHER_URL: http://notesearch-enricher:8766   # PR reviews call the AI model through the enricher (metered)
       OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: Focus ignores messages you sent
     volumes:
-      - hub-data:/hub-data
+      - ./data/hub:/hub-data          # hub.db, code.db, the new notes, and nightly backups
       - hub-published:/hub-published
     networks: [admin, ingest]
     healthcheck:
@@ -135,7 +138,7 @@ services:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
       INGEST_TOKEN: ${INGEST_TOKEN:-}
     volumes:
-      - collector-state:/state
+      - ./data/collector:/state       # where each connector got to, and its sign-ins
     networks: [ingest]
 
   # Local AI models. Reachable only by the enricher; no published ports.
@@ -162,9 +165,6 @@ networks:
 volumes:
   indexer-data: {}
   published: {}
-  enrich-data: {}
   enrich-published: {}
   ollama-models: {}
-  hub-data: {}
   hub-published: {}
-  collector-state: {}

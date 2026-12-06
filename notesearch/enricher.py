@@ -48,6 +48,8 @@ def main() -> None:
     reader = SnapshotReader(cfg.published_dir, cfg.local_dir)
     worker = Worker(edb, enrichers.build(ollama), reader, ollama, cfg.published_dir, out_dir)
     worker.start()
+    from . import backup  # nightly consistent copies of enrich.db into <data>/backups
+    backup.schedule({cfg.data_dir / "enrich.db": int(os.environ.get("BACKUP_KEEP", "7"))}, cfg.data_dir / "backups")
     log.info("enricher started; enabled: %s", ", ".join(edb.enabled()))
     log.info("Ollama endpoints in priority order: %s", ", ".join(e["name"] for e in ollama.describe()))
     agent_token = os.environ.get("AGENT_TOKEN", "")

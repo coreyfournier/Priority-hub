@@ -955,6 +955,9 @@ function storageCard() {
         Object.entries(r.folders).map(([label, f]) => h("div", { class: "storage-folder" },
           h("div", { class: "row" }, h("b", { class: "grow" }, label), h("span", null, `${fmtBytes(f.bytes)} · ${num(f.files)} files`
             + (f.snapshots ? ` · ${f.snapshots} snapshots kept` : ""))),
+          f.backups ? h("div", { class: "muted small" }, f.backups.copies
+            ? `Nightly backups: ${f.backups.copies} cop${f.backups.copies === 1 ? "y" : "ies"} (${fmtBytes(f.backups.bytes)}), newest ${fmtDateTime(f.backups.newest_at)}`
+            : "Nightly backups: none yet (the first is made within a minute of starting, then every night)") : null,
           f.databases.map(d => h("details", { class: "storage-db" },
             h("summary", null, h("code", { class: "code" }, d.name), ` ${fmtBytes(d.file)}`, d.wal ? h("span", { class: "muted small" }, ` + ${fmtBytes(d.wal)} working files`) : null,
               d.error ? h("span", { class: "badge warn" }, d.error) : null,
@@ -1202,7 +1205,7 @@ function mdInline(text, noteId) {
   while ((m = re.exec(text))) {
     if (m.index > last) out.push(...inline(text.slice(last, m.index)));
     if (m[1]) {
-      const src = /^https?:\/\//.test(m[3]) ? m[3] : `${API}${HUB}/notes/${encodeURIComponent(noteId)}/${m[3].replace(/^\.?\//, "")}`;
+      const src = /^https?:\/\//.test(m[3]) ? m[3] : `${mdFilesBase || `${API}${HUB}/notes/${encodeURIComponent(noteId)}/`}${m[3].replace(/^\.?\//, "")}`;
       out.push(h("img", { class: "note-img", src, alt: m[2], loading: "lazy", onclick: () => lightbox(src) }));
     } else if (m[4]) out.push(h("a", { href: m[6], target: "_blank", rel: "noopener noreferrer" }, m[5]));
     else if (m[7]) out.push(h("strong", null, m[8]));
@@ -1214,11 +1217,41 @@ function mdInline(text, noteId) {
   return out;
 }
 
-function renderMarkdown(md, noteId, onToggle) {
+// Notes are written line by line, but standard Markdown (the visual editor) joins consecutive lines into a paragraph
+// and folds a line after a list item into it: separate standalone lines with a blank line (list items, table rows
+// and quotes stay together; code blocks stay as they are)
+function toCommonMark(md) {
+  const kind = l => !l.trim() ? "blank" : /^\s*([-*+]|\d+\.)\s/.test(l) ? "list" : /^\s*\|/.test(l) ? "table" : /^>/.test(l) ? "quote" : "text";
+  const out = [];
+  let fence = false, prev = "blank";
+  for (const line of md.split("\n")) {
+    if (/^\s*```/.test(line)) {
+      if (!fence && prev !== "blank") out.push("");
+      fence = !fence; out.push(line); prev = fence ? "code" : "text"; continue;
+    }
+    if (fence) { out.push(line); continue; }
+    const k = kind(line);
+    if (k !== "blank" && prev !== "blank" && !(k === prev && ["list", "table", "quote"].includes(k))) out.push("");
+    out.push(line);
+    prev = k;
+  }
+  return out.join("\n");
+}
+
+function renderMarkdown(md, noteId, onToggle, filesBase) {
+  mdFilesBase = filesBase || null;
+  try { return renderMarkdownLines(md, noteId, onToggle); } finally { mdFilesBase = null; }
+}
+let mdFilesBase = null;  // set while rendering a note whose files are served from elsewhere
+
+function renderMarkdownLines(md, noteId, onToggle) {
   const out = [];
   const lines = md.split("\n");
-  let list = null, code = null;
+  let list = null, code = null, table = null;
   const flush = () => { if (list) { out.push(list); list = null; } };
+  const cells = l => l.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, "|"));
+  const drawTable = t => h("table", { class: "md-table" }, h("thead", null, h("tr", null, t.head.map(c => h("th", null, mdInline(c, noteId))))),
+    h("tbody", null, t.rows.map(r => h("tr", null, r.map(c => h("td", null, mdInline(c, noteId)))))));
   lines.forEach((line, i) => {
     if (code) {
       if (/^```/.test(line)) { out.push(h("pre", { class: "md-code" }, code.join("\n"))); code = null; }
@@ -1226,7 +1259,14 @@ function renderMarkdown(md, noteId, onToggle) {
       return;
     }
     if (/^```/.test(line)) { flush(); code = []; return; }
+    if (table) {
+      if (/^\s*\|/.test(line)) { if (!/^\s*\|[\s:|-]+\|\s*$/.test(line)) table.rows.push(cells(line)); return; }
+      out.push(drawTable(table)); table = null;
+    }
+    if (/^\s*\|/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) { flush(); table = { head: cells(line), rows: [] }; return; }
     let m;
+    // a leading backslash only stops Markdown reading the line as syntax ("\# not a heading"): plain text
+    if ((m = line.match(/^(\s*)\\([#>*+\-\d].*)$/))) { flush(); out.push(h("p", null, mdInline(m[2], noteId))); return; }
     if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flush(); out.push(h("h" + Math.min(4, m[1].length + 1), { class: "md-h" }, mdInline(m[2], noteId))); return; }
     if ((m = line.match(/^\s*[-*+]\s+\[([ xX])\]\s?(.*)$/))) {
       flush();
@@ -1250,6 +1290,7 @@ function renderMarkdown(md, noteId, onToggle) {
     out.push(h("p", null, mdInline(line, noteId)));
   });
   if (code) out.push(h("pre", { class: "md-code" }, code.join("\n")));
+  if (table) out.push(drawTable(table));
   flush();
   return out;
 }
@@ -1257,6 +1298,7 @@ function renderMarkdown(md, noteId, onToggle) {
 let notesCache = null;
 
 async function viewNotes(params) {
+  if (params.get("preview")) return viewImportPreview(params);
   const id = params.get("id");
   const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
   listPane.replaceChildren(root);
@@ -1297,7 +1339,69 @@ async function drawNoteList(side, currentId) {
         const d = new Date();
         newNote({ title: `Daily ${d.getMonth() + 1}/${d.getDate()}/${String(d.getFullYear()).slice(2)}`, notebook: "Daily Notes", body: DAILY_BODY });
       } }, "New daily note")),
+    h("a", { class: "small", href: "#/notes?preview=1", title: "The Note Station import's dry run, read only" }, "Import preview from Note Station ›"),
     filter, list);
+}
+
+// The Note Station import's dry run, read only: the report, the notes worth checking, and each note as it would look
+async function viewImportPreview(params) {
+  const id = params.get("id");
+  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
+  listPane.replaceChildren(root);
+  const side = h("aside", { class: "notes-side" }), main = h("section", { class: "notes-main" });
+  root.append(side, main);
+  loading(side);
+  let r;
+  try { r = await api(`${HUB}/notes-preview`); } catch (err) { return failed(side, err); }
+  const back = h("a", { class: "small", href: "#/notes" }, "‹ Back to your notes");
+  if (!r.report) {
+    side.replaceChildren(back, h("p", { class: "muted" }, "No import preview yet. It's made by the importer's dry run (see the README's Where it's going)."));
+    main.replaceChildren();
+    return;
+  }
+  const rep = r.report;
+  const check = new Set((rep.spot_check || []).map(n => n.id));
+  const filter = h("input", { type: "search", placeholder: "Filter imported notes…" });
+  const onlyCheck = h("input", { type: "checkbox" });
+  const list = h("ul", { class: "note-list" });
+  const draw = () => {
+    const f = filter.value.toLowerCase();
+    const shown = r.notes.filter(n => (!onlyCheck.checked || check.has(n.id)) && (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f));
+    list.replaceChildren(...shown.map(n => h("li", { class: "note-item" + (n.id === id ? " selected" : ""), tabindex: 0,
+      onclick: () => go("notes", { preview: 1, id: n.id }) },
+      h("div", { class: "card-title" }, n.title || "(untitled)", check.has(n.id) ? h("span", { class: "badge" }, " worth checking") : null),
+      h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)), n.notebook ? h("span", null, n.notebook) : null))));
+  };
+  filter.addEventListener("input", draw); onlyCheck.addEventListener("change", draw);
+  draw();
+  const line = (label, v) => h("div", null, h("b", null, label + ": "), v);
+  side.replaceChildren(back,
+    h("div", { class: "beta" }, h("b", null, "Import preview (read only). "), `Made ${fmtDateTime(rep.finished)} from Note Station. Nothing here is searched or changes your notes.`),
+    h("details", { class: "import-report", open: !id },
+      h("summary", null, `${rep.notes} notes · ${rep.new + rep.updated + rep.unchanged} imported`),
+      line("Imported", `${rep.new} new, ${rep.updated} updated, ${rep.unchanged} unchanged`),
+      line("Attachments", `${rep.attachments} copied` + (rep.missing_attachments.length ? `, ${rep.missing_attachments.length} missing` : "")),
+      line("To-dos", `${rep.todos} (added to their notes, or to "To-dos from Note Station")`),
+      line("Skipped", `${rep.encrypted.length} encrypted, ${rep.trashed} in the trash`),
+      rep.encrypted.length ? h("div", { class: "muted small" }, "Encrypted (export these from Note Station yourself): " + rep.encrypted.join(", ")) : null,
+      rep.missing_attachments.length ? h("div", { class: "muted small" }, "Missing attachments: " + rep.missing_attachments.slice(0, 20).join("; ")) : null,
+      rep.edited_since_import.length ? h("div", { class: "muted small" }, "Edited here since the import (left alone): " + rep.edited_since_import.join(", ")) : null,
+      h("div", { class: "muted small" }, "Notes with " + Object.entries(rep.features || {}).map(([k, v]) => `${k} ${v}`).join(", "))),
+    h("label", { class: "inline small" }, onlyCheck, " Only the notes worth checking (tables, images, checklists)"),
+    filter, list);
+  if (!id) return main.replaceChildren(h("div", { class: "empty" }, "Choose a note to see how it would look after the move. Compare it with Note Station."));
+  loading(main);
+  let n;
+  try { n = await api(`${HUB}/notes-preview/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
+  const asText = h("pre", { class: "md-code", hidden: true }, n.body);
+  const rendered = h("div", { class: "note-body md-preview" }, ...renderMarkdown(n.body, null, null, `${API}${HUB}/notes-preview/${encodeURIComponent(id)}/`));
+  main.replaceChildren(
+    h("div", { class: "ed-head" }, h("h2", { class: "page-h" }, n.title || "(untitled)"),
+      h("div", { class: "muted small" }, [n.notebook, (n.tags || []).join(", "), `created ${fmtDateTime(n.created)}`, `changed ${fmtDateTime(n.modified)}`].filter(Boolean).join(" · "))),
+    h("div", { class: "row" }, h("button", { class: "btn small", type: "button", onclick: e => {
+      const show = asText.hidden; asText.hidden = !show; rendered.hidden = show; e.target.textContent = show ? "Show formatted" : "Show the Markdown";
+    } }, "Show the Markdown")),
+    rendered, asText);
 }
 
 async function newNote(data) {
@@ -1327,7 +1431,7 @@ async function openEditor(main, id) {
   // Visual mode: Milkdown (ui/vendor/milkdown.js, loaded the first time it's used) edits the same Markdown
   const visualHost = h("div", { class: "ed-visual note-body md-preview" });
   const filesPrefix = `${API}${HUB}/notes/${encodeURIComponent(id)}/`;  // a note's own files: files/<name> in the Markdown
-  const toVisual = md => md.replace(/\]\((files\/[^)\s]+)/g, (_m, f) => `](${filesPrefix}${f}`);
+  const toVisual = md => toCommonMark(md).replace(/\]\((files\/[^)\s]+)/g, (_m, f) => `](${filesPrefix}${f}`);
   const fromVisual = md => md.split(`](${filesPrefix}files/`).join("](files/");
   let vis = null, visLoading = null, visMd = null;
   async function ensureVisual() {

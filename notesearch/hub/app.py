@@ -490,6 +490,30 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                        request.query_params.get("name", ""), data)
         return JSONResponse({"name": name}, 201)
 
+    # the Note Station import's dry run (data/hub/import-preview), read only
+    def preview_store():
+        folder = notes.root.parent / "import-preview"
+        if not (folder / "import-report.json").exists():
+            raise NoteError("no import preview yet: run the importer's dry run first", 404)
+        return NoteStore(folder, notes.tz)
+
+    async def preview_list(request):
+        try:
+            store = preview_store()
+        except NoteError:
+            return JSONResponse({"notes": [], "report": None})
+        report = json.loads((store.root / "import-report.json").read_text(encoding="utf-8"))
+        return JSONResponse({"notes": await run_in_threadpool(store.list), "report": report})
+
+    async def preview_get(request):
+        return JSONResponse(await run_in_threadpool(preview_store().get, request.path_params["note_id"]))
+
+    async def preview_file(request):
+        path = preview_store().file_path(request.path_params["note_id"], request.path_params["name"])
+        return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
+                                           "Content-Security-Policy": "default-src 'none'; img-src 'self'",
+                                           "X-Content-Type-Options": "nosniff"})
+
     async def notes_file(request):
         path = notes.file_path(request.path_params["note_id"], request.path_params["name"])
         return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
@@ -822,6 +846,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/ask/export", ask_call(ask_export), methods=["GET"]),
         Route("/ask/{ask_id}", ask_call(ask_thread), methods=["GET"]),
         Route("/ask/{ask_id}/rate", ask_call(ask_rate), methods=["POST"]),
+        Route("/notes-preview", notes_call(preview_list), methods=["GET"]),
+        Route("/notes-preview/{note_id}", notes_call(preview_get), methods=["GET"]),
+        Route("/notes-preview/{note_id}/files/{name}", notes_call(preview_file), methods=["GET"]),
         Route("/notes", notes_call(notes_list), methods=["GET"]),
         Route("/notes", notes_call(notes_create), methods=["POST"]),
         Route("/notes/{note_id}", notes_call(notes_get), methods=["GET"]),
@@ -866,6 +893,8 @@ def main() -> None:
     notes = NoteStore(data / "notes", cfg.tz, on_change=publisher.notes_changed)
     publisher.notes = notes
     threading.Thread(target=publisher.run, name="publisher", daemon=True).start()
+    from .. import backup  # nightly consistent copies into <data>/backups (7 of hub.db; the latest of the big code.db)
+    backup.schedule({data / "hub.db": int(os.environ.get("BACKUP_KEEP", "7")), data / "code.db": 1}, data / "backups")
     log.info("hub started; ingestion %s; new notes are %s", "on" if ingest_token else "off (no INGEST_TOKEN)",
              "searched" if db.settings()["index_notes"] else "not searched (index_notes is off)")
     reviews = Reviews(db, code, db.settings, db.connectors_with_secrets,
