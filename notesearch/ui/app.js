@@ -782,7 +782,7 @@ async function send(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body) });
   let data;
   try { data = await res.json(); } catch { data = {}; }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status });
   return data;
 }
 
@@ -1311,7 +1311,9 @@ async function openEditor(main, id) {
   loading(main);
   let n;
   try { n = await api(`${HUB}/notes/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
-  let base = n.modified, dirty = false, timer = null, saving = false;
+  let base = n.modified, dirty = false, timer = null, saving = false, conflict = false;
+  const conflictBar = h("div", { class: "ed-conflict", hidden: true });
+  const compare = h("div", { class: "ed-compare", hidden: true });
   const title = h("input", { class: "ed-title", value: n.title, placeholder: "Title" });
   const notebook = h("input", { value: n.notebook, placeholder: "Notebook", list: "nb-list" });
   const tags = h("input", { value: n.tags.join(", "), placeholder: "Tags, comma separated" });
@@ -1334,7 +1336,11 @@ async function openEditor(main, id) {
     body.value = lines.join("\n");
     changed();
   };
-  const changed = () => { dirty = true; status.textContent = "Editing…"; draw(); clearTimeout(timer); timer = setTimeout(save, 1500); };
+  const changed = () => {
+    dirty = true; draw(); clearTimeout(timer);
+    if (conflict) { status.textContent = "Not saved: choose how to resolve the conflict above"; return; }  // autosave waits
+    status.textContent = "Editing…"; timer = setTimeout(save, 1500);
+  };
   async function save() {
     if (!dirty || saving) return;
     saving = true; dirty = false; status.textContent = "Saving…";
@@ -1349,7 +1355,58 @@ async function openEditor(main, id) {
       dirty = true;
       status.textContent = err.message;
       status.className = "save-note bad";
-    } finally { saving = false; if (dirty && status.className !== "save-note bad") { clearTimeout(timer); timer = setTimeout(save, 1500); } }
+      if (err.status === 409) showConflict();
+    } finally { saving = false; if (dirty && !conflict && status.className !== "save-note bad") { clearTimeout(timer); timer = setTimeout(save, 1500); } }
+  }
+
+  // ---- changed elsewhere: show the other version, then keep mine, use theirs, or merge by hand
+  function showConflict() {
+    conflict = true;
+    status.textContent = "Not saved: this note was changed elsewhere";
+    conflictBar.hidden = false;
+    conflictBar.replaceChildren(
+      h("div", null, h("b", null, "This note was changed elsewhere since you opened it. "),
+        "Your text is still here and hasn't been saved. Look at the other version, then choose."),
+      h("div", { class: "row" },
+        h("button", { class: "btn small primary", type: "button", onclick: () => showOther() }, "Show the other version"),
+        h("button", { class: "btn small", type: "button", title: "Save your text; the other version goes into the note's history", onclick: () => keepMine() }, "Keep mine"),
+        h("button", { class: "btn small", type: "button", title: "Put the other version in the editor; your text stays beside it to copy from", onclick: () => useTheirs() }, "Use theirs")));
+  }
+  async function latest() { return api(`${HUB}/notes/${encodeURIComponent(id)}`); }
+  async function showOther() {
+    let other;
+    try { other = await latest(); } catch (err) { return alert(err.message); }
+    showCompare(`The other version, saved ${fmtDateTime(other.modified)}`, other.body, body.value,
+      "Lines marked + are only in the other version; − only in yours. Copy what you need into your text, then Keep mine.");
+  }
+  async function keepMine() {
+    let other;
+    try { other = await latest(); } catch (err) { return alert(err.message); }
+    base = other.modified; conflict = false; conflictBar.hidden = true; compare.hidden = true; dirty = true;
+    status.className = "muted small"; clearTimeout(timer); save();
+  }
+  async function useTheirs() {
+    let other;
+    try { other = await latest(); } catch (err) { return alert(err.message); }
+    const mine = body.value;
+    title.value = other.title; notebook.value = other.notebook; tags.value = other.tags.join(", "); body.value = other.body;
+    base = other.modified; conflict = false; dirty = false; conflictBar.hidden = true;
+    status.textContent = `Using the version saved ${fmtTime(other.modified * 1000)}`; status.className = "muted small";
+    draw();
+    showCompare("Your text (not saved)", mine, other.body,
+      "Your version before you chose Use theirs. Copy anything you still need into the note.");
+  }
+  function showCompare(heading, text, against, hint) {
+    const copyBtn = copyButton("Copy all", () => text);
+    compare.hidden = false;
+    compare.replaceChildren(
+      h("div", { class: "row" }, h("b", { class: "grow" }, heading), copyBtn,
+        h("button", { class: "btn small", type: "button", onclick: () => { compare.hidden = true; } }, "Close")),
+      h("div", { class: "muted small" }, hint),
+      h("div", { class: "ed-diff" }, lineDiff(against, text).map(([op, line]) =>
+        h("div", { class: "diff-line " + (op === "+" ? "add" : op === "-" ? "del" : "same") },
+          h("span", { class: "diff-op" }, op === " " ? "" : op === "+" ? "+" : "−"), line || "\u00a0"))));
+    compare.scrollIntoView({ block: "nearest" });
   }
   const insert = (before, after = "", placeholder = "") => {
     const s0 = body.selectionStart, s1 = body.selectionEnd;
@@ -1427,9 +1484,38 @@ async function openEditor(main, id) {
           catch (err) { alert(err.message); }
         } }, "Delete"))),
     h("datalist", { id: "nb-list" }, [...new Set((notesCache || []).map(x => x.notebook).filter(Boolean))].map(v => h("option", { value: v }))),
-    toolbar, fileInput, panes);
+    conflictBar, toolbar, fileInput, panes, compare);
   draw();
   if (!n.body && !n.title) title.focus(); else body.focus();
+}
+
+// Lines of b compared with a: [" ", line] in both, ["+", line] only in b, ["-", line] only in a (in reading order)
+function lineDiff(a, b) {
+  const x = (a || "").split("\n"), y = (b || "").split("\n");
+  if (x.length * y.length > 4e6) return y.map(l => [" ", l]);  // too long to compare quickly: show it as is
+  const m = x.length, n = y.length;
+  const L = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) for (let j = n - 1; j >= 0; j--)
+    L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < m && j < n) {
+    if (x[i] === y[j]) { out.push([" ", y[j]]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) out.push(["-", x[i++]]);
+    else out.push(["+", y[j++]]);
+  }
+  while (i < m) out.push(["-", x[i++]]);
+  while (j < n) out.push(["+", y[j++]]);
+  return out;
+}
+
+function copyButton(label, text) {
+  const b = h("button", { class: "btn small", type: "button", onclick: async () => {
+    const ok = await copyText(text());
+    b.textContent = ok ? "Copied ✓" : "Copy failed: select the text";
+    setTimeout(() => { b.textContent = label; }, 2500);
+  } }, label);
+  return b;
 }
 
 async function showHistory(main, id, body, changed) {

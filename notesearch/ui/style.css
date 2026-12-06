@@ -607,3 +607,14 @@ details.repo summary > * { min-width: 0; }
 .notes-last { color: var(--text); }
 .fx-notes { margin: 14px 0; }
 .linkish { background: none; border: 0; padding: 0; color: var(--muted); cursor: pointer; text-decoration: underline; }
+
+/* Notes editor: a save refused because the note changed elsewhere */
+.ed-conflict { margin: 8px 0; padding: 10px 12px; border: 1px solid #e0a04a; border-radius: 8px;
+  background: color-mix(in srgb, #e0a04a 12%, var(--panel)); }
+.ed-compare { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.ed-diff { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; max-height: 50vh; overflow: auto;
+  border: 1px solid var(--line); border-radius: 6px; margin-top: 6px; }
+.diff-line { display: flex; gap: 8px; padding: 1px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-line .diff-op { flex: 0 0 1ch; color: var(--muted); }
+.diff-line.add { background: color-mix(in srgb, #2da44e 14%, transparent); }
+.diff-line.del { background: color-mix(in srgb, #cf222e 12%, transparent); text-decoration: line-through; opacity: .8; }
