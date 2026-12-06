@@ -111,6 +111,9 @@ for _ in range(100):
     time.sleep(0.05)
 assert len(sent) == 1 and stored >= len(listed), (len(sent), stored, len(listed))  # done items are rated too
 rated = p.list()["items"]
-assert all(any(r == "AI: test" for r in i["reasons"]) for i in rated if i["kind"] in ("todo", "next_step")), \
+assert all(any(r.startswith("AI: urgency 4/5, importance 3/5") for r in i["reasons"]) for i in rated if i["kind"] in ("todo", "next_step")), \
     [i["reasons"] for i in rated]
+from notesearch.hub.priority import restates
+assert restates("Apply APIM configuration details sent by Mark.", "Mark sent me the APIM configuration details. They need to be applied.")
+assert not restates("Blocks the card service release; QA is waiting on it.", "Mark sent me the APIM configuration details.")
 print("ALL FOCUS RULE CHECKS PASSED")

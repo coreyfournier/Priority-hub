@@ -65,6 +65,13 @@ PROCEDURAL = re.compile(r"\bto escalate\b|\bescalate (when|if|to)\b|\bescalation
                         r"matrix|steps|contacts?|plan)\b", re.I)
 
 
+def restates(reason: str, title: str) -> bool:
+    """A reason that mostly repeats the item's own words (a summary of the task, not why it matters)."""
+    wr = set(re.findall(r"[a-z0-9]{3,}", reason.lower())) - STEP_STOP
+    wt = set(re.findall(r"[a-z0-9]{3,}", title.lower())) - STEP_STOP
+    return bool(wr) and len(wr & wt) / len(wr) >= 0.6
+
+
 def same_step(a: str, b: str) -> bool:
     """Two next steps that say the same thing (most of their words in common)."""
     wa, wb = (set(re.findall(r"[a-z0-9]{3,}", t.lower())) - STEP_STOP for t in (a, b))
@@ -124,8 +131,11 @@ GROUP_ASK = re.compile(r"\b(can|could|would) (you|someone|somebody|anyone|y'?all
 # ... or, as a low-priority FYI, when they mention a blocker
 BLOCKER_WORDS = re.compile(r"\b(blocker|blocking|blocked|critical|escalat\w*)\b", re.I)
 AI_SYSTEM = ("You triage a senior engineering leader's incoming work. For each item, rate urgency (how soon it must be "
-             "handled) and importance (impact on the business, people or delivery), each 1-5, give a due date if "
-             "the text implies one, and a reason of at most 12 words. Return JSON only.")
+             "handled) and importance (impact on the business, people or delivery), each 1-5, and give a due date if "
+             "the text implies one. The reason explains the ratings from evidence in the item, in at most 20 words: a "
+             "deadline, who is waiting or blocked, what breaks or is at risk, or why it can wait. Never restate or "
+             "summarize the task itself. Return JSON only.")
+AI_VERSION = "2"  # part of each rating's cache key: a new prompt rates every item again
 
 
 def _objects(text: str) -> list[dict]:
@@ -447,8 +457,12 @@ class Priorities:
                 reasons.append(f"due {due:%a %b %d}")
         if ai:
             score += ai.get("urgency", 3) * 6 + ai.get("importance", 3) * 4 - 20
-            if ai.get("reason"):
-                reasons.append("AI: " + ai["reason"])
+            # the ratings and their evidence, so a wrong call shows what to correct
+            why = ai.get("reason") or ""
+            if why and restates(why, c["title"]):
+                why = ""  # a summary of the task says nothing about the ratings
+            reasons.append(f"AI: urgency {ai.get('urgency', 3)}/5, importance {ai.get('importance', 3)}/5"
+                           + (f". {why.rstrip('.')}" if why else ""))
         else:
             plain = PROCEDURAL.sub(" ", text).lower()
             words = [w for w in URGENT_WORDS + list(s.get("urgent_words") or []) if w and w.lower() in plain]
@@ -506,7 +520,7 @@ class Priorities:
 
     @staticmethod
     def _hash(c: dict) -> str:
-        return hashlib.sha1(f"{c['title']}\n{c.get('text', '')}".encode()).hexdigest()[:20]
+        return hashlib.sha1(f"{AI_VERSION}\n{c['title']}\n{c.get('text', '')}".encode()).hexdigest()[:20]
 
     def _assess(self, pending: list[dict]) -> None:
         """One batched call for items without a cached assessment; runs in the background."""
@@ -520,7 +534,8 @@ class Priorities:
                                 f"{c['date']} | {c.get('text', '')[:600]}" for i, c in enumerate(batch))
             prompt = (f"Today is {self.today().isoformat()}. Items:\n{listing}\n\nReturn JSON: {{\"items\": [{{\"n\": "
                       f"<item number>, \"urgency\": 1-5, \"importance\": 1-5, \"due\": \"YYYY-MM-DD or null\", "
-                      f"\"reason\": \"...\"}}]}}")
+                      f"\"reason\": \"why these ratings: the evidence (deadline, who is waiting, impact), not the task "
+                      f"restated\"}}]}}")
             r = httpx.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("planner_model", ""),
                                  "prompt": prompt, "system": AI_SYSTEM, "max_tokens": 3000, "purpose": "priority",
@@ -545,7 +560,7 @@ class Priorities:
                     res = {"urgency": min(5, max(1, int(it.get("urgency") or 3))),
                            "importance": min(5, max(1, int(it.get("importance") or 3))),
                            "due": it.get("due") if isinstance(it.get("due"), str) and re.match(r"\d{4}-\d\d-\d\d", it.get("due") or "") else None,
-                           "reason": str(it.get("reason") or "")[:120]}
+                           "reason": str(it.get("reason") or "")[:160]}
                     self.db.conn.execute("INSERT OR REPLACE INTO priority_ai VALUES (?, ?, ?)",
                                          (self._hash(batch[n - 1]), json.dumps(res), now))
                 self.db.conn.commit()
