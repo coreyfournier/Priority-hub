@@ -25,6 +25,9 @@ _ID = re.compile(r"n_[0-9]{8}_[a-z0-9]{6}")
 _FILE = re.compile(r"[\w][\w.\- ]{0,120}")
 
 
+_LIST_CACHE: dict[str, dict[str, tuple]] = {}  # folder -> note id -> ((mtime_ns, size), summary)
+
+
 class NoteError(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
@@ -78,15 +81,29 @@ class NoteStore:
                 "source": meta.get("source", ""), "body": body}
 
     def list(self) -> list[dict]:
-        out = []
+        """Every note's summary, newest first. A file is parsed again only when its size or time changed."""
+        cache = _LIST_CACHE.setdefault(str(self.root), {})
+        out, seen = [], set()
         for path in self.root.glob("n_*.md"):
             try:
-                n = self._read(path.stem)
-            except (NoteError, OSError, UnicodeDecodeError):
+                st = path.stat()
+            except OSError:
                 continue
-            first = next((l.strip("# ").strip() for l in n["body"].splitlines() if l.strip()), "")
-            out.append({k: n[k] for k in ("id", "title", "notebook", "tags", "created", "modified")}
+            seen.add(path.stem)
+            sig = (st.st_mtime_ns, st.st_size)
+            hit = cache.get(path.stem)
+            if not hit or hit[0] != sig:
+                try:
+                    n = self._read(path.stem)
+                except (NoteError, OSError, UnicodeDecodeError):
+                    continue
+                first = next((l.strip("# ").strip() for l in n["body"].splitlines() if l.strip()), "")
+                hit = (sig, {k: n[k] for k in ("id", "title", "notebook", "tags", "created", "modified")}
                        | {"preview": first[:160], "chars": len(n["body"])})
+                cache[path.stem] = hit
+            out.append(hit[1])
+        for gone in set(cache) - seen:
+            cache.pop(gone, None)
         return sorted(out, key=lambda n: -n["modified"])
 
     def get(self, note_id: str) -> dict:

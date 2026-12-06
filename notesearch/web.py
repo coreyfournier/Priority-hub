@@ -291,9 +291,10 @@ mimetypes.add_type("application/manifest+json", ".webmanifest")  # the app manif
 class UIFiles(StaticFiles):
     """The UI's static files, rechecked on every load (cheap with ETags) so a new version shows up right away."""
 
-    def file_response(self, *args, **kwargs):
-        response = super().file_response(*args, **kwargs)
-        response.headers["Cache-Control"] = "no-cache"
+    def file_response(self, full_path, *args, **kwargs):
+        response = super().file_response(full_path, *args, **kwargs)
+        # vendor/ (the visual editor) only changes with a deploy; the page's own files are rechecked on every load
+        response.headers["Cache-Control"] = "public, max-age=86400" if "vendor" in Path(full_path).parts else "no-cache"
         return response
 
 

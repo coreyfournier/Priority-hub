@@ -455,6 +455,22 @@ class Auth:
         await send({"type": "http.response.body", "body": payload})
 
 
+class Compress:
+    """gzip for the web UI and the REST API (responses over 1 KB; images, archives and event streams are left alone).
+    /mcp is passed through untouched."""
+
+    def __init__(self, app):
+        from starlette.middleware.gzip import GZipMiddleware
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=1024, compresslevel=6)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if scope["type"] == "http" and not (path == "/mcp" or path.startswith("/mcp/")):
+            return await self.gzip(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
 def build_http_app():
     from . import web
 
@@ -475,7 +491,7 @@ def run_http():
     web_open = os.environ.get("WEB_OPEN", "").lower() in ("1", "true", "yes")
     if web_open:
         log.info("web UI and REST API are open without a token (WEB_OPEN); /mcp still needs the token")
-    uvicorn.run(Auth(build_http_app(), cfg.mcp_token, web_open), host="0.0.0.0", port=cfg.mcp_port)
+    uvicorn.run(Auth(Compress(build_http_app()), cfg.mcp_token, web_open), host="0.0.0.0", port=cfg.mcp_port)
 
 
 def main():

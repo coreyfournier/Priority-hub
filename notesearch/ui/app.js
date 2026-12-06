@@ -1297,30 +1297,66 @@ function renderMarkdownLines(md, noteId, onToggle) {
 
 let notesCache = null;
 
+// The Notes view (or Import preview) still on screen, so moving between notes keeps its list: { kind, root, side, show(id) }
+let notesView = null;
+function reuseNotesView(kind, id) {
+  const v = notesView;
+  if (!v || v.kind !== kind || v.root.parentNode !== listPane || !v.fresh()) return false;
+  v.root.classList.toggle("editing", !!id);
+  v.side.querySelectorAll(".note-item").forEach(li => li.classList.toggle("selected", li.dataset.id === id));
+  v.show(id);
+  return true;
+}
+
 async function viewNotes(params) {
   if (params.get("preview")) return viewImportPreview(params);
   const id = params.get("id");
+  if (reuseNotesView("notes", id)) return;
   const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
   listPane.replaceChildren(root);
   const side = h("aside", { class: "notes-side" });
   const main = h("section", { class: "notes-main" });
   root.append(side, main);
+  const show = noteId => noteId ? openEditor(main, noteId)
+    : main.replaceChildren(h("div", { class: "empty" }, "Choose a note, or start a new one."));
+  notesView = { kind: "notes", root, side, show, fresh: () => !!listCache[`${HUB}/notes`] && Date.now() - listCache[`${HUB}/notes`].at < 60000 };
   await drawNoteList(side, id);
-  if (id) await openEditor(main, id);
-  else main.replaceChildren(h("div", { class: "empty" }, "Choose a note, or start a new one."));
+  await show(id);
+}
+
+// A note requested on touch/press (before the tap finishes), used by the view that opens it a moment later
+const early = new Map();
+function prefetch(path) {
+  if (!early.has(path)) { const req = api(path); req.catch(() => {}); early.set(path, { at: Date.now(), req }); }
+}
+function fetchNote(path) {
+  const hit = early.get(path);
+  early.delete(path);
+  return hit && Date.now() - hit.at < 10000 ? hit.req : api(path);
+}
+
+// Note lists are kept briefly, so moving between notes doesn't download and redraw the whole list each time
+const listCache = {};
+async function cachedList(path, fresh) {
+  const hit = listCache[path];
+  if (!fresh && hit && Date.now() - hit.at < 60000) return hit.data;
+  const data = await api(path);
+  listCache[path] = { at: Date.now(), data };
+  return data;
 }
 
 async function drawNoteList(side, currentId) {
-  loading(side);
+  if (!listCache[`${HUB}/notes`]) loading(side);
   let r;
-  try { r = await api(`${HUB}/notes`); } catch (err) { return failed(side, err); }
+  try { r = await cachedList(`${HUB}/notes`); } catch (err) { return failed(side, err); }
   notesCache = r.notes;
   const filter = h("input", { type: "search", placeholder: "Filter notes…", "aria-label": "Filter notes" });
   const list = h("ul", { class: "note-list" });
   const draw = () => {
     const f = filter.value.toLowerCase();
     list.replaceChildren(...r.notes.filter(n => (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f)).map(n =>
-      h("li", { class: "note-item" + (n.id === currentId ? " selected" : ""), tabindex: 0,
+      h("li", { class: "note-item" + (n.id === currentId ? " selected" : ""), tabindex: 0, "data-id": n.id,
+        onpointerdown: () => prefetch(`${HUB}/notes/${encodeURIComponent(n.id)}`),
         onclick: () => go("notes", { id: n.id }), onkeydown: e => { if (e.key === "Enter") go("notes", { id: n.id }); } },
         h("div", { class: "card-title" }, n.title || "(untitled)"),
         h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)),
@@ -1346,13 +1382,16 @@ async function drawNoteList(side, currentId) {
 // The Note Station import's dry run, read only: the report, the notes worth checking, and each note as it would look
 async function viewImportPreview(params) {
   const id = params.get("id");
+  if (reuseNotesView("preview", id)) return;
   const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
   listPane.replaceChildren(root);
   const side = h("aside", { class: "notes-side" }), main = h("section", { class: "notes-main" });
   root.append(side, main);
-  loading(side);
+  if (!listCache[`${HUB}/notes-preview`]) loading(side);
+  const noteReq = id ? fetchNote(`${HUB}/notes-preview/${encodeURIComponent(id)}`) : null;  // at the same time as the list
+  noteReq?.catch(() => {});
   let r;
-  try { r = await api(`${HUB}/notes-preview`); } catch (err) { return failed(side, err); }
+  try { r = await cachedList(`${HUB}/notes-preview`); } catch (err) { return failed(side, err); }
   const back = h("a", { class: "small", href: "#/notes" }, "‹ Back to your notes");
   if (!r.report) {
     side.replaceChildren(back, h("p", { class: "muted" }, "No import preview yet. It's made by the importer's dry run (see the README's Where it's going)."));
@@ -1367,7 +1406,8 @@ async function viewImportPreview(params) {
   const draw = () => {
     const f = filter.value.toLowerCase();
     const shown = r.notes.filter(n => (!onlyCheck.checked || check.has(n.id)) && (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f));
-    list.replaceChildren(...shown.map(n => h("li", { class: "note-item" + (n.id === id ? " selected" : ""), tabindex: 0,
+    list.replaceChildren(...shown.map(n => h("li", { class: "note-item" + (n.id === id ? " selected" : ""), tabindex: 0, "data-id": n.id,
+      onpointerdown: () => prefetch(`${HUB}/notes-preview/${encodeURIComponent(n.id)}`),
       onclick: () => go("notes", { preview: 1, id: n.id }) },
       h("div", { class: "card-title" }, n.title || "(untitled)", check.has(n.id) ? h("span", { class: "badge" }, " worth checking") : null),
       h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)), n.notebook ? h("span", null, n.notebook) : null))));
@@ -1389,10 +1429,18 @@ async function viewImportPreview(params) {
       h("div", { class: "muted small" }, "Notes with " + Object.entries(rep.features || {}).map(([k, v]) => `${k} ${v}`).join(", "))),
     h("label", { class: "inline small" }, onlyCheck, " Only the notes worth checking (tables, images, checklists)"),
     filter, list);
-  if (!id) return main.replaceChildren(h("div", { class: "empty" }, "Choose a note to see how it would look after the move. Compare it with Note Station."));
-  loading(main);
-  let n;
-  try { n = await api(`${HUB}/notes-preview/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
+  const show = async (noteId, req) => {
+    if (!noteId) return main.replaceChildren(h("div", { class: "empty" }, "Choose a note to see how it would look after the move. Compare it with Note Station."));
+    loading(main);
+    let n;
+    try { n = await (req || fetchNote(`${HUB}/notes-preview/${encodeURIComponent(noteId)}`)); } catch (err) { return failed(main, err); }
+    drawPreviewNote(main, noteId, n);
+  };
+  notesView = { kind: "preview", root, side, show, fresh: () => !!listCache[`${HUB}/notes-preview`] && Date.now() - listCache[`${HUB}/notes-preview`].at < 60000 };
+  return show(id, noteReq);
+}
+
+function drawPreviewNote(main, id, n) {
   const asText = h("pre", { class: "md-code", hidden: true }, n.body);
   const rendered = h("div", { class: "note-body md-preview" }, ...renderMarkdown(n.body, null, null, `${API}${HUB}/notes-preview/${encodeURIComponent(id)}/`));
   main.replaceChildren(
@@ -1407,6 +1455,7 @@ async function viewImportPreview(params) {
 async function newNote(data) {
   try {
     const n = await send("POST", `${HUB}/notes`, data);
+    delete listCache[`${HUB}/notes`];
     go("notes", { id: n.id });
   } catch (err) { alert(err.message); }
 }
@@ -1414,7 +1463,7 @@ async function newNote(data) {
 async function openEditor(main, id) {
   loading(main);
   let n;
-  try { n = await api(`${HUB}/notes/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
+  try { n = await fetchNote(`${HUB}/notes/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
   let base = n.modified, dirty = false, timer = null, saving = false, conflict = false;
   const conflictBar = h("div", { class: "ed-conflict", hidden: true });
   const compare = h("div", { class: "ed-compare", hidden: true });
@@ -1480,6 +1529,7 @@ async function openEditor(main, id) {
         title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
         body: body.value, base_modified: base });
       base = r.modified;
+      delete listCache[`${HUB}/notes`];
       status.textContent = `Saved ${fmtTime(r.modified * 1000)}`;
       status.className = "muted small";
     } catch (err) {
@@ -1624,7 +1674,7 @@ async function openEditor(main, id) {
         h("button", { class: "btn small", onclick: () => showHistory(main, id, body, changed) }, "History"),
         h("button", { class: "btn small", onclick: async () => {
           if (!confirm("Move this note to the trash? (It stays in the notes folder's .trash.)")) return;
-          try { dirty = false; await send("DELETE", `${HUB}/notes/${encodeURIComponent(id)}`); go("notes", {}); }
+          try { dirty = false; await send("DELETE", `${HUB}/notes/${encodeURIComponent(id)}`); delete listCache[`${HUB}/notes`]; go("notes", {}); }
           catch (err) { alert(err.message); }
         } }, "Delete"))),
     h("datalist", { id: "nb-list" }, [...new Set((notesCache || []).map(x => x.notebook).filter(Boolean))].map(v => h("option", { value: v }))),
