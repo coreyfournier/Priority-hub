@@ -1,0 +1,199 @@
+# NoteSearch
+
+A self-hosted search, priority and question-answering layer over your own notes and work: meeting notes, to-dos,
+meeting transcripts, Teams chats, email, Confluence pages, pull requests and code. It runs on a home NAS, keeps your
+data there, and lets Claude (through MCP) or a web app search and reason over all of it.
+
+> **Status: personal project, and an evolution.** NoteSearch began as a way to let Claude search Synology Note
+> Station notes, and it still depends on **Synology Note Station** as the main note source. Everything else (work
+> sources, Focus, PR reviews, Ask, a new Markdown note store) was added around that core. If you don't use Note
+> Station, the indexer has nothing to read for notes today; see [Where it's going](#where-its-going).
+> It is built and tested on one Synology NAS (DSM 7.2, x86-64) with one user. Expect rough edges.
+
+## Goals
+
+- **One place to find anything I wrote or was told.** Notes, transcripts, chats, email, pages, PRs and code, searched
+  together, by words and by meaning, with filters for people, dates and notebooks.
+- **Know what needs me next.** One ranked list of open to-dos, meeting next steps, messages waiting on a reply, PRs
+  waiting on my review and automated reports that changed, with the reason each item is there.
+- **Answers with sources.** Questions answered by an agent that searches step by step and cites the exact note
+  section, message or file it used.
+- **Private by default.** Data stays on the NAS. Note files are read-only to NoteSearch. Local models do most AI work;
+  a cloud model is optional, metered, and has spending limits.
+- **Works with what my company allows.** Where an API needs an app registration I can't get, a Claude agent with its
+  own connectors (Teams, Zoom, Claude artifacts) pushes the data instead.
+
+## What it does
+
+| Area | What you get |
+|---|---|
+| **Search** | Hybrid search (BM25 words, phrases, and embeddings for meaning) over note sections and ingested items. Filters for person, notebook, dates and kind. Snippets also match text found in images and linked pages. |
+| **Claude (MCP)** | MCP tools such as `search_notes`, `get_note`, `notes_on_date`, `open_action_items`, `meeting_next_steps`, `whats_next`, `search_code`, `read_code_file`, `list_repos` and `list_people`. |
+| **Web app** | Focus, Ask, To-dos, Reviews, Search, Browse, People, Code and Settings. No build step; installable on a phone's home screen. |
+| **Focus** | A ranked list (P1-P4) of what's waiting on you: to-dos, meeting next steps, chats and email that ask something of you, PR review replies, automated reports (with day and week changes), each with its reasons. Pin, snooze, reorder, mark done. |
+| **Ask** | An agent that searches your notes, chats and code, cites sources, keeps history, and can be scoped to a Focus item, a message or a PR review. |
+| **PR reviews** | Reviews GitHub and Azure DevOps pull requests using your review rules, the repo's own conventions and the context in your notes and chats. Checks its own findings, skips duplicates of existing comments, and posts only what you choose. Then watches for replies. |
+| **Enrichment** | Text in images (OCR), people and organizations, section and link summaries, image descriptions, embeddings, and next steps extracted from meeting transcripts. |
+| **Work sources** | Collectors for Microsoft 365 (Graph), Outlook desktop, Zoom, Confluence, Azure DevOps, GitHub, transcript folders, and a **push** type for agents and scripts. |
+
+## How it works
+
+```
+ Synology Note Station files ──read-only──► [indexer] ──► search snapshot (SQLite + Tantivy + vectors)
+                                               ▲   ▲                     │ read-only
+                    enrichment snapshot ───────┘   │                     ▼
+                 [enricher] ◄── AI jobs ──► GPU PC (offload agent) / NAS Ollama / cloud model (optional)
+                                                   │
+ collectors (NAS, work PC) ──► [hub] ── sources snapshot (chats, email, PRs, pages) and code snapshot
+ Claude agents (Teams, Zoom,       │      Focus, Ask, PR reviews, connector settings, new note store
+ artifacts) push here ─────────────┘
+                                                   [server] ◄── Claude (MCP) · web app · REST API
+```
+
+1. **Indexer:** reads Note Station's files directly, read-only, with no network and no DSM login. It splits notes
+   into sections, finds people, dates, to-dos and links, merges in enrichment, and publishes an immutable snapshot.
+   It reads the hub's published items as a second source.
+2. **Enricher:** works only from published snapshots. CPU work (OCR, entities, embeddings) runs on the NAS. Language
+   model work goes to the first available endpoint: an **offload agent** on a PC with an NVIDIA GPU (it polls for
+   jobs, so the PC opens no ports), the NAS's own Ollama, then an optional cloud model (Gemini Flash-Lite by default)
+   with daily and monthly spending limits.
+3. **Hub:** the writable side. Collectors and agents push items to it; it stores connector settings, Focus state, PR
+   reviews, Ask history and a new Markdown note store. It publishes what should be searched as snapshots.
+4. **Server:** read-only. Serves the MCP endpoint for Claude, the REST API and the web app from the published
+   snapshots. It never writes and never calls out; admin actions are forwarded to the enricher and hub over a private
+   network.
+
+Design rules: only the indexer can read raw notes; every store has exactly one writer; readers only open published
+snapshots. Containers run read-only, with all capabilities dropped, and as a non-root user except the indexer, which
+gets only the capability to read files.
+
+More detail (the Note Station file format, search ranking, enrichment tracking, scoring rules, review pipeline) is in
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Requirements
+
+- A **Synology NAS** with DSM 7.2, **Note Station**, and **Container Manager** (Docker Compose). Built on an AMD Ryzen
+  V1500B (4 cores, 8 threads); the NAS's local models need a few GB of free memory.
+- Optional: a Windows PC with an **NVIDIA GPU** and Docker Desktop for fast local AI (`offload/`). Without it, local
+  summaries on the NAS CPU take minutes each.
+- Optional: a **Gemini API key** (paid tier, so requests aren't used for training) for the cloud model. Ask, PR
+  reviews, Focus summaries and meeting next steps need it; search does not.
+- Optional: a work PC with **Python 3.10+** for collectors that must run there (Outlook desktop, local folders).
+- Optional: **Claude Code** with the Microsoft 365, Zoom or artifacts connectors, for the push agents.
+
+## Setup
+
+### 1. Get the code onto the NAS
+
+Clone or copy this repository to a folder on the NAS, for example `/volume1/docker/notes`.
+
+### 2. Create `.env`
+
+In that folder, create `.env` with long random values (32+ characters each; for example `openssl rand -hex 24`):
+
+```
+MCP_TOKEN=...          # Claude's bearer token for /mcp
+ADMIN_TOKEN=...        # between the server, enricher and hub; never sent to the browser
+INGEST_TOKEN=...       # collectors and push agents
+AGENT_TOKEN=...        # GPU offload agents (leave empty to turn them off)
+CLOUD_API_KEY=         # optional: Gemini API key for the cloud model
+OWNER_NAMES=Your Name  # your names as they appear in notes and chats (comma-separated)
+TZ=Europe/London       # your time zone
+```
+
+`.env` is in `.gitignore`. Keep it out of source control.
+
+### 3. Build the images
+
+Over SSH on the NAS, from the project folder:
+
+```sh
+docker build -t 127.0.0.1:5050/notesearch:latest .
+docker build -t 127.0.0.1:5050/notesearch-enricher:latest -f Dockerfile.enricher .
+```
+
+The compose file names images in a local registry at `127.0.0.1:5050`. Building with those tags means no registry
+is needed; to use one, run a `registry:2` container on that port and push the images to it.
+
+### 4. Check the compose file for your NAS
+
+[docker-compose.yml](docker-compose.yml) assumes:
+
+- Note Station's files are at `/volume1/@SynoDrive/NoteStation` (the DSM default). Change the indexer's volume if not.
+- 8 CPU threads: the enricher is pinned to `0-3` and Ollama to `4-7` with `cpuset`. Adjust these for your CPU.
+
+### 5. Start it
+
+```sh
+docker compose -p notes up -d
+```
+
+Or create a project in Container Manager pointing at the folder. Then:
+
+- Open the web app at `http://<nas>:8765/`.
+- Under **Settings › AI models**, check the models and endpoints. The NAS's Ollama downloads its models the first
+  time they're used.
+- The first index of a few hundred notes takes a minute; enrichment then continues in the background.
+
+### 6. Connect Claude
+
+The MCP endpoint is `http://<nas>:8765/mcp` with `Authorization: Bearer <MCP_TOKEN>`. For Claude Code:
+
+```sh
+claude mcp add --transport http notes http://<nas>:8765/mcp --header "Authorization: Bearer <MCP_TOKEN>"
+```
+
+The web app and REST API are open on the network (`WEB_OPEN=1`) for use at home or over a VPN. Don't expose port 8765
+to the internet; set `WEB_OPEN` to `0` to require the token everywhere.
+
+### 7. Optional: GPU offload
+
+On a Windows PC with an NVIDIA GPU and Docker Desktop (WSL2), copy [offload/](offload/), create `offload/.env` with
+`AGENT_TOKEN` (same as the NAS) and `ENRICHER_URL=http://<nas>:8766`, and run `docker compose up -d` there. The PC
+shows up under **Settings › AI models** and takes AI work first while it's on.
+
+### 8. Optional: work sources
+
+- **Connectors:** add them under **Settings › Sources and repositories**. Each runs on a collector: the `nas`
+  container, or a work PC running `py -m notesearch.collect`. See
+  [notesearch/collect/README.md](notesearch/collect/README.md) for each connector and what it needs.
+- **Source-control connectors** (GitHub, Azure DevOps) first list the repositories your token can see. Nothing is
+  collected until you choose repositories.
+- **Push agents:** when your company blocks app registrations, **Settings › Push agents** has ready-to-copy prompts
+  for Claude Code agents that copy Teams chats, Zoom meetings and Claude artifacts into the hub, and creates their
+  connectors. Set the hub address your work PC uses at the top of that page.
+
+## Privacy and security
+
+- **Notes are never modified.** The indexer mounts Note Station read-only and only has the capability to read files.
+- **Your data stays on the NAS.** Sign-in tokens for work services stay on the computer that runs that collector.
+  API tokens you enter in Settings are stored on the NAS and sent only to the collector that needs them.
+- **Cloud use is explicit and limited.** The cloud model stays off until you add a key. Every call is metered by
+  purpose, with daily and monthly limits that switch it off when reached. PR review comments never quote your
+  private notes or chats.
+- **Least privilege.** Read-only containers, separate networks, one writer per store. The server can't reach the
+  models or write anything. Link reading fetches public pages only.
+
+## Where it's going
+
+Note Station is the current note source, and the plan is to make it optional:
+
+- **A new note store** (Markdown files with history, in the hub) is in beta behind the **Notes** tab. It isn't
+  searched by default yet (**Settings › Sources › Search the new notes**). Once it's solid, NoteSearch can stand on its
+  own without Note Station, and other note sources (Obsidian folders, plain Markdown) become straightforward to add.
+- **Packaging:** today setup means building images on the NAS. Published images and a setup that doesn't assume a
+  Synology are on the list.
+- **Ideas not built yet:** an inbox of questions and requests extracted from incoming items, and a decision log.
+
+## Project layout
+
+| Path | What |
+|---|---|
+| `notesearch/indexer.py`, `store.py`, `searchindex.py`, `textproc.py`, `linker.py` | Reading Note Station, sections, people, search index |
+| `notesearch/server.py`, `core.py`, `web.py`, `codesearch.py` | MCP tools, query layer, REST API, code search |
+| `notesearch/ui/` | The web app (plain HTML, JS and CSS) |
+| `notesearch/enrich/`, `enricher.py` | Enrichment workers, AI endpoints, spending meter, admin API |
+| `notesearch/hub/` | Ingestion, Focus, Ask, PR reviews, reports, push agents, new note store |
+| `notesearch/collect/` | Collectors and connectors; agent instructions (`*_AGENT.md`) |
+| `offload/` | GPU offload agent for a PC |
+| `docker-compose.yml`, `Dockerfile`, `Dockerfile.enricher` | Deployment |
