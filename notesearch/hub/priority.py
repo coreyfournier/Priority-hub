@@ -108,6 +108,15 @@ CREATE TABLE IF NOT EXISTS priority_ai (
     result  TEXT NOT NULL,
     created REAL NOT NULL
 );
+-- what you did about an item: a dated log, kept after the item leaves Focus (with its title, for recall)
+CREATE TABLE IF NOT EXISTS priority_notes (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    key     TEXT NOT NULL,
+    title   TEXT NOT NULL DEFAULT '',
+    text    TEXT NOT NULL,
+    created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS priority_notes_key ON priority_notes (key, created);
 -- short summaries of chats and emails, made when you open one in Focus (keyed by a hash of its text)
 CREATE TABLE IF NOT EXISTS priority_summary (
     hash    TEXT PRIMARY KEY,
@@ -729,6 +738,10 @@ class Priorities:
                         snoozed_until=st.get("snoozed_until"), note=st.get("note", ""),
                         manual=st.get("override_score") is not None or bool(st.get("band")))
             out.append(item)
+        counts = self._note_counts()
+        for i in out:
+            n = counts.get(i["key"])
+            i["notes"] = {"count": n[0], "last": n[1], "last_at": n[2]} if n else None
         out.sort(key=lambda i: (not i["pinned"], -i["effective"], i["date"] or ""))
         total = len(out)
         if show == "open" and (bands or days or kinds):
@@ -747,9 +760,58 @@ class Priorities:
         if limit and show == "open":
             out = out[:limit]
         if show == "done":
-            out += [{"key": k, "kind": "done", "title": st["title"], "status": "done", "done_at": st["done_at"]}
+            out += [{"key": k, "kind": "done", "title": st["title"], "status": "done", "done_at": st["done_at"],
+                     "notes": ({"count": counts[k][0], "last": counts[k][1], "last_at": counts[k][2]} if k in counts else None)}
                     for k, st in states.items() if st.get("done") and k not in {i["key"] for i in out}][:50]
         return {"items": out, "ai": use_ai, "generated": now, "total": total, "matching": matching}
+
+    # ------------------------------------------------------------ action notes
+
+    def _note_counts(self) -> dict[str, tuple[int, str, float]]:
+        """key -> (number of notes, the latest note's text, when)."""
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT key, count(*), (SELECT text FROM priority_notes p2 WHERE p2.key = p.key ORDER BY created DESC, id DESC "
+                "LIMIT 1), max(created) FROM priority_notes p GROUP BY key").fetchall()
+        return {r[0]: (r[1], r[2], r[3]) for r in rows}
+
+    def add_note(self, key: str, text: str, title: str = "") -> dict:
+        text = (text or "").strip()
+        if not key or not isinstance(key, str) or len(key) > 300:
+            raise ValueError("key is required")
+        if not text:
+            raise ValueError("write what was done")
+        if len(text) > 4000:
+            raise ValueError("a note can be at most 4,000 characters")
+        now = time.time()
+        with self.db.lock:
+            cur = self.db.conn.execute("INSERT INTO priority_notes (key, title, text, created) VALUES (?, ?, ?, ?)",
+                                       (key, (title or "")[:300], text, now))
+            self.db.conn.commit()
+        return {"id": cur.lastrowid, "key": key, "title": (title or "")[:300], "text": text, "created": now}
+
+    def notes(self, key: str = "", q: str = "", limit: int = 100, offset: int = 0) -> dict:
+        """Action notes, newest first: one item's (key), or all, optionally matching words in the note or the title."""
+        where, args = [], []
+        if key:
+            where.append("key = ?")
+            args.append(key)
+        for w in (q or "").split()[:8]:
+            where.append("(text LIKE ? OR title LIKE ?)")
+            args += [f"%{w}%", f"%{w}%"]
+        sql = " WHERE " + " AND ".join(where) if where else ""
+        with self.db.lock:
+            total = self.db.conn.execute(f"SELECT count(*) FROM priority_notes{sql}", args).fetchone()[0]
+            rows = self.db.conn.execute(f"SELECT id, key, title, text, created FROM priority_notes{sql} ORDER BY created DESC, "
+                                        f"id DESC LIMIT ? OFFSET ?", args + [max(1, min(limit, 500)), max(0, offset)]).fetchall()
+        return {"notes": [dict(r) for r in rows], "total": total}
+
+    def delete_note(self, note_id: int) -> None:
+        with self.db.lock:
+            n = self.db.conn.execute("DELETE FROM priority_notes WHERE id = ?", (note_id,)).rowcount
+            self.db.conn.commit()
+        if not n:
+            raise KeyError(note_id)
 
     def set_state(self, key: str, changes: dict, title: str = "") -> None:
         allowed = {"override_score", "band", "pinned", "snoozed_until", "done", "note"}

@@ -695,6 +695,36 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err(str(e))
         return JSONResponse({"ok": True})
 
+    async def prio_notes(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        q = request.query_params
+        try:
+            limit, offset = int(q.get("limit") or 100), int(q.get("offset") or 0)
+        except ValueError:
+            return err("limit and offset must be numbers")
+        return JSONResponse(await run_in_threadpool(priorities.notes, q.get("key", ""), q.get("q", ""), limit, offset))
+
+    async def prio_note_add(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        try:
+            b = await body_json(request)
+            note = await run_in_threadpool(priorities.add_note, str(b.get("key") or ""), str(b.get("text") or ""),
+                                           str(b.get("title") or ""))
+        except ValueError as e:
+            return err(str(e))
+        return JSONResponse(note)
+
+    async def prio_note_delete(request):
+        if priorities is None:
+            return err("Focus is not configured", 503)
+        try:
+            await run_in_threadpool(priorities.delete_note, int(request.path_params["note_id"]))
+        except (KeyError, ValueError):
+            return err("no such note", 404)
+        return JSONResponse({"ok": True})
+
     async def me(request):
         return JSONResponse({"names": priorities.my_names() if priorities else [], "display": db.settings()["display"]})
 
@@ -778,6 +808,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/review-rules/{rule_id}", review_call(rules_delete), methods=["DELETE"]),
         Route("/priorities", prio_list, methods=["GET"]),
         Route("/priorities/state", prio_state, methods=["POST"]),
+        Route("/priorities/notes", prio_notes, methods=["GET"]),
+        Route("/priorities/notes", prio_note_add, methods=["POST"]),
+        Route("/priorities/notes/{note_id:int}", prio_note_delete, methods=["DELETE"]),
         Route("/priorities/reorder", prio_reorder, methods=["POST"]),
         Route("/priorities/context", prio_context, methods=["GET"]),
         Route("/me", me, methods=["GET"]),

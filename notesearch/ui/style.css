@@ -595,3 +595,15 @@ details.repo summary > * { min-width: 0; }
 @media (hover: none) { .kbd-hint { display: none; } }
 /* in a wrapping row, the growing item keeps a readable width and pushes its neighbours to the next line */
 .row > .grow { flex: 1 1 180px; min-width: 0; }
+
+/* Focus action notes */
+.prio { flex-wrap: wrap; }
+.prio > .notes-panel, .card > .notes-panel { flex: 1 1 100%; margin: 8px 0 2px; padding: 10px 12px; border-top: 1px dashed var(--line); }
+.notes-panel textarea { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); font: inherit; margin-top: 6px; }
+.notes-list { display: flex; flex-direction: column; gap: 8px; }
+.note-entry .note-text, .note-card .note-text { white-space: pre-wrap; }
+.notes-line { margin-top: 4px; }
+.notes-last { color: var(--text); }
+.fx-notes { margin: 14px 0; }
+.linkish { background: none; border: 0; padding: 0; color: var(--muted); cursor: pointer; text-decoration: underline; }

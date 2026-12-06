@@ -2393,18 +2393,22 @@ function focusFilterBar(f, data) {
     hidden > 0 ? h("span", { class: "muted small" }, `${hidden} hidden by filters · `, h("a", { href: "#", onclick: e => { e.preventDefault(); save({ bands: "", days: 0, kinds: FOCUS_DEFAULTS.kinds }); } }, "show all")) : null);
 }
 
+const FOCUS_TABS = [["open", "Open"], ["snoozed", "Snoozed"], ["done", "Done"], ["notes", "Notes"]];
+const focusTabs = show => h("div", { class: "seg" }, FOCUS_TABS.map(([v, l]) =>
+  h("button", { type: "button", class: v === show ? "on" : "", onclick: () => go("focus", v === "open" ? {} : { show: v }) }, l)));
+
 async function viewFocus(params) {
   const show = params.get("show") || "open";
   const root = h("div", { class: "list-inner focus" });
   listPane.replaceChildren(root);
+  if (show === "notes") return focusNotesView(root, params);
   loading(root);
   const f = focusFilters();
   let data;
   const query = show === "open" ? { show, bands: f.bands, days: f.days || "", kinds: f.kinds, limit: focusLimit } : { show };
   try { data = await api(`${HUB}/priorities`, query); } catch (err) { return failed(root, err); }
   const items = data.items;
-  const tabs = h("div", { class: "seg" }, [["open", "Open"], ["snoozed", "Snoozed"], ["done", "Done"]].map(([v, l]) =>
-    h("button", { type: "button", class: v === show ? "on" : "", onclick: () => go("focus", v === "open" ? {} : { show: v }) }, l)));
+  const tabs = focusTabs(show);
   const parts = [h("div", { class: "row" }, h("h2", { class: "page-h grow" }, "Focus"), tabs,
     h("button", { class: "btn small", onclick: () => { lastListKey = null; render(); } }, "Refresh")),
     show === "open" ? focusFilterBar(f, data) : null,
@@ -2421,8 +2425,10 @@ async function viewFocus(params) {
   if (show === "done") {
     parts.push(h("ul", { class: "results" }, items.map(i => h("li", { class: "card" },
       h("div", { class: "card-title" }, i.title || i.key),
+      i.notes ? notesLine(i) : null,
       h("div", { class: "row" }, h("span", { class: "muted small" }, i.done_at ? `done ${ago(i.done_at)}` : "done"),
-        h("button", { class: "btn small", onclick: () => setPrio(i, { done: false }) }, "Reopen"))))));
+        h("button", { class: "btn small", onclick: () => setPrio(i, { done: false }) }, "Reopen"),
+        notesToggle(i))))));
   } else {
     const list = h("div", { class: "prio-list" });
     let current = null;
@@ -2477,7 +2483,8 @@ function prioRow(it, idx, items, show) {
       h("div", { class: "meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), h("span", null, it.detail),
         it.due ? h("span", { class: "badge " + (it.due <= isoDay(new Date()) ? "sev-blocker" : "sev-major") }, `due ${fmtDate(it.due, false)}`) : h("span", null, fmtDate(it.date, false)),
         it.manual ? h("span", { class: "muted small" }, "set by you") : null),
-      it.reasons.length ? h("div", { class: "reasons" }, it.reasons.map(r => h("span", { class: "chip static" }, r))) : null),
+      it.reasons.length ? h("div", { class: "reasons" }, it.reasons.map(r => h("span", { class: "chip static" }, r))) : null,
+      it.notes ? notesLine(it) : null),
     h("div", { class: "prio-actions" },
       show === "open" ? [
         h("button", { class: "btn small", title: "Move up", disabled: idx === 0, onclick: () => move(it, items, idx - 1) }, "↑"),
@@ -2485,8 +2492,9 @@ function prioRow(it, idx, items, show) {
         bandSel,
         h("button", { class: "btn small", title: it.pinned ? "Unpin" : "Pin to the top", onclick: () => setPrio(it, { pinned: !it.pinned }) }, it.pinned ? "Unpin" : "Pin"),
         snooze,
+        notesToggle(it),
         h("button", { class: "btn small primary", title: "Done: remove from Focus", onclick: () => setPrio(it, { done: true }) }, "Done")]
-        : h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")));
+        : [notesToggle(it), h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")]));
   row.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", it.key); row.classList.add("dragging"); });
   row.addEventListener("dragend", () => row.classList.remove("dragging"));
   row.addEventListener("dragover", e => { e.preventDefault(); row.classList.add("drop-target"); });
@@ -2546,6 +2554,7 @@ async function showFocusContext(it) {
         h("span", null, fmtDateTime(c.occurred)), h("span", { class: "badge" }, it.band)),
       it.reasons && it.reasons.length ? h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))) : null),
     summary, report, ...body,
+    h("div", { class: "fx-notes" }, h("div", { class: "panel-title" }, "What I did"), notesPanel(it, { inPreview: true })),
     askPanel({ title: `Ask about this ${rep ? "report" : c.kind === "chat" ? "conversation" : "email"}`, extra: { scope: `msg:${it.key}` }, history: { scope: `msg:${it.key}` },
       note: "knows this conversation and can look up the background in your notes, meetings and other chats",
       placeholder: "e.g. \"What do they need from me, and by when?\"",
@@ -2574,6 +2583,87 @@ function reportTable(r) {
       : h("div", { class: "muted small" }, "No numbers in this report."),
     h("div", { class: "muted small" }, `Called out when a number changes ${r.day_threshold}% or more from the prior day's report, or ${r.week_threshold}% from the report a week earlier (change these under "How priority is decided").`
       + (!r.compared_day && !r.compared_week ? " No earlier report with numbers to compare with yet." : "")));
+}
+
+// ---------------------------------------------------------------- Focus action notes: what you did about an item
+
+function notesLine(it) {
+  const n = it.notes;
+  return h("div", { class: "notes-line muted small", title: "Your latest note on this item" },
+    `📝 ${n.count === 1 ? "" : `${n.count} notes · `}${fmtDateTime(n.last_at)}: `, h("span", { class: "notes-last" }, inline(n.last)));
+}
+
+// The log of one item: notes newest first, a box to add one (and optionally mark the item done), delete per note
+function notesPanel(it, { onDone, inPreview } = {}) {
+  const box = h("div", { class: "notes-panel" });
+  const list = h("div", { class: "notes-list" }, h("span", { class: "muted small" }, "Loading…"));
+  const ta = h("textarea", { rows: 2, placeholder: "What did you do? e.g. \"Replied with feedback on the spike; he'll update the PR by Tuesday.\"" });
+  const msg = h("span", { class: "save-note" });
+  const draw = async () => {
+    try {
+      const r = await api(`${HUB}/priorities/notes`, { key: it.key, limit: 50 });
+      list.replaceChildren(...(r.notes.length ? r.notes.map(n => h("div", { class: "note-entry" },
+        h("div", { class: "muted small" }, fmtDateTime(n.created),
+          h("button", { class: "linkish small", type: "button", title: "Delete this note", onclick: async () => {
+            if (!confirm("Delete this note?")) return;
+            try { await send("DELETE", `${HUB}/priorities/notes/${n.id}`); draw(); lastListKey = null; } catch (err) { flash(msg, err.message, false); }
+          } }, " · delete")),
+        h("div", { class: "note-text" }, inline(n.text)))) : [h("span", { class: "muted small" }, "No notes yet.")]));
+    } catch (err) { list.replaceChildren(h("span", { class: "muted small" }, err.message)); }
+  };
+  const save = async markDone => {
+    if (!ta.value.trim()) { ta.focus(); return flash(msg, "Write what you did first", false); }
+    try {
+      await send("POST", `${HUB}/priorities/notes`, { key: it.key, title: it.title || "", text: ta.value.trim() });
+      ta.value = ""; lastListKey = null;
+      if (markDone) { if (inPreview) closeNote(); return setPrio(it, { done: true }); }
+      flash(msg, "Saved"); draw();
+      if (onDone) onDone();
+    } catch (err) { flash(msg, err.message, false); }
+  };
+  ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(false); } });
+  draw();
+  box.append(list, ta, h("div", { class: "row" },
+    h("button", { class: "btn small primary", type: "button", onclick: () => save(false) }, "Add note"),
+    it.status === "done" ? null : h("button", { class: "btn small", type: "button", onclick: () => save(true) }, "Add note and mark done"),
+    h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
+  return box;
+}
+
+// The Notes button on a row: opens and closes the log under the item
+function notesToggle(it) {
+  const label = () => it.notes ? `Notes (${it.notes.count})` : "Note";
+  const btn = h("button", { class: "btn small", type: "button", title: "Note what you did about this", onclick: e => {
+    e.stopPropagation();
+    const host = btn.closest(".prio, .card");
+    const open = host.querySelector(":scope > .notes-panel");
+    if (open) { open.remove(); if (host.dataset.drag) host.draggable = host.dataset.drag === "true"; return; }
+    host.dataset.drag = String(host.draggable); host.draggable = false;  // typing in the box mustn't drag the row
+    host.append(notesPanel(it, { onDone: () => { lastListKey = null; } }));
+    host.querySelector(":scope > .notes-panel textarea").focus();
+  } }, label());
+  return btn;
+}
+
+// Focus › Notes: everything you noted, newest first, with search (items no longer in Focus included)
+async function focusNotesView(root, params) {
+  const q = params.get("q") || "";
+  const input = h("input", { type: "search", value: q, placeholder: "Search your notes and the items' titles", enterkeyhint: "search" });
+  const form = h("form", { class: "searchbar", onsubmit: e => { e.preventDefault(); go("focus", { show: "notes", ...(input.value.trim() ? { q: input.value.trim() } : {}) }); } },
+    input, h("button", { class: "btn primary", type: "submit" }, "Search"));
+  const out = h("div");
+  root.replaceChildren(h("div", { class: "row" }, h("h2", { class: "page-h grow" }, "Focus"), focusTabs("notes")),
+    h("p", { class: "muted small" }, "What you noted doing about Focus items, newest first. Notes stay here after an item is done or leaves Focus. Ask can read them too."),
+    form, out);
+  loading(out);
+  let r;
+  try { r = await api(`${HUB}/priorities/notes`, { q, limit: 200 }); } catch (err) { return failed(out, err); }
+  if (!r.notes.length) return out.replaceChildren(h("div", { class: "empty" }, q ? "No notes match." : "No notes yet. Use Note on a Focus item to record what you did."));
+  out.replaceChildren(h("div", { class: "muted small" }, `${num(r.total)} note${r.total === 1 ? "" : "s"}${q ? " matching" : ""}`),
+    h("ul", { class: "results" }, r.notes.map(n => h("li", { class: "card note-card" },
+      h("div", { class: "card-title" }, n.title || n.key),
+      h("div", { class: "muted small" }, fmtDateTime(n.created)),
+      h("div", { class: "note-text" }, inline(n.text))))));
 }
 
 async function move(it, items, to) {
@@ -2627,7 +2717,7 @@ function focusSettings(s, aiOn) {
 
 let askPoll = null;
 const TOOL_LABEL = { search_notes: "Searched", read_note: "Read", notes_on_date: "Listed the day", open_todos: "Checked to-dos",
-  meeting_next_steps: "Checked meeting next steps", whats_next: "Checked Focus", search_code: "Searched code",
+  meeting_next_steps: "Checked meeting next steps", whats_next: "Checked Focus", action_notes: "Read your action notes", search_code: "Searched code",
   read_code_file: "Read code", list_repos: "Listed repositories", list_people: "Listed people" };
 const EXAMPLES = [
   "What did Dana say about next year's roadmap?",

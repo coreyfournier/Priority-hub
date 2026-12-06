@@ -55,6 +55,9 @@ TOOLS = {
     "open_todos": "The user's open to-dos (unchecked checkboxes, Note Station to-dos). args: days (default 30), person",
     "meeting_next_steps": "Next steps agreed in meetings, with owners and due dates. args: days (default 30), owner",
     "whats_next": "The user's prioritized Focus list (what is waiting on them). args: limit (default 15)",
+    "action_notes": "The user's own notes on what they did about Focus items (replies sent, decisions, hand-offs), "
+                    "newest first, including items no longer in Focus. args: query (words in the note or the item's "
+                    "title; may be empty), limit (<= 20)",
     "search_code": "Search indexed code for files containing all terms (exact identifiers or text). args: query, "
                    "repo (name/alias/project), path, language",
     "read_code_file": "Read a code file. args: repo, path, start_line, end_line",
@@ -461,6 +464,10 @@ class Ask:
                 lines.append(f"(couldn't read the conversation: {e})")
         if i.get("extra", {}).get("reason"):
             lines.append(f"review thread: {i['extra'].get('verdict')}: {i['extra']['reason']}")
+        if self.priorities and i.get("notes"):
+            done = self.priorities.notes(key=i["key"], limit=10)["notes"]
+            lines.append("What the user noted doing about it (newest first):\n" + "\n".join(
+                f"  {datetime.fromtimestamp(n['created']).strftime('%Y-%m-%d %H:%M')}: {n['text'][:500]}" for n in done))
         return "\n".join(lines)[:MAX_OBSERVATION], f"read Q{m.group(1)}"
 
     def _message_brief(self, key: str, sources: dict | None = None) -> str:
@@ -696,6 +703,17 @@ class Ask:
                 lines.append(f"[{lab}] {i['band']} {i['title'][:200]} ({i['kind']}: {i['detail']})" +
                              (f" | due {i['due']}" if i.get("due") else "") + f" | why: {'; '.join(i['reasons'])}")
             return _fmt_list(lines, str), f"top {len(lines)} Focus item(s)"
+        if tool == "action_notes":
+            if not self.priorities:
+                raise RuntimeError("Focus is not available")
+            got = self.priorities.notes(q=str(a.get("query") or ""), limit=min(int(a.get("limit") or 10), 20))
+            lines = []
+            for n in got["notes"]:
+                lab = self._label(sources, {"type": "focus", "title": n["title"][:200] or n["key"], "note_id": "",
+                                            "section_id": "", "url": "", "date": ""})
+                when = datetime.fromtimestamp(n["created"]).strftime("%Y-%m-%d %H:%M")
+                lines.append(f"[{lab}] {when} on \"{n['title'][:150]}\": {n['text'][:600]}")
+            return _fmt_list(lines, str), f"{len(lines)} of {got['total']} action note(s)"
         if tool == "search_code":
             r = self._get(client, "code/search", q=a.get("query", ""), repo=a.get("repo"), path=a.get("path"),
                           language=a.get("language"), limit=8)
