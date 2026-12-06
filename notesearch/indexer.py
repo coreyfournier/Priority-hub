@@ -147,11 +147,13 @@ class Indexer:
         for doc_id in removed:
             store.delete_item(self.conn, doc_id)
         for doc_id, row in docs.items():
-            if known.get(doc_id) == row["signature"]:
+            # an HTML item's text depends on the converter too: a new conversion indexes it again
+            sig = row["signature"] + (f"|html{textproc.HTML_TEXT_VERSION}" if row["format"] == "html" else "")
+            if known.get(doc_id) == sig:
                 continue
             doc, rows = sources.document(row, self.cfg.tz, self.cfg.owner_names)
             store.put_document(self.conn, doc, rows)
-            store.set_item(self.conn, doc_id, "hub", row["signature"], "indexed")
+            store.set_item(self.conn, doc_id, "hub", sig, "indexed")
             touched.add(doc_id)
         if touched or removed:
             log.info("hub snapshot %s: %d documents added or changed, %d removed", hub_id, len(touched), len(removed))

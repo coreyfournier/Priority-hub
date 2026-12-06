@@ -13,8 +13,17 @@ MAX_HEADING_CHARS = 80
 
 # ---------------------------------------------------------------- HTML to text
 
+# Bump when the conversion changes: hub items stored as HTML (Claude artifacts, pages) are indexed again, once.
+# 2: stylesheets, scripts and the page head are left out; whitespace as a browser shows it; in-page links dropped.
+HTML_TEXT_VERSION = "2"
+
+
 class _HTMLToText(HTMLParser):
-    BLOCK_TAGS = {"div", "p", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "hr"}
+    BLOCK_TAGS = {"div", "p", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote", "hr",
+                  "section", "article", "header", "footer", "main", "aside", "nav", "table", "ul", "ol", "dl", "dt", "dd",
+                  "figure", "figcaption", "details", "summary"}
+    # never shown to a reader: stylesheets, scripts (often a page's data), the head, templates
+    HIDDEN = {"style", "script", "head", "template", "noscript", "title"}
 
     def __init__(self, attachments=None):
         super().__init__(convert_charrefs=True)
@@ -24,9 +33,18 @@ class _HTMLToText(HTMLParser):
         self.links = []  # (href, text)
         self._href = None
         self._link_text = []
+        self._hidden = 0  # inside a hidden element (an unclosed one, e.g. a cut-off script, hides the rest)
+        self._pre = 0     # inside <pre>: whitespace kept as written
 
     def handle_starttag(self, tag, attrs):
+        if tag in self.HIDDEN:
+            self._hidden += 1
+            return
+        if self._hidden:
+            return
         attrs = dict(attrs)
+        if tag == "pre":
+            self._pre += 1
         if tag in self.BLOCK_TAGS:
             self.parts.append("\n")
         if tag == "li":
@@ -44,6 +62,17 @@ class _HTMLToText(HTMLParser):
             self.parts.append(" | ")
 
     def handle_endtag(self, tag):
+        if tag in self.HIDDEN:
+            self._hidden = max(0, self._hidden - 1)
+            return
+        if self._hidden:
+            return
+        if tag == "pre":
+            self._pre = max(0, self._pre - 1)
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "section", "article", "table", "ul", "ol", "header"):
+            self.parts.append("\n")
+        if tag == "a" and self._href and self._href.lstrip().startswith(("#", "javascript:")):
+            self._href = None
         if tag == "a" and self._href:
             text = " ".join("".join(self._link_text).split())
             self.links.append((self._href, text))
@@ -52,12 +81,19 @@ class _HTMLToText(HTMLParser):
             self._href = None
 
     def handle_data(self, data):
+        if self._hidden:
+            return
+        if not self._pre:  # as a browser shows it: runs of spaces and line breaks in the source are one space
+            data = re.sub(r"[ \t\r\n]+", " ", data)
         self.parts.append(data.replace("\xa0", " "))
         if self._href:
             self._link_text.append(data)
 
     def text(self):
         lines = [line.rstrip() for line in "".join(self.parts).splitlines()]
+        # a single leading space is left over from collapsed source whitespace; deeper indents come from <pre>
+        lines = [l[1:] if l.startswith(" ") and not l.startswith("  ") else l for l in lines]
+        lines = ["" if l.strip() in ("-", "|", "- |", "|  |") else l for l in lines]  # an empty bullet or cell row
         out, blank = [], 0
         for line in lines:
             blank = blank + 1 if not line.strip() else 0
