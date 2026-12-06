@@ -677,3 +677,8 @@ details.repo summary > * { min-width: 0; }
 .day-row { flex-wrap: wrap; }
 .day-row .day-row-text { flex: 1 1 12em; }
 .day-row .day-link, .day-row > .btn { margin-left: auto; }
+
+.day-steps li.clickable, .next-up.clickable { cursor: pointer; }
+.day-steps li.clickable:hover { color: var(--accent); }
+.next-up.clickable:hover { box-shadow: 0 0 0 2px var(--accent-soft, #e6ecff); }
+.day-quote { font-style: italic; color: var(--muted); font-size: 12.5px; font-weight: 400; margin: 2px 0 4px; }

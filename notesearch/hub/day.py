@@ -225,7 +225,8 @@ class Day:
                     if _similar(rec["title"], s.get("meeting", "")) < 0.2:
                         rec = None
                 step = {"text": s["text"], "owner": s.get("owner") or "", "mine": bool(s.get("mine")), "due": s.get("due"),
-                        "key": s["key"]}
+                        "key": s["key"], "quote": s.get("quote") or "", "note_id": s.get("note_id") or "",
+                        "section_id": s.get("section_id") or ""}  # where it was said: the transcript part
                 if rec:
                     rec["next_steps"].append(step)
 

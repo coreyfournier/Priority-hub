@@ -2698,7 +2698,7 @@ async function viewFocus(params) {
       examples: ["What should I do first today, and why?", "Which items can wait or be delegated?", "Group these by project or person."] }) : null];
   if (show === "open" && items.length) {
     const top = items[0];
-    parts.push(h("div", { class: "next-up" }, h("div", { class: "muted small" }, "Next up"),
+    parts.push(h("div", { class: "next-up clickable", title: "Open where it came from", onclick: () => openFocusItem(top) }, h("div", { class: "muted small" }, "Next up"),
       h("div", { class: "next-title" }, top.title), h("div", { class: "muted small" }, `${KIND_LABEL[top.kind] || top.kind} · ${top.detail}`)));
   }
   if (!items.length) parts.push(h("div", { class: "empty" }, show === "open" ? (data.total ? "Nothing matches these filters." : "Nothing waiting on you. 🎉") : `Nothing ${show}.`));
@@ -2733,15 +2733,18 @@ async function viewFocus(params) {
   root.replaceChildren(...parts);
 }
 
+// Open a Focus item where it came from: a chat or email preview, the note or transcript section, the review, or its link
+function openFocusItem(it) {
+  document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
+  document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`)?.classList.add("selected");
+  if ((it.kind === "chat" || it.kind === "email" || it.kind === "report") && it.extra && it.extra.item_id) return showFocusContext(it);
+  if (it.note_id) return showNote(it.note_id, it.section_id || null, "");
+  if (it.kind === "review_reply") return go("reviews", { id: it.extra.review_id, thread: it.extra.thread || "" });
+  if (it.url) window.open(it.url, "_blank", "noopener");
+}
+
 function prioRow(it, idx, items, show) {
-  const open = () => {
-    document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
-    row.classList.add("selected");
-    if ((it.kind === "chat" || it.kind === "email" || it.kind === "report") && it.extra && it.extra.item_id) return showFocusContext(it);
-    if (it.note_id) return showNote(it.note_id, it.section_id || null, "");
-    if (it.kind === "review_reply") return go("reviews", { id: it.extra.review_id, thread: it.extra.thread || "" });
-    if (it.url) window.open(it.url, "_blank", "noopener");
-  };
+  const open = () => openFocusItem(it);
   const bandSel = h("select", { class: "band-sel", title: "Set priority", onchange: e => setPrio(it, { band: e.target.value || null }) },
     [["", it.manual ? "auto" : `${it.band} (auto)`], ["P1", "P1"], ["P2", "P2"], ["P3", "P3"], ["P4", "P4"]].map(([v, l]) =>
       h("option", { value: v, selected: v !== "" && it.manual && it.band === v }, l)));
@@ -2947,8 +2950,10 @@ function dayEvent(day, e, isToday, editNow, targets) {
   const recs = (e.recordings || []).map(rec => h("details", { class: "day-rec", open: !!rec.summary && !e.notes },
     h("summary", null, "🎥 Recorded", rec.summary ? " · summary" : "", rec.transcript_id ? " · transcript" : "", rec.next_steps.length ? ` · ${rec.next_steps.length} next step${rec.next_steps.length === 1 ? "" : "s"}` : ""),
     rec.summary ? h("div", { class: "day-summary" }, inline(rec.summary.slice(0, 1500))) : null,
-    rec.next_steps.length ? h("ul", { class: "day-steps" }, rec.next_steps.map(s => h("li", { class: s.mine ? "mine" : "" },
-      s.text, s.owner ? h("span", { class: "muted small" }, ` · ${s.mine ? "you" : s.owner}`) : null, s.due ? h("span", { class: "muted small" }, ` · due ${fmtDate(s.due, false)}`) : null))) : null,
+    rec.next_steps.length ? h("ul", { class: "day-steps" }, rec.next_steps.map(s => h("li", { class: (s.mine ? "mine" : "") + (s.note_id ? " clickable" : ""),
+      title: s.note_id ? "Open the transcript where this was said" : "", onclick: s.note_id ? () => showNote(s.note_id, s.section_id || null, "") : null },
+      s.text, s.owner ? h("span", { class: "muted small" }, ` · ${s.mine ? "you" : s.owner}`) : null, s.due ? h("span", { class: "muted small" }, ` · due ${fmtDate(s.due, false)}`) : null,
+      s.quote ? h("div", { class: "day-quote" }, `“${s.quote}”`, s.note_id ? h("span", { class: "muted small" }, " · open the transcript ›") : null) : null))) : null,
     h("div", { class: "row" },
       rec.summary_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.summary_id, null, "") }, "Open the summary") : null,
       rec.transcript_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.transcript_id, null, "") }, "Transcript") : null,

@@ -56,7 +56,8 @@ notes = NoteStore(root / "notes", TZ)
 pr = Priorities(db, db.settings, "", "", "", "", ["Jordan Lee"], today=lambda: D)
 pr.next_steps = lambda days=30, mine_only=False: {"items": [
     {"key": "s1", "text": "File a ticket for PIM access", "meeting": "Summary: Access Issues", "date": DAY, "owner": "Jordan",
-     "mine": True, "due": None}]}
+     "mine": True, "due": None, "note_id": "zoom-agent:abc", "section_id": "zoom-agent:abc/intro~1",
+     "quote": "I'll file that ticket today."}]}
 pr.set_state("item:x", {"done": True}, "Reply to Dana")
 pr.add_note("item:x", "Replied with the release date", "Reply to Dana")
 with db.lock:  # as if done and noted that afternoon
@@ -80,6 +81,7 @@ assert len(acc["recordings"]) == 1, acc["recordings"]
 rec = acc["recordings"][0]
 assert rec["summary_id"] == "zoom-agent:" + rec["summary_id"].split(":")[1] and rec["transcript_id"] and "PIM" in rec["summary"], rec
 assert rec["next_steps"] and rec["next_steps"][0]["text"] == "File a ticket for PIM access", rec
+assert rec["next_steps"][0]["section_id"] == "zoom-agent:abc/intro~1" and rec["next_steps"][0]["quote"].startswith("I'll file"), "where it was said"
 assert ev["Risk standup"]["recordings"] == [] and ev["Risk standup"]["join_url"] == "https://zoom.us/j/1"
 unplanned = [e for e in r["timeline"] if e["type"] == "recording"]
 assert len(unplanned) == 1 and unplanned[0]["title"] == "Quick call with Dana" and unplanned[0]["time"] == "11:15", unplanned
