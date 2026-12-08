@@ -1201,8 +1201,9 @@ def main() -> None:
     people.publisher = publisher
     publisher.notes = people.get(OWNER).notes
     threading.Thread(target=publisher.run, name="publisher", daemon=True).start()
-    from .. import backup  # nightly consistent copies into <data>/backups (7 of hub.db; the latest of the big code.db)
-    backup.schedule({data / "hub.db": int(os.environ.get("BACKUP_KEEP", "7")), data / "code.db": 1}, data / "backups")
+    from .. import backup  # a nightly consistent copy of hub.db: <data>/backups/hub-nightly.db
+    # code.db is not copied: it is only the code-search index, rebuilt by the repositories' sync
+    backup.schedule([data / "hub.db"], data / "backups", retired=["code"])
     log.info("hub started for %d user(s); ingestion %s", len(db.users()),
              "on" if ingest_token else "off (no INGEST_TOKEN)")
     for u in db.users():
