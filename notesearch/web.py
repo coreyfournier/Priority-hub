@@ -10,6 +10,7 @@ GET /api/v1/dates/{YYYY-MM-DD}                every note and section from one da
 GET /api/v1/todos?days=&person=&after=&before=&notebook=&include_carried_over=&limit=
 GET /api/v1/people?limit=
 GET /api/v1/notebooks
+GET /api/v1/sensitive                         documents the web UI blurs (may be sensitive), and ones you cleared
 GET /api/v1/action-items?days=&owner=&note_id=   next steps extracted from meetings, with owners
 GET /api/v1/repos                             searchable code repositories with aliases, project, version, status
 GET /api/v1/code/search?q=&repo=&path=&language=&limit=
@@ -123,6 +124,10 @@ def _todos(request):
     return core.open_items(_int(p.get("days"), "days", None), p.get("person") or None, p.get("after") or None,
                            p.get("before") or None, p.get("notebook") or None, _flag(p.get("include_carried_over")),
                            _int(p.get("limit"), "limit", 200), user=_u(request))
+
+
+def _sensitive(request):
+    return core.sensitive(user=_u(request))
 
 
 def _people(request):
@@ -256,6 +261,7 @@ HUB_ALLOWED = [
     ("POST", re.compile(r"day/\d{4}-\d\d-\d\d/digest")),
     ("GET", re.compile(r"next-steps")),
     ("POST", re.compile(r"links")),
+    ("PUT", re.compile(r"sensitivity")),
     ("GET", re.compile(r"ask(/export|/[0-9a-f]{12})?")),
     ("POST", re.compile(r"ask(/[0-9a-f]{12}/rate)?")),
     ("GET", re.compile(r"documents(/[0-9a-f]{12}(/download/(md|txt|csv))?)?")),
@@ -415,6 +421,7 @@ def routes() -> list:
         Route("/dates/{day}", _json(_date)),
         Route("/todos", _json(_todos)),
         Route("/people", _json(_people)),
+        Route("/sensitive", _json(_sensitive)),
         Route("/notebooks", _json(_notebooks)),
         Route("/action-items", _json(_action_items)),
         Route("/transcripts/{doc_id}/candidates", _json(_link_candidates)),

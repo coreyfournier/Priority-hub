@@ -25,7 +25,7 @@ IDLE_SLEEP = 15
 LANES = {
     "cpu": ["entities", "ocr", "embeddings"],
     "links": ["links"],
-    "ai": ["summaries", "image_descriptions", "next_steps"],
+    "ai": ["sensitivity", "summaries", "image_descriptions", "next_steps"],
 }
 
 

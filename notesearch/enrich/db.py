@@ -20,6 +20,8 @@ DEFAULTS = {
               "max_bytes": 5_000_000, "timeout_seconds": 20, "respect_robots_txt": True, "blocked_domains": [],
               "user_agent": "NoteSearchLinkReader/1.0 (personal note indexer)"},
     "summaries": {"enabled": True, "model": "qwen2.5:3b", "cloud_model": "", "min_chars": 1200, "max_words": 80},
+    # which documents may be sensitive (HR, layoffs, pay, health, legal), so the web UI blurs them; small and local
+    "sensitivity": {"enabled": True, "model": "qwen2.5:3b", "cloud_model": ""},
     "image_descriptions": {"enabled": False, "model": "moondream", "cloud_model": "", "max_words": 80},
     # runs on a named endpoint (the cloud one: local 3B models can't follow long transcripts); "model" is the cloud model
     "next_steps": {"enabled": True, "endpoint": "cloud", "model": "gemini-3.5-flash-lite", "max_chars": 120_000,

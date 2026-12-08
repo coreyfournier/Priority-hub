@@ -116,6 +116,23 @@ CREATE TABLE IF NOT EXISTS transcript_links (
 );
 CREATE INDEX IF NOT EXISTS transcript_links_section ON transcript_links (section_id);
 
+-- documents with sensitive words (notesearch/sensitivity.py): the fingerprint of the passages the model reads
+CREATE TABLE IF NOT EXISTS sensitivity_scan (
+    doc_id TEXT PRIMARY KEY REFERENCES documents (doc_id) ON DELETE CASCADE,
+    fp     TEXT NOT NULL
+);
+
+-- what the web UI blurs, or not: the model's verdicts, documents not yet checked, and the user's own marks
+CREATE TABLE IF NOT EXISTS sensitive (
+    doc_id   TEXT PRIMARY KEY REFERENCES documents (doc_id) ON DELETE CASCADE,
+    user_id  INTEGER NOT NULL,
+    state    TEXT NOT NULL,      -- sensitive, or clear (only when the user said so)
+    category TEXT NOT NULL,      -- hr, layoffs, pay, health, legal, unsure, unchecked, marked
+    reason   TEXT NOT NULL DEFAULT '',
+    by       TEXT NOT NULL       -- model, words (not checked yet), you
+);
+CREATE INDEX IF NOT EXISTS sensitive_user ON sensitive (user_id);
+
 CREATE TABLE IF NOT EXISTS people (
     user_id  INTEGER NOT NULL,
     name     TEXT NOT NULL,

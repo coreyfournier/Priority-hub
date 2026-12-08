@@ -181,6 +181,14 @@ CREATE TABLE IF NOT EXISTS link_overrides (
     created       REAL NOT NULL,
     PRIMARY KEY (user_id, transcript_id, section_id)
 );
+-- the user's say on whether a document is sensitive (blurred in the web UI), over the model's
+CREATE TABLE IF NOT EXISTS sensitivity_marks (
+    user_id INTEGER NOT NULL,
+    doc_id  TEXT NOT NULL,          -- a search document: a note, or an ingested item's id
+    mark    TEXT NOT NULL,          -- sensitive or clear
+    created REAL NOT NULL,
+    PRIMARY KEY (user_id, doc_id)
+);
 -- user 0 holds the settings shared by everyone (SYSTEM_SETTINGS)
 CREATE TABLE IF NOT EXISTS settings (
     user_id INTEGER NOT NULL,
@@ -393,6 +401,28 @@ class HubDB:
         """Everyone's (user_id, transcript_id, section_id, action), for the published snapshot."""
         with self.lock:
             return self.conn.execute("SELECT user_id, transcript_id, section_id, action FROM link_overrides").fetchall()
+
+    # ------------------------------------------------------------ sensitivity marks
+
+    def set_sensitivity(self, doc_id: str, mark: str, user: int = OWNER) -> None:
+        """Mark a document sensitive or not (clear); "auto" leaves it to the model again."""
+        if not doc_id or len(doc_id) > 300:
+            raise ValueError("doc_id is required")
+        if mark not in ("sensitive", "clear", "auto"):
+            raise ValueError("mark must be sensitive, clear or auto")
+        with self.lock:
+            if mark == "auto":
+                self.conn.execute("DELETE FROM sensitivity_marks WHERE user_id = ? AND doc_id = ?", (user, doc_id))
+            else:
+                self.conn.execute("INSERT OR REPLACE INTO sensitivity_marks VALUES (?, ?, ?, ?)",
+                                  (user, doc_id, mark, time.time()))
+            self.conn.commit()
+            self._changed()
+
+    def sensitivity_marks(self) -> list[tuple]:
+        """Everyone's (user_id, doc_id, mark), for the published snapshot."""
+        with self.lock:
+            return self.conn.execute("SELECT user_id, doc_id, mark FROM sensitivity_marks").fetchall()
 
     # ------------------------------------------------------------ connectors
 

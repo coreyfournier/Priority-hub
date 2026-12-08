@@ -167,6 +167,40 @@ sequenceDiagram
   decision stays, struck through, with what replaced it and why), and topics resolved.
 - **Start over** summarizes the whole day again. Earlier summaries of the day stay viewable ("As of …").
 
+## Sensitive content (blurred)
+
+Notes, chats and mail that may be sensitive (HR matters, layoffs, someone's pay or health, legal disputes) are blurred
+in the web UI until clicked, so a search during a shared screen doesn't show them. MCP and Ask still read everything;
+only what the page shows changes.
+
+```mermaid
+flowchart LR
+    D["document"] --> W{"sensitive words?<br/>(notesearch/sensitivity.py)"}
+    W -- no --> C["not blurred"]
+    W -- yes --> M["enricher step sensitivity:<br/>small model reads the passages around them"]
+    M -- "OK" --> C
+    M -- "SENSITIVE category" --> B["blurred"]
+    W -- "yes, not read yet" --> B
+    Y["your mark (hub)"] -. "wins either way" .-> B
+    Y -.-> C
+```
+
+- **Words first:** a document without any of the words (HR, PIP, layoff, severance, salary, medical leave,
+  lawsuit, …) is never checked. With them, the model reads only the passages around the words (at most 3,500
+  characters) and answers in one line: `OK`, or `SENSITIVE <hr|layoffs|pay|health|legal>: why`. An answer that is
+  neither counts as sensitive.
+- **Until it's read, it's blurred:** the indexer scans each changed document for the words (`sensitivity_scan`, with
+  a fingerprint of the passages) and counts it sensitive ("not checked yet") until the model's verdict is for those
+  same passages. A failed check is retried and stays blurred meanwhile. With the step turned off, only marks count.
+- **Your marks:** "Mark sensitive" / "Not sensitive" in the note view (`PUT /hub/sensitivity`) are kept in the hub
+  (`sensitivity_marks`), published with its snapshot, and win over the model. Undo hands it back to the model. A
+  mark counts only on your own documents.
+- **What the page gets:** `GET /api/v1/sensitive` lists your blurred documents (category, the model's reason, who
+  decided) and the ones you cleared, from the indexer's `sensitive` table. The page loads it at start and again
+  with each new index. It blurs anything that comes from one of them: search results, notes, Focus items, Today's
+  rows, chat summary topics drawn from them, Ask answers that cite them, to-dos and the Notes tab. "Show" lasts until
+  the page reloads.
+
 ## Time metrics
 
 Where a person's days and weeks go (the My metrics page: one day and its week), estimated from what the hub already has
@@ -342,6 +376,7 @@ snapshots and image blobs, never from raw notes.
 | `summaries` | sections longer than `min_chars` | 3B text model via Ollama | on |
 | `links` | every URL in notes | fetch, extract main text, summarize via Ollama | on |
 | `image_descriptions` | image attachments | small vision model via Ollama | off |
+| `sensitivity` | documents with sensitive words: the passages around them | 3B text model via Ollama | on |
 
 ### Work tracking
 

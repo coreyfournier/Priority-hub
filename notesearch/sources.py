@@ -60,6 +60,23 @@ def load_overrides(hub_dir: Path, snap_id: str) -> list[dict]:
         conn.close()
 
 
+def load_marks(hub_dir: Path, snap_id: str) -> dict[tuple[int, str], str]:
+    """The user's sensitivity marks, published by the hub: (user_id, doc_id) -> sensitive or clear."""
+    if not snap_id:
+        return {}
+    path = hub_dir / "snapshots" / snap_id / "sources.db"
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
+    except sqlite3.Error:
+        return {}
+    try:
+        return {(r[0], r[1]): r[2] for r in conn.execute("SELECT user_id, doc_id, mark FROM sensitivity_marks")}
+    except sqlite3.Error:
+        return {}  # a snapshot from before marks existed
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- formats to text
 
 def vtt_to_lines(vtt: str) -> list[tuple[str, str, str]]:

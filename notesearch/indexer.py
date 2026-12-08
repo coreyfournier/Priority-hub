@@ -12,7 +12,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from . import config, linker, sources, store, textproc
+from . import config, linker, sensitivity, sources, store, textproc
 from .notestation import DEFAULT_NOTEBOOK_NAME, ROOT_SUFFIX, Item, NoteStationFiles
 from .searchindex import INDEX_VERSION, IndexBuilder, publish
 from .users import OWNER
@@ -35,6 +35,7 @@ class Indexer:
         self.index = IndexBuilder(self.index_dir)
         self.blobs = cfg.published_dir / "blobs"
         self._enrichment = None  # (snapshot id, annotations by kind, vectors)
+        self._enrich_enabled: set[str] = set()  # the enrichers turned on in that snapshot
         self.hub_dir = Path(os.environ.get("HUB_DIR", "/hub"))
 
     def _reset_if_outdated(self) -> None:
@@ -136,6 +137,10 @@ class Indexer:
                 log.info("transcript links changed for %d documents", len(changed_links))
         except Exception:
             log.exception("linking transcripts to notes failed; keeping the previous links")
+        try:
+            self._update_sensitive(touched - removed, enrich_id, hub_id)
+        except Exception:
+            log.exception("updating sensitive documents failed; keeping the previous ones")
         store.set_meta(self.conn, "enrich_snapshot", enrich_id)
         self.conn.commit()
 
@@ -307,6 +312,7 @@ class Indexer:
             return self._enrichment
         by_kind: dict[str, dict[str, tuple[str, dict]]] = {}
         vectors = []
+        self._enrich_enabled = set()
         if enrich_id:
             path = self.cfg.enrich_dir / "snapshots" / enrich_id / "annotations.db"
             try:
@@ -314,6 +320,8 @@ class Indexer:
                 for enricher, key, text, data in src.execute("SELECT enricher, key, text, data FROM annotations"):
                     by_kind.setdefault(enricher, {})[key] = (text, json.loads(data or "{}"))
                 vectors = src.execute("SELECT key, model, vector FROM vectors").fetchall()
+                row = src.execute("SELECT value FROM meta WHERE key = 'enabled'").fetchone()
+                self._enrich_enabled = set(json.loads(row[0])) if row else set()
                 src.close()
             except sqlite3.Error:
                 log.exception("could not read enrichment snapshot %s", enrich_id)
@@ -370,6 +378,51 @@ class Indexer:
         docs = {r["doc_id"] for r in rows}
         changed_docs |= self._merge_next_steps(by_kind.get("next_steps", {}), docs)
         return changed_docs
+
+    # ------------------------------------------------------------ sensitive content
+
+    def _update_sensitive(self, touched: set[str], enrich_id: str, hub_id: str) -> None:
+        """Scan changed documents for sensitive words, then rebuild what the web UI blurs: the model's verdict on
+        those words' passages (when it read the current ones), "unchecked" until it has, and the user's own marks
+        over both. The scan is redone for every document when the word list changes."""
+        if store.get_meta(self.conn, "sensitivity_words") != sensitivity.WORDS_VERSION:
+            self.conn.execute("DELETE FROM sensitivity_scan")
+            rows = self.conn.execute("SELECT doc_id, title, text, encrypted FROM documents")
+            store.set_meta(self.conn, "sensitivity_words", sensitivity.WORDS_VERSION)
+        elif touched:
+            marks = ",".join("?" * len(touched))
+            self.conn.execute(f"DELETE FROM sensitivity_scan WHERE doc_id IN ({marks})", list(touched))
+            rows = self.conn.execute(f"SELECT doc_id, title, text, encrypted FROM documents WHERE doc_id IN ({marks})",
+                                     list(touched))
+        else:
+            rows = []
+        found = []
+        for r in rows:
+            ex = "" if r["encrypted"] else sensitivity.excerpt(r["title"], r["text"])
+            if ex:
+                found.append((r["doc_id"], sensitivity.fingerprint(r["title"], ex)))
+        self.conn.executemany("INSERT OR REPLACE INTO sensitivity_scan VALUES (?, ?)", found)
+
+        _, by_kind, _ = self._load_enrichment(enrich_id)
+        # None: the check is turned off, and only the user's marks count
+        checked = by_kind.get("sensitivity", {}) if "sensitivity" in self._enrich_enabled else None
+        owners = dict(self.conn.execute("SELECT doc_id, user_id FROM documents"))
+        out = {}
+        if checked is not None:
+            for doc_id, fp in self.conn.execute("SELECT doc_id, fp FROM sensitivity_scan"):
+                text, data = checked.get(doc_id, ("", {}))
+                if text and data.get("fp") == fp:
+                    if text == "sensitive":
+                        out[doc_id] = ("sensitive", data.get("category") or "unsure", data.get("reason") or "", "model")
+                else:
+                    out[doc_id] = ("sensitive", "unchecked", "", "words")
+        for (user, doc_id), mark in sources.load_marks(self.hub_dir, hub_id).items():
+            if owners.get(doc_id) != user or mark not in ("sensitive", "clear"):
+                continue  # gone, or not theirs
+            out[doc_id] = ("sensitive", "marked", "", "you") if mark == "sensitive" else ("clear", "", "", "you")
+        self.conn.execute("DELETE FROM sensitive")
+        self.conn.executemany("INSERT INTO sensitive VALUES (?, ?, ?, ?, ?, ?)",
+                              [(d, owners[d], *v) for d, v in out.items() if d in owners])
 
     def _first_section(self, doc_id: str) -> str | None:
         row = self.conn.execute("SELECT section_id FROM sections WHERE doc_id = ? ORDER BY seq LIMIT 1",

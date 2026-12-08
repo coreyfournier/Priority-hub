@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import embedding
+from .. import embedding, sensitivity
 from ..textproc import normalize_url
 from .links import LinkReader, Refused
 from .ollama import Ollama, OllamaError
@@ -395,8 +395,41 @@ class NextSteps(Enricher):
         return Result(text=text, data={"steps": steps})
 
 
+# ---------------------------------------------------------------- sensitive content (Ollama)
+
+class Sensitivity(Enricher):
+    """Whether a document is about a sensitive matter (see notesearch/sensitivity.py). Only documents with sensitive
+    words are read, and only the passages around them; the result is "sensitive" or "clear" (never searchable)."""
+    name = "sensitivity"
+    uses_ollama = True
+
+    def __init__(self, ollama: Ollama):
+        self.ollama = ollama
+
+    def inputs(self, db, settings, blobs):
+        out = []
+        for r in db.execute("SELECT doc_id, title, text FROM documents WHERE encrypted = 0 ORDER BY modified DESC"):
+            ex = sensitivity.excerpt(r["title"], r["text"])
+            if ex:
+                fp = sensitivity.fingerprint(r["title"], ex)
+                out.append(Input(r["doc_id"], fp, {"title": r["title"], "excerpt": ex, "fp": fp}))
+        return out
+
+    def process(self, item, settings):
+        p = item.payload
+        prompt = sensitivity.PROMPT.format(title=p["title"] or "(untitled)", excerpt=p["excerpt"])
+        try:
+            answer = self.ollama.generate(settings["model"], prompt, sensitivity.SYSTEM, max_tokens=60,
+                                          purpose="sensitivity", cloud_model=settings.get("cloud_model", ""))
+        except Exception as e:
+            return Result("failed", type(e).__name__, data={"error": str(e)[:300]})  # stays hidden until checked
+        flagged, category, reason = sensitivity.verdict(answer)
+        return Result(text="sensitive" if flagged else "clear",
+                      data={"fp": p["fp"], "category": category, "reason": reason})
+
+
 def build(ollama: Ollama) -> dict[str, Enricher]:
     """All enrichers, in the order the worker visits them (cheap ones first)."""
-    items = [Entities(), OCR(), Embeddings(), Links(ollama), Summaries(ollama), ImageDescriptions(ollama),
-             NextSteps(ollama)]
+    items = [Entities(), OCR(), Embeddings(), Links(ollama), Sensitivity(ollama), Summaries(ollama),
+             ImageDescriptions(ollama), NextSteps(ollama)]
     return {e.name: e for e in items}

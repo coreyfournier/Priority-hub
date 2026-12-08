@@ -785,3 +785,15 @@ details.repo summary > * { min-width: 0; }
 .digest-decisions li.superseded .digest-dtext { text-decoration: line-through; color: var(--muted); }
 .digest-forme li { font-weight: 500; }
 .digest-chats { gap: 4px; flex-wrap: wrap; }
+
+/* Sensitive content: blurred until clicked (app.js veil) */
+.veil { position: relative; display: block; min-height: 2.4em; border-radius: 8px; overflow: hidden; }
+.veil > .veil-content { display: block; filter: blur(9px); opacity: .55; user-select: none; pointer-events: none; }
+.veil > .veil-btn { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); max-width: calc(100% - 12px);
+  padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--text);
+  font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; box-shadow: var(--shadow); }
+.veil > .veil-btn:hover { border-color: var(--accent); color: var(--accent); }
+.veil.inline { display: inline; min-height: 0; overflow: visible; }
+.veil.inline > .veil-content { display: inline-block; max-width: 14em; overflow: hidden; white-space: nowrap; vertical-align: bottom; }
+.veil.inline > .veil-btn { position: static; transform: none; margin-left: 4px; padding: 0 8px; vertical-align: middle; box-shadow: none; }
+.sens-bar { margin-top: 6px; font-size: 12.5px; }

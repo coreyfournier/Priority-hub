@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
 
@@ -366,6 +367,19 @@ def notes_on(on: str, *, user: int) -> dict:
         by_id[r["doc_id"]]["sections"].append({"section_id": r["section_id"], "heading": r["heading"] or "",
                                                "kind": r["kind"], "people": json.loads(r["people"])})
     return {"date": d.isoformat(), "notes": notes}
+
+
+def sensitive(*, user: int) -> dict:
+    """What the web UI blurs: {"docs": {doc id: {category, reason, by}}, "cleared": [doc ids you said aren't]}."""
+    try:
+        with snapshot().db() as db:
+            rows = db.execute("SELECT doc_id, state, category, reason, by FROM sensitive WHERE user_id = ?",
+                              (user,)).fetchall()
+    except sqlite3.OperationalError:
+        return {"docs": {}, "cleared": []}  # a snapshot from before sensitivity
+    return {"docs": {r["doc_id"]: {"category": r["category"], "reason": r["reason"], "by": r["by"]}
+                     for r in rows if r["state"] == "sensitive"},
+            "cleared": [r["doc_id"] for r in rows if r["state"] == "clear"]}
 
 
 def recent(limit: int = 10, offset: int = 0, *, user: int) -> list[dict]:

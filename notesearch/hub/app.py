@@ -68,6 +68,7 @@ CREATE TABLE docs (
     signature TEXT NOT NULL
 );
 CREATE TABLE link_overrides (user_id INTEGER, transcript_id TEXT, section_id TEXT, action TEXT);
+CREATE TABLE sensitivity_marks (user_id INTEGER, doc_id TEXT, mark TEXT);
 """
 
 
@@ -200,6 +201,7 @@ class Publisher:
                               d["title"], d["summary"] or d["title"], "markdown", "", "Documents", json.dumps([]),
                               float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}"))
         conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?, ?)", self.db.link_overrides())
+        conn.executemany("INSERT INTO sensitivity_marks VALUES (?, ?, ?)", self.db.sensitivity_marks())
         conn.commit()
         conn.close()
         os.chmod(tmp / "sources.db", 0o644)
@@ -869,6 +871,15 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                        "X-Content-Type-Options": "nosniff",
                                        "Content-Security-Policy": "default-src 'none'; sandbox"})
 
+    async def set_sensitivity(request):
+        try:
+            b = await body_json(request)
+            db.set_sensitivity(str(b.get("doc_id") or ""), str(b.get("mark") or ""), U(request))
+        except ValueError as e:
+            return err(str(e))
+        publisher.wake.set()
+        return JSONResponse({"ok": True})
+
     async def ask_export(request):
         data = await run_in_threadpool(lambda: "".join(S(request).ask.export()))
         return Response(data, media_type="application/x-ndjson",
@@ -1148,6 +1159,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/priorities/summary", prio_summary, methods=["POST"]),
         Route("/next-steps", next_steps, methods=["GET"]),
         Route("/links", set_link, methods=["POST"]),
+        Route("/sensitivity", set_sensitivity, methods=["PUT"]),
         Route("/ask", ask_call(ask_start), methods=["POST"]),
         Route("/ask", ask_call(ask_history), methods=["GET"]),
         Route("/ask/export", ask_call(ask_export), methods=["GET"]),
