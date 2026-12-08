@@ -141,6 +141,32 @@ flowchart LR
   spreadsheet doesn't run them as formulas.
 - **Search:** only the title and summary are published (as `ai_document`); a hit links to the document.
 
+## Chat summaries (Today)
+
+`notesearch/hub/digest.py` summarizes the day's Teams chats and channels on demand, from the Today page's
+**Chat summary** card. Summaries are kept per day in `chat_digests`.
+
+```mermaid
+sequenceDiagram
+    participant U as Today page
+    participant H as Hub (digest.py)
+    participant E as Enricher /llm/generate
+    U->>H: POST /day/{day}/digest
+    H->>H: the latest summary of the day, and the chat lines it has read
+    H->>E: earlier summary + only the messages received since (purpose "digest", Ask model)
+    E-->>H: whole picture + what changed
+    H-->>U: live update "today"; GET /day/{day}/digests
+```
+
+- **First of the day:** every message received so far, by chat (labelled C1, C2, …; your own lines marked).
+- **Each later one:** the previous summary plus only the new messages. A chat day's lines only grow, so the summary
+  remembers how many lines of each chat it read. Messages that arrive late, or that a failed summary missed, are
+  read the next time. Nothing new means no model call.
+- **What comes back:** a headline, topics (summary, decisions with times, what's asked of you, open questions), and
+  on an update "changes" since the last one: new topics, updates, decisions reversed or replaced (the earlier
+  decision stays, struck through, with what replaced it and why), and topics resolved.
+- **Start over** summarizes the whole day again. Earlier summaries of the day stay viewable ("As of …").
+
 ## Time metrics
 
 Where a person's days and weeks go (the My metrics page: one day and its week), estimated from what the hub already has

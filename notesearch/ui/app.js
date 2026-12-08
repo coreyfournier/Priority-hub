@@ -3248,8 +3248,84 @@ async function viewToday(params) {
   const written = r.written.length ? h("section", { class: "day-card" }, h("div", { class: "day-card-head" }, h("b", null, "Notes written this day")),
     h("ul", { class: "day-written" }, r.written.map(n => h("li", null, h("a", { href: "#", onclick: ev => { ev.preventDefault(); showNote(n.note_id, null, ""); } },
       n.daily ? "🗒 " : "", n.title), n.detail ? h("span", { class: "muted small" }, ` · ${n.detail}`) : null)))) : null;
-  root.replaceChildren(nav, summary, dayNotes, h("div", { class: "row" }, add), list, written);
+  root.replaceChildren(nav, summary, chatDigestCard(day, day === today, c.chats), dayNotes, h("div", { class: "row" }, add), list, written);
   if (day === today) list.querySelector(".day-now")?.scrollIntoView({ block: "center" });
+}
+
+// Chat summary: the day's chats summarized so far; each later click updates it with what changed since (decisions
+// reversed or replaced, new topics, things resolved). Earlier summaries of the day stay viewable.
+let digestPoll = null;
+const DIGEST_CHANGE = { new: ["New", "meaning"], update: ["Update", "sev-major"], reversed: ["Changed course", "sev-blocker"], resolved: ["Resolved", "ok"] };
+const DIGEST_STATUS = { new: "new", updated: "updated", resolved: "resolved", unchanged: "" };
+const hmLabel = t => t === "24:00" ? "end of day" : clock(t);
+
+function chatDigestCard(day, isToday, nChats) {
+  const body = h("div", { class: "digest-body" });
+  const card = h("section", { class: "day-card digest" }, body);
+  let list = [], showing = null;
+  const openChat = (d, label) => {
+    const c = (d.chats || {})[label]; if (!c) return;
+    showFocusContext({ key: `item:${c.item_id}`, kind: "chat", title: c.title, detail: "", reasons: [], band: "", extra: { item_id: c.item_id } });
+  };
+  const startIt = async fresh => {
+    try { await send("POST", `${HUB}/day/${day}/digest`, { fresh: !!fresh }); load(); }
+    catch (err) { body.append(h("div", { class: "error" }, err.message)); }
+  };
+  const topicEl = (d, t) => h("details", { class: "digest-topic" + (t.status === "resolved" ? " resolved" : ""), open: t.status !== "unchanged" && t.status !== "resolved" },
+    h("summary", null, h("b", null, t.title), DIGEST_STATUS[t.status] ? h("span", { class: "badge " + (t.status === "resolved" ? "ok" : "meaning") }, DIGEST_STATUS[t.status]) : null,
+      t.for_me.length ? h("span", { class: "badge tag-you" }, "for you") : null),
+    t.summary ? h("p", null, inline(t.summary)) : null,
+    t.decisions.length ? h("div", null, h("div", { class: "muted small" }, "Decisions"), h("ul", { class: "digest-decisions" }, t.decisions.map(x =>
+      h("li", { class: x.state === "current" ? "" : "superseded" },
+        x.time ? h("span", { class: "muted small" }, `${clock(x.time)} `) : null,
+        h("span", { class: "digest-dtext" }, inline(x.text)),
+        x.state !== "current" ? h("span", { class: "muted small" }, x.state === "replaced" && x.replaced_by ? ` → replaced by: ${x.replaced_by}` : " → dropped") : null,
+        x.why ? h("span", { class: "muted small" }, ` (${x.why})`) : null)))) : null,
+    t.for_me.length ? h("div", null, h("div", { class: "muted small" }, "Asked of you"), h("ul", { class: "digest-forme" }, t.for_me.map(x => h("li", null, inline(x))))) : null,
+    t.open.length ? h("div", null, h("div", { class: "muted small" }, "Open"), h("ul", null, t.open.map(x => h("li", null, inline(x))))) : null,
+    t.chats.length ? h("div", { class: "row digest-chats" }, h("span", { class: "muted small" }, "From:"),
+      t.chats.map(l => h("button", { class: "chip", type: "button", title: "Open this chat", onclick: () => openChat(d, l) }, (d.chats[l] || {}).title || l))) : null);
+  const draw = () => {
+    const latest = list[0];
+    const d = showing ? list.find(x => x.id === showing) || latest : latest;
+    const done = list.filter(x => x.status === "done");
+    const running = latest && latest.status === "running";
+    const prevDone = done[0];
+    const btn = running ? h("button", { class: "btn small", disabled: true }, "Summarizing…")
+      : h("button", { class: "btn small primary", type: "button", title: prevDone ? `Read what arrived since ${hmLabel(prevDone.upto)} and update the summary` : "Summarize the day's chats so far",
+        onclick: () => { showing = null; startIt(false); } }, prevDone ? `Update: what's new since ${hmLabel(prevDone.upto)}` : (isToday ? "Summarize chats so far" : "Summarize the day's chats"));
+    const picker = done.length > 1 ? h("select", { title: "Earlier summaries of this day", onchange: e => { showing = e.target.value; draw(); } },
+      done.map(x => h("option", { value: x.id, selected: d && x.id === d.id }, `As of ${hmLabel(x.upto)}`))) : null;
+    const head = h("div", { class: "day-card-head" }, h("b", { class: "grow" }, "💬 Chat summary"), picker, btn,
+      prevDone && !running ? h("button", { class: "btn small", type: "button", title: "Summarize the whole day again from scratch", onclick: () => { showing = null; startIt(true); } }, "Start over") : null);
+    const parts = [head];
+    if (!d) parts.push(h("div", { class: "muted small" }, nChats ? `${nChats} chat${nChats === 1 ? "" : "s"} so far. Summarize them to see the topics, decisions and what's asked of you; click again later to see what changed.` : "No chats yet."));
+    else if (d.status === "running") parts.push(h("div", { class: "muted small loading" }, d.since ? `Reading what arrived since ${hmLabel(d.since)}…` : "Reading the day's chats…"));
+    else if (d.status === "failed") parts.push(h("div", { class: "alert" }, `Couldn't summarize: ${d.error}`));
+    else {
+      const r = d.result || {};
+      parts.push(h("div", { class: "muted small" }, `As of ${hmLabel(d.upto)}`, d.since ? ` · ${d.new_messages} new message${d.new_messages === 1 ? "" : "s"} since ${hmLabel(d.since)}` : ` · ${d.new_messages} messages`,
+        d.id !== (prevDone || {}).id ? " · an earlier summary" : ""));
+      if (r.headline) parts.push(h("div", { class: "digest-headline" }, inline(r.headline)));
+      if (d.since) parts.push(r.changes.length ? h("div", { class: "digest-changes" }, h("div", { class: "panel-title" }, `What changed since ${hmLabel(d.since)}`),
+        h("ul", null, r.changes.map(c => { const [l, cls] = DIGEST_CHANGE[c.type] || DIGEST_CHANGE.update;
+          return h("li", null, h("span", { class: "badge " + cls }, l), " ", c.topic ? h("b", null, c.topic + ": ") : null, inline(c.text)); })))
+        : h("div", { class: "muted small" }, d.new_messages ? "Nothing of substance changed." : `No new messages since ${hmLabel(d.since)}.`));
+      const topics = r.topics || [];
+      if (topics.length) parts.push(h("div", { class: "digest-topics" }, topics.map(t => topicEl(d, t))));
+      else parts.push(h("div", { class: "muted small" }, "Nothing worth summarizing yet."));
+    }
+    body.replaceChildren(...parts);
+    clearTimeout(digestPoll);
+    if (running) digestPoll = setTimeout(() => { if (document.body.contains(card)) load(); }, 3000);
+  };
+  const load = async () => {
+    try { list = (await api(`${HUB}/day/${day}/digests`)).digests; } catch (err) { return body.replaceChildren(h("div", { class: "error" }, err.message)); }
+    draw();
+  };
+  body.append(h("div", { class: "muted small" }, "Loading chat summary…"));
+  load();
+  return card;
 }
 
 // A meeting (or a recording, or a note at a time): time, title, join link, the recording, and your notes on it

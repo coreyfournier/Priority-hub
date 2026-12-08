@@ -989,6 +989,25 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err("day must be YYYY-MM-DD")
         return JSONResponse({"ok": True})
 
+    async def digest_list(request):
+        dg = getattr(S(request), "digests", None)
+        if dg is None:
+            return err("chat summaries are not configured", 503)
+        try:
+            return JSONResponse({"digests": await run_in_threadpool(dg.list, request.path_params["day"])})
+        except ValueError:
+            return err("day must be YYYY-MM-DD")
+
+    async def digest_start(request):
+        dg = getattr(S(request), "digests", None)
+        if dg is None:
+            return err("chat summaries are not configured", 503)
+        try:
+            b = await body_json(request)
+            return JSONResponse(await run_in_threadpool(dg.start, request.path_params["day"], bool(b.get("fresh"))), 201)
+        except ValueError:
+            return err("day must be YYYY-MM-DD")
+
     async def prio_new(request):
         if S(request).priorities is None:
             return err("Focus is not configured", 503)
@@ -1124,6 +1143,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/metrics/{what:str}/{day}", metrics_get, methods=["GET"]),
         Route("/day/{day}/section", day_section, methods=["PUT"]),
         Route("/day/{day}/link", day_link, methods=["PUT"]),
+        Route("/day/{day}/digests", digest_list, methods=["GET"]),
+        Route("/day/{day}/digest", digest_start, methods=["POST"]),
         Route("/priorities/summary", prio_summary, methods=["POST"]),
         Route("/next-steps", next_steps, methods=["GET"]),
         Route("/links", set_link, methods=["POST"]),
@@ -1280,8 +1301,12 @@ class People:
         documents.on_change = lambda: self.events.publish(user, "documents")
         ask.documents = documents  # Ask writes and revises the person's documents
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
+        from .digest import Digests
+        digests = Digests(db, settings, self.enricher_url, self.admin_token, tz, names, user=user)
+        digests.on_change = lambda topic: self.events.publish(user, topic)
         # background changes (a review finishing, new PR comments, new Focus items) reach this person's open pages
         reviews.on_change = priorities.on_change = lambda topic: self.events.publish(user, topic)
         from .metrics import Metrics
         return SimpleNamespace(user=user, notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
-                               settings=settings, metrics=Metrics(db, day, tz, user=user), documents=documents)
+                               settings=settings, metrics=Metrics(db, day, tz, user=user), documents=documents,
+                               digests=digests)
