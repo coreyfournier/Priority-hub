@@ -56,7 +56,12 @@ Part A: chats (one item per chat per day)
       "title": "<chat topic, or 'Chat with <other members' names>'> (<YYYY-MM-DD>)",
       "body": one line per message, oldest first: "HH:MM Sender Name: message text"
               (24-hour time, {TIME_ZONE}; message text as plain text, every word as written; for a file or image
-              say "[file: name]" or "[image]"; for a reply that quotes another message, keep only the new text),
+              say "[file: name]" or "[image]" (with the image's alt text or caption if there is one: "[image: text]");
+              for a reply that quotes another message, keep only the new text),
+              CODE SNIPPETS, CODE BLOCKS, LOOPS AND OTHER RICH MESSAGES: write their full contents on the lines after
+              the message line, each indented by two spaces, exactly as written. If a message's text comes back
+              empty or unavailable, look that one message up again on its own (and its attachments) before giving
+              up; only then write "[content not available: <what kind of message it seems to be, e.g. code snippet>]",
               MESSAGES FROM APPS, BOTS AND WORKFLOWS (automated reports, alerts, Power Automate, connectors): the
               sender is the app's or workflow's name (never "Unknown"; if no name is available, use "Workflow").
               Their content is usually an Adaptive Card or attachment, not the message text: write the card's

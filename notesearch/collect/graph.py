@@ -7,6 +7,9 @@ Needs an app registration in your organization's Microsoft Entra ID (client_id):
 registered apps. Permissions (delegated): Mail.Read, Calendars.Read, Chat.Read (users can usually consent to these
 themselves), and for transcripts OnlineMeetings.Read + OnlineMeetingTranscript.Read.All (admin consent required).
 """
+import html
+import json
+import re
 import time
 import urllib.parse
 from datetime import timedelta
@@ -199,6 +202,90 @@ def calendar(ctx) -> None:
 
 # ---------------------------------------------------------------- Teams chats
 
+_ATTACHMENT_TAG = re.compile(r'<attachment\s+id="([^"]+)"\s*>\s*</attachment>', re.I)
+_IMG = re.compile(r"<img\b[^>]*>", re.I)
+
+
+def _card_text(node, out: list) -> None:
+    """The text an Adaptive Card (or a hero/thumbnail card) shows, in reading order: headings and text blocks,
+    facts as "Label: value", table rows as "cell | cell", and image alt text."""
+    if isinstance(node, list):
+        for x in node:
+            _card_text(x, out)
+        return
+    if not isinstance(node, dict):
+        return
+    kind = node.get("type", "")
+    if kind == "FactSet":
+        out += [f"{f.get('title', '')}: {f.get('value', '')}".strip(": ") for f in node.get("facts") or []]
+        return
+    if kind == "TableRow":
+        cells = []
+        for c in node.get("cells") or []:
+            sub = []
+            _card_text(c, sub)
+            cells.append(" ".join(sub))
+        out.append(" | ".join(cells))
+        return
+    if kind == "Image" and node.get("altText"):
+        out.append(f"[image: {node['altText']}]")
+    for key in ("title", "subtitle", "text"):
+        if isinstance(node.get(key), str) and node[key].strip() and kind not in ("Action.OpenUrl", "Action.Submit"):
+            out.append(node[key].strip())
+    for key in ("body", "items", "columns", "rows", "facts", "inlines"):
+        if key in node and kind != "FactSet":
+            _card_text(node[key], out)
+
+
+def attachment_text(a: dict) -> str:
+    """What a chat message's attachment shows, as text: a quoted or forwarded message, a card, or a shared file."""
+    kind = (a.get("contentType") or "").lower()
+    content = a.get("content")
+    if isinstance(content, str) and content[:1] in "{[":
+        try:
+            content = json.loads(content)
+        except ValueError:
+            pass
+    if kind == "messagereference" and isinstance(content, dict):  # a reply quoting another message
+        who = ((content.get("messageSender") or {}).get("user") or {}).get("displayName") or "someone"
+        return f"> {who}: {html_text(content.get('messagePreview') or '')}"
+    if "forward" in kind and isinstance(content, dict):  # a forwarded message: its original text
+        original = content.get("originalMessageContent") or content.get("messagePreview") or ""
+        who = (((content.get("originalMessageContext") or {}).get("sender") or {}).get("user") or {}).get("displayName") \
+            or ((content.get("messageSender") or {}).get("user") or {}).get("displayName") or ""
+        return f"[forwarded{' from ' + who if who else ''}] {html_text(original)}".strip()
+    if kind.startswith("application/vnd.microsoft.card") and isinstance(content, (dict, list)):
+        lines: list[str] = []
+        _card_text(content, lines)
+        return "\n".join(l for l in lines if l) or "[card]"
+    if kind == "reference" or a.get("contentUrl"):  # a file shared in the chat
+        name = a.get("name") or (a.get("contentUrl") or "").rsplit("/", 1)[-1] or "file"
+        return f"[file: {name}]"
+    if isinstance(content, str) and content.strip():
+        return html_text(content)
+    return f"[{a.get('name') or kind or 'attachment'}]"
+
+
+def chat_text(msg: dict) -> str:
+    """A chat message as text, keeping what Teams shows besides the typed text: images as [image], and each
+    attachment (quoted reply, forwarded message, card, file) where it appears, or after the text. A message with no
+    typed text but an attachment or image is still a message."""
+    body = msg.get("body") or {}
+    content = body.get("content") or ""
+    atts = {a.get("id"): a for a in msg.get("attachments") or [] if isinstance(a, dict)}
+    if (body.get("contentType") or "html").lower() == "html":
+        def placed(m):
+            a = atts.pop(m.group(1), None)
+            return f"<div>{html.escape(attachment_text(a))}</div>" if a else ""
+        content = _ATTACHMENT_TAG.sub(placed, content)
+        content = _IMG.sub(lambda m: " [image] ", content)
+        text = html_text(content)
+    else:
+        text = content.strip()
+    rest = [attachment_text(a) for a in atts.values()]
+    return "\n".join(x for x in [text, *rest] if x).strip()
+
+
 def chats(ctx) -> None:
     since = ctx.since("chats")
     day_floor = since.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -223,7 +310,7 @@ def chats(ctx) -> None:
             for m in msgs:
                 sender = (((m.get("from") or {}).get("user") or {}).get("displayName")) or "Unknown"
                 people.add(sender)
-                text = html_text((m.get("body") or {}).get("content") or "")
+                text = chat_text(m)
                 if text:
                     lines.append(f"{m['createdDateTime'][11:16]} {sender}: {text}")
             if lines:
