@@ -314,6 +314,12 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                     c["selected_repos"] = code.selected_repos(c["name"], user)
         return JSONResponse({"collector": collector, "connectors": connectors})
 
+    async def ingest_agent_config(request: Request):
+        """What the push agents read at the start of every run (so a change in Settings needs no new prompt): the Teams
+        channels the Teams agent copies."""
+        channels = [c.strip() for c in db.settings(U(request)).get("teams_channels") or [] if c.strip()]
+        return JSONResponse({"teams_channels": channels})
+
     # ------------------------------------------------------------ repositories and code (collectors)
 
     async def ingest_repos(request: Request):
@@ -440,6 +446,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         from . import agents as agent_docs
         found = agent_docs.load()
         tz = os.environ.get("TZ") or "UTC"  # the time zone chat times are written in: the server's own
+        channels = [c.strip() for c in db.settings(U(request)).get("teams_channels") or [] if c.strip()]
         for a in found:
             for k in ("intro", "setup", "running", "checking", "prompt"):
                 a[k] = a[k].replace("{TIME_ZONE}", tz)
@@ -450,7 +457,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             a["items"], a["last_received"] = (c.get("items"), c.get("last_received")) if c else (0, None)
         # {HUB_URL} stays in the text: the page fills it with the saved address, or the one you're browsing on
         return JSONResponse({"agents": found, "combined": agent_docs.combined(found),
-                             "hub_url": db.settings(U(request)).get("agent_hub_url") or ""})
+                             "hub_url": db.settings(U(request)).get("agent_hub_url") or "", "teams_channels": channels})
 
     async def admin_agent_connector(request: Request):
         """Make an agent's push connector (nothing to set: it only labels what the agent sends)."""
@@ -1058,6 +1065,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/health", health),
         Route("/events", events_stream, methods=["GET"]),
         Route("/ingest/v1/config", ingest_config),
+        Route("/ingest/v1/agent-config", ingest_agent_config),
         Route("/ingest/v1/items", ingest_items, methods=["POST"]),
         Route("/ingest/v1/delete", ingest_delete, methods=["POST"]),
         Route("/ingest/v1/status", ingest_status, methods=["POST"]),

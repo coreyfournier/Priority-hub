@@ -157,6 +157,31 @@ OUTAGE_WORDS = re.compile(r"\b(outages?|incidents?|prod(uction)? (is )?down|sev 
 GROUP_ASK = re.compile(r"\b(can|could|would) (you|someone|somebody|anyone|y'?all|you all|we)\b|\bplease\b|"
                        r"\bneeds? (a |another |your )?(review|reviewer|reviews|approval|eyes|someone)\b|\bptal\b|"
                        r"\btake a look\b|\banyone\b[^?]*\?", re.I)
+# Teams channels the agent copies (setting teams_channels) are alert channels: a post counts only as an alert that
+# fired (an outage word, "Alert '<name>' was fired", "urgent action required", a failure), and one resolved later the
+# same day ("Alert '<name>' was resolved") drops out
+ALERT_WORDS = re.compile(r"\balert\b.{0,160}\b(fired|triggered|activated)\b|\burgent action required\b|"
+                         r"\b(failures?|failing|failed|unhealthy|degraded)\b", re.I)
+ALERT_NAME = re.compile(r"\balert\s+['\u2018\u2019\"]([^'\u2018\u2019\"\n]{1,160})['\u2018\u2019\"]\s+(?:was|has been|is)\s+"
+                        r"(fired|triggered|activated|resolved|deactivated)", re.I)
+
+
+def active_alerts(lines: list[str]) -> tuple[list[str], list[str]]:
+    """An alert channel's posts (oldest first, card lines indented under them): the lines that report an alert still
+    firing, and the names of those alerts."""
+    state: dict[str, tuple[str, str]] = {}  # alert name -> (fired | resolved, the line)
+    unnamed = []
+    for l in lines:
+        text = l.split(":", 2)[-1] if re.match(r"^\d\d:\d\d ", l) else l
+        m = ALERT_NAME.search(text)
+        if m:
+            state[m.group(1).strip()] = ("resolved" if m.group(2).lower() in ("resolved", "deactivated") else "fired", l)
+        elif re.match(r"^\d\d:\d\d ", l) and (ALERT_WORDS.search(text) or OUTAGE_WORDS.search(text)):
+            unnamed.append(l)
+    named = [(n, l) for n, (st, l) in state.items() if st == "fired"]
+    return [l for _, l in named] + unnamed, [n for n, _ in named]
+
+
 # ... or, as a low-priority FYI, when they mention a blocker
 BLOCKER_WORDS = re.compile(r"\b(blocker|blocking|blocked|critical|escalat\w*)\b", re.I)
 AI_SYSTEM = ("You triage a senior engineering leader's incoming work. For each item, rate urgency (how soon it must be "
@@ -450,6 +475,29 @@ class Priorities:
                 continue  # you've written in this chat since
             if r["kind"] == "chat" and self.reports:
                 body = self.reports.strip(body)  # automated reports are scored on their own (reports.py)
+            if r["kind"] == "chat" and r["container"] == "Teams channel":
+                # an alert channel: only alerts still firing, one item per channel (its latest day)
+                name = chat_name(r["title"])
+                if name in group_seen:
+                    continue
+                lines = body.splitlines()
+                last_mine = max((i for i, l in enumerate(lines) if any(f" {o}:" in l.lower() for o in self.owners)),
+                                default=-1)
+                firing, names = active_alerts(lines[last_mine + 1:])
+                group_seen.add(name)
+                if not firing:
+                    continue
+                who = (re.match(r"^\d\d:\d\d ([^:]+):", firing[-1]) or [None, ""])[1]
+                title = ("Alert: " + "; ".join(names[:3]) + (f" (+{len(names) - 3} more)" if len(names) > 3 else "")
+                         if names else r["title"])
+                out.append({"key": f"item:{r['item_id']}", "kind": "chat", "title": f"{title} · {name}" if names else title,
+                            "detail": f"{name} · from {who}" if who else name, "text": chr(10).join(firing)[:3000],
+                            "date": datetime.fromtimestamp(r["occurred"]).date().isoformat(), "due": None,
+                            "people": json.loads(r["people"] or "[]"), "note_id": "", "section_id": "",
+                            "url": r["url"], "waiting": False,
+                            "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "", "alert": "outage",
+                                      "channel": name, "alerts": names}})
+                continue
             if r["kind"] == "email":
                 sender = (re.search(r"^From:\s*(.+)$", body, re.M) or [None, ""])[1].strip()
                 if sender.lower() in self.owners:
@@ -512,6 +560,12 @@ class Priorities:
             # an outage reported in a group chat: needs your attention while it's fresh, even if nobody asked you
             age = (self.today() - date.fromisoformat(c["date"])).days if c.get("date") else 0
             who = c["extra"].get("sender") or "someone"
+            if c["extra"].get("channel"):
+                n = len(c["extra"].get("alerts") or []) or 1
+                what = f"{n} alert{'s' if n > 1 else ''} firing" if c["extra"].get("alerts") else "alert"
+                if age <= 1:
+                    return 75.0, [f"{what} in the {c['extra']['channel']} channel"], None
+                return 15.0, [f"{what} in the {c['extra']['channel']} channel, {age} days ago"], None
             if age <= 1:
                 return 75.0, [f"outage reported by {who} in a group chat"], None
             return 15.0, [f"outage mentioned by {who} in a group chat, {age} days ago"], None

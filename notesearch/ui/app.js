@@ -911,6 +911,21 @@ function copyBtn(label, text, primary) {
 
 // Settings › Push agents: the instructions for the Claude Code agents that push Zoom, Teams, artifacts ..., to copy one
 // by one or all together, and their push connectors made with one click
+// The Teams channels the Teams agent copies (alert channels: in Focus only alerts still firing count). The agent reads
+// the list from the hub (/ingest/v1/agent-config) at the start of every run.
+function teamsChannelsRow(channels) {
+  const input = h("input", { value: channels.join(", "), size: 40, placeholder: "e.g. Alerts - Production, Alerts - Payments" });
+  const note = h("span", { class: "save-note" });
+  return h("div", null, h("div", { class: "row" },
+    h("label", { class: "grow" }, "Teams alert channels the Teams agent copies (comma separated)", input),
+    h("button", { class: "btn small", type: "button", onclick: async () => {
+      const list = input.value.split(",").map(x => x.trim()).filter(Boolean);
+      try { await send("PATCH", `${HUB}/admin/settings`, { teams_channels: list }); flash(note, "Saved: the Teams agent picks it up on its next run"); }
+      catch (err) { flash(note, err.message, false); }
+    } }, "Save channels"), note),
+    h("p", { class: "muted small" }, "The Teams agent reads this list at the start of every run, so a change needs no new prompt. Posts in these channels show in Focus only as alerts that fired and haven't been resolved, ranked high while fresh."));
+}
+
 async function agentsCards() {
   let data;
   try { data = await api(`${HUB}/admin/agents`); } catch (err) { return [h("div", { class: "error" }, err.message)]; }
@@ -935,6 +950,7 @@ async function agentsCards() {
         catch (err) { flash(urlNote, err.message, false); }
       } }, "Save address"), urlNote),
     data.hub_url ? null : h("p", { class: "muted small" }, "Not saved yet: the prompts use the address of this page. Save the one your work PC uses (for example over the VPN)."),
+    teamsChannelsRow(data.teams_channels || []),
     h("div", { class: "row" },
       copyBtn(`Copy all agents (with /loop ${all.every})`, () => `/loop ${all.every} ${fill(all.prompt)}`, true),
       copyBtn("Copy all, prompt only", () => fill(all.prompt)),

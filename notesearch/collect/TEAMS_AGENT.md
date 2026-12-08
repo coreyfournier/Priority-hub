@@ -80,6 +80,29 @@ Part A: chats (one item per chat per day)
    If you could not get all of the day's messages, still send what you have, with "complete": false and
    "problem": "<what happened>" in metadata.
 
+Part A2: Teams channels (one item per channel per day)
+3a. Get the channels to copy from the hub, fresh on every run (the list changes in the hub's settings, not here):
+      Invoke-RestMethod -Uri {HUB_URL}/ingest/v1/agent-config -Headers @{Authorization = "Bearer " + (Get-Content "$env:USERPROFILE\.notesearch\token" -Raw).Trim()}
+    Its "teams_channels" is a list of channel names. If it is empty, skip Part A2. If the hub can't be reached, skip
+    Part A2 and say so in your report. Otherwise, with the Microsoft 365 connector,
+    find each of these channels by its name, in any team I'm a member of, and its posts and replies since last_check
+    minus 1 hour. For a channel that isn't yet in the state file's "channels" list (add that list if it's missing),
+    go back 2 days instead, and once it has been sent, add its name to the list. Only these channels: never copy any
+    other channel.
+3b. For each such channel and each calendar day ({TIME_ZONE}) with new posts or replies, get ALL of that day's posts
+    and replies in the channel, and write one JSON file to the outbox exactly as in step 3, except:
+      "id": "<team id>/<channel id>|<YYYY-MM-DD>",
+      "title": "<channel name> (<YYYY-MM-DD>)",
+      "container": "Teams channel",
+      "body": as in step 3, oldest first; a reply goes on its own line after the post it answers, as
+              "HH:MM Sender Name: (reply) text". Alerts and other app or workflow posts follow MESSAGES FROM APPS:
+              the card's title on the message line (for example "Alert '<name>' was fired"), then every fact the
+              card shows on the indented lines below it,
+      "people": ["<every sender's display name>"],
+      "metadata": {"team": "<team name>", "channel": "<channel name>", "channel_id": "<channel id>",
+                   "via": "claude-m365-connector", "complete": true}
+    If the connector can't read channels, skip Part A2 and say so in your report.
+
 Part B: meeting transcripts
 4. Find Teams meetings I attended that ended since last_check minus 2 days (transcripts are often ready a while after a
    meeting ends) and have a transcript. Skip any whose id is already in "done".
@@ -141,7 +164,7 @@ Sending
    exist yet): read it (in PowerShell, catch the error and read $_.ErrorDetails.Message) and quote it in your report.
 8. Set last_check to the time this run started (only if you got the chat list from Microsoft 365) and save the state
    file.
-9. Finish with one short line: how many chats, transcripts and calendar events you checked, how many items you sent,
+9. Finish with one short line: how many chats, channels, transcripts and calendar events you checked, how many items you sent,
    and any that failed and why. Do not show message, transcript or event text in that report.
 
 Only read from Microsoft 365. Never send, change, react to or delete anything in Teams or elsewhere in Microsoft 365,

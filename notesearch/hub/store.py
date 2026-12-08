@@ -99,6 +99,7 @@ HUB_DEFAULTS = {
     "ask_model": "gemini-3.5-flash",   # the Ask agent's model (on review_endpoint; metered)
     "ask_max_steps": 8,                # tool calls per question before it must answer
     "agent_hub_url": "",           # the hub's address as the push agents' computer reaches it (filled into their prompts)
+    "teams_channels": [],          # Teams channels the Teams agent copies (alert channels: only alerts count in Focus)
     "my_names": [],                # names meetings use for you (next steps owned by these are yours); empty: OWNER_NAMES
 }
 # settings shared by everyone (stored under user 0): which models and endpoints run, and how the hub is reached.
@@ -325,6 +326,9 @@ class HubDB:
             if key in ("report_day_pct", "report_week_pct") and (
                     not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value <= 1000):
                 raise ValueError(f"{key} must be a percentage above 0")
+            if key == "teams_channels" and (not isinstance(value, list) or len(value) > 20 or not all(
+                    isinstance(v, str) and re.fullmatch(r"[^\"\n\r{}]{1,80}", v.strip()) for v in value)):
+                raise ValueError("teams_channels must be a list of channel names (no quotes or braces)")
             if key in ("vip_people", "urgent_words", "my_names", "report_watch") and (
                     not isinstance(value, list) or not all(isinstance(v, str) and len(v) <= 80 for v in value)):
                 raise ValueError(f"{key} must be a list of short texts")

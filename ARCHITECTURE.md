@@ -537,6 +537,12 @@ It also keeps the conversation that followed, including the reviewer's replies a
 - unanswered replies and comments on posted PR reviews
 - emails and Teams chats from the last `priority_request_days` that look like requests to the user. Messages the
   user sent are ignored (`OWNER_NAMES`), and so are chats where the user wrote last.
+- alerts in Teams alert channels: the Teams agent copies the channels named in `teams_channels` (Settings › Push
+  agents; the agent reads the list from `/ingest/v1/agent-config` at the start of every run) as container
+  "Teams channel". A channel post counts only as an alert that is still firing, for example
+  "Alert '<name>' was fired", "urgent action required", a failure or an outage word. An alert resolved later the same
+  day ("… was resolved") drops out, and so does anything before the user's own last post there. There is one item
+  per channel, from its latest day, titled by the alerts. It scores 75 (P1) while a day old or less, then 15.
 
 Each candidate gets a score from 0 to 100, with the reasons shown:
 - **due date:** set on the item, or written in the text, such as "EOD", "tomorrow", "by Friday", "12/10", "Dec 9"
