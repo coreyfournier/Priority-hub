@@ -523,7 +523,8 @@ def run_http():
     if web_open:
         log.info("web UI and REST API are open without a token (WEB_OPEN); /mcp still needs the token")
     uvicorn.run(Auth(Compress(build_http_app()), cfg.mcp_token, web_open, os.environ.get("ADMIN_TOKEN", "")),
-                host="0.0.0.0", port=cfg.mcp_port)
+                host="0.0.0.0", port=cfg.mcp_port,
+                timeout_graceful_shutdown=3)  # open live-update streams never end by themselves
 
 
 def main():

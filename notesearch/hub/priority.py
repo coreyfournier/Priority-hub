@@ -897,6 +897,8 @@ class Priorities:
             self.db.conn.commit()
         if first_run:
             return []
+        if fresh:
+            self.on_change("focus")
         bands = set(self.settings_fn().get("focus_notify") or [])
         news = [i for i in fresh if i["band"] in bands]
         if news and notify:
@@ -909,6 +911,9 @@ class Priorities:
             except Exception:
                 log.exception("Focus notification failed")
         return news
+
+    def on_change(self, topic: str) -> None:
+        """Told when new items appear in this person's Focus (the hub sends it to their open pages)."""
 
     def new_since(self, since: float) -> list[dict]:
         with self.db.lock:

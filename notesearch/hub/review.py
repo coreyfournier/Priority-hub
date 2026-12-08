@@ -1369,6 +1369,11 @@ class Reviews:
             self.db.conn.execute(f"UPDATE reviews SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ? AND "
                                  f"user_id = ?", (*fields.values(), review_id, self.user))
             self.db.conn.commit()
+        if fields.keys() & {"status", "step", "result", "posted"}:  # not the watcher's last_checked
+            self.on_change("reviews")
+
+    def on_change(self, topic: str) -> None:
+        """Told when this person's reviews change (the hub sends it to their open pages)."""
 
     def sources_for(self, chosen: dict | None) -> dict:
         """This review's source groups: the defaults, with any the reviewer changed for it."""
@@ -1841,6 +1846,8 @@ class Reviews:
                 new += self.check(review_id)
             except ReviewError as e:
                 log.warning("watching review %s: %s", review_id, e)
+        if new:
+            self.on_change("reviews")
         return new
 
     def check(self, review_id: str) -> int:

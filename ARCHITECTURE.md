@@ -82,6 +82,38 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
   rows become the owner's and shared settings move to user 0, in one transaction per module. The search index is
   rebuilt from scratch instead (its schema version changed); enrichment results are kept, so nothing is recomputed.
 
+## Live updates
+
+An open page learns that something changed without reloading, through Server-Sent Events. An event names only what
+changed (`items`, `focus`, `notes`, `reviews`, `ask`, `today`, `index`, ...), never the data: the page asks for that
+the usual way, so it can only ever see its own person's data.
+
+```mermaid
+sequenceDiagram
+    participant P as Page (browser)
+    participant S as Server :8765
+    participant H as Hub :8767
+    P->>S: GET /api/v1/events (stays open)
+    S->>H: GET /events, ADMIN_TOKEN + X-User-Id
+    Note over H: a change for that person: an ingested item, a note saved,<br/>a review finished, new Focus items
+    H-->>S: data: {"topic": "items", "origin": ""}
+    S-->>P: data: {"topic": "items", "origin": ""}
+    Note over S: a new search snapshot in use
+    S-->>P: data: {"topic": "index"}
+    P->>S: the shown page's usual GETs (quietly, in place)
+```
+
+- **Hub** (`notesearch/hub/events.py`): each person's open streams. A successful POST, PUT, PATCH or DELETE is
+  announced by the first part of its path; ingesting announces `items` only when something was added or changed;
+  background work (a review's progress, new PR comments, new Focus items) announces through `on_change`. A stream
+  that stops reading keeps at most 50 events.
+- **Server** (`web._events`): one stream per page, carrying the hub's events for that person (reconnecting to the hub
+  when it restarts) and `index` when the indexer publishes a new snapshot. Streams ping every 20 s, and gzip leaves
+  `text/event-stream` alone.
+- **Page:** `X-Client-Id` on its own changes, so it skips their events (it already shows them). It refreshes the shown
+  page only when the event concerns it, and waits while you type, edit, select text or have touched the page in the
+  last 15 s, or while it is hidden. A burst of events makes one refresh.
+
 ## Snapshots
 
 Tantivy readers need to create lock files, so they cannot open an index on a read-only mount. Writers therefore

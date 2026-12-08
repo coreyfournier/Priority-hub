@@ -16,6 +16,7 @@ GET /api/v1/code/search?q=&repo=&path=&language=&limit=
 GET /api/v1/code/file?repo=&path=&start=&end=
 GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher admin (forwarded; see ADMIN_ALLOWED)
 GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
+GET /api/v1/events                            live updates (Server-Sent Events): which part changed, never the data
 
 Errors are {"error": message} with status 400 (bad input), 404 (not found) or 503 (index not ready).
 
@@ -26,7 +27,7 @@ import re
 from pathlib import Path
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -281,6 +282,8 @@ async def _forward(request: Request, url_env: str, allowed: list, what: str):
         return JSONResponse({"error": f"{request.method} {path} is not available here"}, 404)
     headers = {**users.headers(_u(request), token),  # the service trusts X-User-Id only with this token
                "Content-Type": request.headers.get("content-type", "application/json")}
+    if request.headers.get("x-client-id"):  # the page that makes a change (its live updates skip that change)
+        headers["X-Client-Id"] = request.headers["x-client-id"][:64]
     try:
         async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
             resp = await client.request(request.method, f"{url.rstrip('/')}/{path}", content=await request.body(),
@@ -303,6 +306,79 @@ async def _admin(request: Request):
 
 async def _hub(request: Request):
     return await _forward(request, "HUB_URL", HUB_ALLOWED, "hub")
+
+
+INDEX_CHECK_SECONDS = 5
+EVENTS_PING_SECONDS = 20
+
+
+async def _events(request: Request):
+    """Live updates for an open page (Server-Sent Events): the hub's events for this person (what changed, never the
+    data), and "index" when a new search snapshot is in use (Note Station notes added or changed). The page asks for
+    the data itself, the usual way."""
+    import asyncio
+    import json
+    import time
+
+    import httpx
+
+    user = _u(request)
+    url, token = os.environ.get("HUB_URL", "").rstrip("/"), os.environ.get("ADMIN_TOKEN", "")
+    queue: asyncio.Queue = asyncio.Queue(100)
+
+    def offer(data: str):
+        try:
+            queue.put_nowait(data)
+        except asyncio.QueueFull:
+            pass
+
+    async def from_hub():
+        if not url or not token:
+            return
+        wait = 2
+        while True:
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=None), trust_env=False) as client:
+                    async with client.stream("GET", f"{url}/events", headers=users.headers(user, token)) as r:
+                        if r.status_code != 200:
+                            raise RuntimeError(f"hub events: {r.status_code}")
+                        wait = 2
+                        async for line in r.aiter_lines():
+                            if line.startswith("data: ") and '"topic"' in line:
+                                offer(line[6:])
+            except Exception:  # the hub restarting or not reachable: try again, a little later each time
+                pass
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 60)
+
+    async def index_changes():
+        snap = await asyncio.to_thread(core.reader.current)  # (loading a new snapshot reads files)
+        last = snap.id if snap else None  # the snapshot the page was loaded with
+        while True:
+            await asyncio.sleep(INDEX_CHECK_SECONDS)
+            snap = await asyncio.to_thread(core.reader.current)
+            now = snap.id if snap else None
+            if now != last:
+                last = now
+                offer(json.dumps({"topic": "index", "origin": "", "at": round(time.time(), 3)}))
+
+    async def body():
+        tasks = [asyncio.create_task(from_hub()), asyncio.create_task(index_changes())]
+        try:
+            yield "retry: 5000\nevent: hello\ndata: {}\n\n"
+            while True:
+                try:
+                    data = await asyncio.wait_for(queue.get(), EVENTS_PING_SECONDS)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                yield f"data: {data}\n\n"
+        finally:
+            for t in tasks:
+                t.cancel()
+
+    return StreamingResponse(body(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 import mimetypes
@@ -339,6 +415,7 @@ def routes() -> list:
         Route("/repos", _json(_repos)),
         Route("/collector.zip", _collector_zip),
         Route("/admin/{path:path}", _admin, methods=["GET", "PATCH", "POST"]),
+        Route("/events", _events),
         Route("/hub/{path:path}", _hub, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
     ]
     return [Route("/api/v1", _json(_index)),  # without the trailing slash, which the mount below does not match

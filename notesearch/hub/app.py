@@ -25,7 +25,7 @@ import httpx
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from types import SimpleNamespace
@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from .. import config, users
 from ..users import OWNER, scoped_id
 from .code import CodeStore
+from .events import Events, topic_of
 from .notes import NoteError, NoteStore
 from .ask import Ask
 from .priority import Priorities
@@ -254,9 +255,11 @@ def _focus_check(priorities, settings_fn) -> None:
 
 def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: str, ingest_token: str,
               code: CodeStore | None = None, reviews: Reviews | None = None,
-              priorities: Priorities | None = None, ask: Ask | None = None, day=None, for_user=None) -> Starlette:
+              priorities: Priorities | None = None, ask: Ask | None = None, day=None, for_user=None,
+              events: Events | None = None) -> Starlette:
     """for_user(user) gives a person's services (notes, reviews, priorities, ask, day). Without it, the services
-    passed in are the owner's and no one else has any (tests)."""
+    passed in are the owner's and no one else has any (tests). events: where changes are announced to open pages."""
+    events = events or Events()
     code = code or publisher.code
     admin_expected = f"Bearer {admin_token}".encode()
     ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
@@ -390,6 +393,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         result = await run_in_threadpool(db.upsert, connector, items, U(request))
         if result["added"] or result["updated"]:
             publisher.wake.set()
+            events.publish(U(request), "items")
         return JSONResponse({**result, "rejected": rejected})
 
     async def ingest_delete(request: Request):
@@ -402,6 +406,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err("connector and ids are required")
         n = db.delete_items(body["connector"], [str(i) for i in ids], U(request))
         publisher.wake.set()
+        if n:
+            events.publish(U(request), "items")
         return JSONResponse({"deleted": n})
 
     async def ingest_status(request: Request):
@@ -959,8 +965,14 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     async def health(request):
         return JSONResponse({"status": "ok"})
 
+    async def events_stream(request: Request):
+        # what changed, for this person's open page (the server passes it on to the browser)
+        return StreamingResponse(events.stream(U(request)), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
     app = Starlette(routes=[
         Route("/health", health),
+        Route("/events", events_stream, methods=["GET"]),
         Route("/ingest/v1/config", ingest_config),
         Route("/ingest/v1/items", ingest_items, methods=["POST"]),
         Route("/ingest/v1/delete", ingest_delete, methods=["POST"]),
@@ -1057,8 +1069,23 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             if user is None or db.user(user) is None:
                 return await JSONResponse({"error": "no such user"}, 403)(scope, receive, send)
             scope[users.SCOPE_KEY] = user
+            topic = topic_of(scope["method"], scope["path"])
+            if topic:  # a change: tell this person's open pages once it has worked
+                status = []
+
+                async def sent(message):
+                    if message["type"] == "http.response.start":
+                        status.append(message["status"])
+                    await send(message)
+
+                await app(scope, receive, sent)
+                if status and status[0] < 400:
+                    origin = headers.get(b"x-client-id", b"").decode("latin-1")
+                    events.publish(user, topic, origin)
+                return
         await app(scope, receive, send)
 
+    auth.events = events
     return auth
 
 
@@ -1077,7 +1104,8 @@ def main() -> None:
     out = Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))
     db = HubDB(data / "hub.db")
     code = CodeStore(data / "code.db")
-    people = People(db, code, data, cfg, admin_token)
+    events = Events()
+    people = People(db, code, data, cfg, admin_token, events)
     publisher = Publisher(db, None, out, code, notes_for=lambda user: people.get(user).notes)
     people.publisher = publisher
     publisher.notes = people.get(OWNER).notes
@@ -1091,9 +1119,10 @@ def main() -> None:
     threading.Thread(target=focus_watch, args=(people.focus_pairs,), name="focus-watch", daemon=True).start()
     o = people.get(OWNER)
     uvicorn.run(build_app(db, o.notes, publisher, admin_token, ingest_token, code, o.reviews, o.priorities, o.ask, o.day,
-                          for_user=people.get),
+                          for_user=people.get, events=events),
                 host="0.0.0.0",
-                port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning")
+                port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning",
+                timeout_graceful_shutdown=3)  # open live-update streams never end by themselves
 
 
 class People:
@@ -1104,8 +1133,9 @@ class People:
     theirs in Settings (my_names).
     """
 
-    def __init__(self, db: HubDB, code: CodeStore, data: Path, cfg, admin_token: str):
+    def __init__(self, db: HubDB, code: CodeStore, data: Path, cfg, admin_token: str, events: Events | None = None):
         self.db, self.code, self.data, self.cfg, self.admin_token = db, code, data, cfg, admin_token
+        self.events = events or Events()
         self.search_url = os.environ.get("SEARCH_URL", "http://notesearch-mcp:8765")
         self.enricher_url = os.environ.get("ENRICHER_URL", "http://notesearch-enricher:8766")
         self.publisher = None
@@ -1147,5 +1177,7 @@ class People:
                   today=today, owner_names=names, user=user)
         ask.reviews = reviews  # questions about a PR review
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
+        # background changes (a review finishing, new PR comments, new Focus items) reach this person's open pages
+        reviews.on_change = priorities.on_change = lambda topic: self.events.publish(user, topic)
         return SimpleNamespace(user=user, notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
                                settings=settings)

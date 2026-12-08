@@ -657,7 +657,13 @@ details.repo summary > * { min-width: 0; }
 .day-add { color: var(--muted); font-style: italic; text-decoration: none; padding: 4px 0; }
 .day-rec { margin: 6px 0; }
 .day-rec > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
-.day-summary { white-space: pre-wrap; font-size: 13.5px; margin: 6px 0; max-height: 14em; overflow: auto; }
+.day-summary { white-space: pre-wrap; font-size: 13.5px; margin: 6px 0; }
+/* long text shown short (Today): a few lines, faded at the bottom, with Show more */
+.clamp { max-height: calc(var(--clamp-lines, 6) * 1.55em); overflow: hidden; position: relative; }
+.clamp.open { max-height: none; }
+.clamp.over:not(.open)::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2.2em;
+  background: linear-gradient(to bottom, transparent, var(--panel)); pointer-events: none; }
+.clamp-toggle { margin: 0 0 4px; }
 .day-steps { margin: 4px 0 6px 18px; font-size: 13.5px; }
 .day-steps li.mine { font-weight: 600; }
 .day-row { display: flex; gap: 8px; align-items: baseline; padding: 6px 4px 6px 18px; border-bottom: 1px solid var(--line); }

@@ -17,6 +17,8 @@ function labelTableCells(root) {
 }
 new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) labelTableCells(n); })
   .observe(document.documentElement, { childList: true, subtree: true });
+// This page, on changes it makes: its live updates skip those (it has shown them already)
+const CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 const HUB = "/hub";  // the hub's routes, through the server (defined first: used by code that runs at load)
 const listPane = document.getElementById("list-pane");
 const notePane = document.getElementById("note-pane");
@@ -816,7 +818,7 @@ async function viewPeople() {
 // ---------------------------------------------------------------- admin
 
 async function send(method, path, body) {
-  const res = await fetch(`${API}${path}`, { method, headers: { "Content-Type": "application/json", Accept: "application/json" },
+  const res = await fetch(`${API}${path}`, { method, headers: { "Content-Type": "application/json", Accept: "application/json", "X-Client-Id": CLIENT_ID },
     body: body === undefined ? undefined : JSON.stringify(body) });
   let data;
   try { data = await res.json(); } catch { data = {}; }
@@ -1663,7 +1665,7 @@ async function openEditor(main, id) {
     status.textContent = `Uploading ${file.name}…`;
     try {
       const res = await fetch(`${API}${HUB}/notes/${encodeURIComponent(id)}/files?name=${encodeURIComponent(file.name.replace(/[^\w.\- ]+/g, "_") || "pasted.png")}`,
-        { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
+        { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream", "X-Client-Id": CLIENT_ID } });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "upload failed");
       status.textContent = "Uploaded";
@@ -2830,6 +2832,46 @@ setInterval(updateFocusBadge, 120000);
 updateReviewBadge();
 setInterval(updateReviewBadge, 60000);
 
+// ---------------------------------------------------------------- live updates
+// The server says which part changed (Server-Sent Events, only this person's); the page shown asks for it again,
+// quietly, in place. Never while you're typing, editing or have just touched the page: it waits until you've paused.
+
+const LIVE_VIEWS = {  // what changed -> the pages that show it
+  items: ["today", "focus"], focus: ["focus"], notes: ["notes", "today", "focus", "todos"],
+  reviews: ["reviews", "focus"], ask: ["ask"], today: ["today"], index: ["today", "todos", "browse", "people"],
+};
+const LIVE_BADGES = { focus: updateFocusBadge, reviews: updateReviewBadge };
+const LIVE_IDLE_MS = 15000;
+let liveStale = false, liveTimer = null, lastTouch = 0;
+["pointerdown", "keydown", "wheel", "touchstart"].forEach(t => addEventListener(t, () => { lastTouch = Date.now(); }, { passive: true, capture: true }));
+
+function liveBusy() {
+  const a = document.activeElement;
+  if (a && (/INPUT|TEXTAREA|SELECT/.test(a.tagName) || a.isContentEditable)) return true;
+  if (typeof window.onbeforeunload === "function" && window.onbeforeunload()) return true;  // unsaved note
+  if (String(getSelection() || "").trim()) return true;  // selecting text
+  return Date.now() - lastTouch < LIVE_IDLE_MS;
+}
+function liveApply() {
+  clearTimeout(liveTimer); liveTimer = null;
+  if (!liveStale) return;
+  if (document.hidden || liveBusy()) { liveTimer = setTimeout(liveApply, 3000); return; }
+  liveStale = false;
+  refresh();
+}
+function liveEvent(e) {
+  let ev;
+  try { ev = JSON.parse(e.data); } catch { return; }
+  if (!ev.topic || ev.origin === CLIENT_ID) return;
+  LIVE_BADGES[ev.topic]?.();
+  if (!(LIVE_VIEWS[ev.topic] || []).includes(route().view)) return;
+  liveStale = true;
+  clearTimeout(liveTimer); liveTimer = setTimeout(liveApply, 1500);  // a burst of changes: one refresh
+}
+if (window.EventSource) new EventSource(`${API}/events`).onmessage = liveEvent;  // reconnects by itself
+document.addEventListener("visibilitychange", () => { if (!document.hidden && liveStale) liveApply(); });
+addEventListener("hashchange", () => { liveStale = false; });  // a new page loads fresh anyway
+
 // ---------------------------------------------------------------- Focus (priorities)
 
 const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report", ticket: "ADO ticket", my_pr: "your PR" };
@@ -3147,11 +3189,12 @@ function dayEvent(day, e, isToday, editNow, targets) {
   const range = e.type === "event" && start && end && !e.all_day ? `${clock(e.time)}–${clock(end.toTimeString().slice(0, 5))}` : e.all_day ? "All day" : clock(e.time || "");
   const recs = (e.recordings || []).map(rec => h("details", { class: "day-rec", open: !!rec.summary && !e.notes },
     h("summary", null, "🎥 Recorded", rec.summary ? " · summary" : "", rec.transcript_id ? " · transcript" : "", rec.next_steps.length ? ` · ${rec.next_steps.length} next step${rec.next_steps.length === 1 ? "" : "s"}` : ""),
-    rec.summary ? h("div", { class: "day-summary" }, inline(rec.summary.slice(0, 1500))) : null,
-    rec.next_steps.length ? h("ul", { class: "day-steps" }, rec.next_steps.map(s => h("li", { class: (s.mine ? "mine" : "") + (s.note_id ? " clickable" : ""),
+    rec.summary ? clamp(h("div", { class: "day-summary" }, inline(rec.summary)), `summary:${rec.summary_id || e.key}`, 5) : null,
+    rec.next_steps.length ? clamp(h("ul", { class: "day-steps" }, rec.next_steps.map(s => h("li", { class: (s.mine ? "mine" : "") + (s.note_id ? " clickable" : ""),
       title: s.note_id ? "Open the transcript where this was said" : "", onclick: s.note_id ? () => showNote(s.note_id, s.section_id || null, "") : null },
       s.text, s.owner ? h("span", { class: "muted small" }, ` · ${s.mine ? "you" : s.owner}`) : null, s.due ? h("span", { class: "muted small" }, ` · due ${fmtDate(s.due, false)}`) : null,
-      s.quote ? h("div", { class: "day-quote" }, `“${s.quote}”`, s.note_id ? h("span", { class: "muted small" }, " · open the transcript ›") : null) : null))) : null,
+      s.quote ? h("div", { class: "day-quote" }, `“${s.quote}”`, s.note_id ? h("span", { class: "muted small" }, " · open the transcript ›") : null) : null))),
+      `steps:${rec.summary_id || e.key}`, 8) : null,
     h("div", { class: "row" },
       rec.summary_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.summary_id, null, "") }, "Open the summary") : null,
       rec.transcript_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.transcript_id, null, "") }, "Transcript") : null,
@@ -3171,12 +3214,37 @@ function dayEvent(day, e, isToday, editNow, targets) {
     sectionBox(day, e.key, heading, e.notes || "", "Add notes…", editNow));
 }
 
+// Long text shown short: a few lines, faded, with "Show more" (only when it really is longer). What you expand stays
+// expanded when the page refreshes (key: which text this is).
+const expandedText = new Set();
+function clamp(el, key, lines = 6) {
+  const wrap = h("div", { class: "clamp", style: `--clamp-lines:${lines}` }, el);
+  const btn = h("button", { class: "linkish small clamp-toggle", type: "button", onclick: e => {
+    e.stopPropagation();
+    const open = wrap.classList.toggle("open");
+    if (open) expandedText.add(key); else expandedText.delete(key);
+    btn.textContent = open ? "Show less" : "Show more";
+  } }, "Show more");
+  if (expandedText.has(key)) { wrap.classList.add("open"); btn.textContent = "Show less"; }
+  btn.hidden = true;
+  const check = () => {
+    if (wrap.classList.contains("open")) return;
+    const over = el.offsetHeight > wrap.clientHeight + 4;
+    wrap.classList.toggle("over", over);
+    btn.hidden = !over;
+  };
+  if (window.ResizeObserver) { const ro = new ResizeObserver(check); ro.observe(wrap); ro.observe(el); }
+  else btn.hidden = false;
+  return h("div", { class: "clamp-box" }, wrap, btn);
+}
+
 // One section of the day's note: shown as text, edited in place, saved on its own
 function sectionBox(day, key, heading, text, placeholder, editNow) {
   const box = h("div", { class: "day-section" });
   let base = text || "";
   const show = () => box.replaceChildren(base
-    ? h("div", { class: "note-body md-preview day-notes-text", title: "Edit", onclick: edit }, ...renderMarkdown(base, null, null))
+    ? clamp(h("div", { class: "note-body md-preview day-notes-text", title: "Edit", onclick: edit }, ...renderMarkdown(base, null, null)),
+            `notes:${day}:${key}`, 8)
     : h("button", { class: "linkish day-add", type: "button", onclick: edit }, placeholder));
   function edit() {
     const ta = h("textarea", { rows: Math.max(3, base.split("\n").length + 1), placeholder });
