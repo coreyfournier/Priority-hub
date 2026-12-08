@@ -153,6 +153,7 @@ def wait(i):
     raise AssertionError("still running")
 
 
+clock[0] += 60  # written later than the plan above
 script[:] = [{"thought": "write", "tool": "write_document",
               "args": {"title": "Vendor comparison", "content": "## Options\n\n| Vendor | Cost |\n|---|---|\n| North | =1+1 |\n\n<img src=x onerror=alert(1)>",
                        "summary": "Compares two vendors for the payments migration, asked for before Friday's call."}},

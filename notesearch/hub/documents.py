@@ -314,7 +314,7 @@ class Documents:
             rows = self.db.conn.execute(
                 f"SELECT d.id, d.title, d.summary, d.ask_id, d.version, d.created, d.updated, length(v.body) AS size "
                 f"FROM documents d JOIN document_versions v ON v.user_id = d.user_id AND v.doc_id = d.id "
-                f"AND v.version = d.version {where} ORDER BY d.updated DESC LIMIT ? OFFSET ?",
+                f"AND v.version = d.version {where} ORDER BY d.updated DESC, d.created DESC, d.rowid DESC LIMIT ? OFFSET ?",
                 [*args, max(1, min(limit, 200)), max(0, offset)]).fetchall()
         return {"documents": [dict(r) for r in rows], "total": total}
 

@@ -309,7 +309,8 @@ class Ask:
     def modes(self) -> dict:
         """The choices for the Ask page: each mode's default model and limits."""
         return {k: {"model": self.mode(k)["model"], "steps": self.mode(k)["steps"], "transcript": v["transcript"],
-                    "answer": v["answer"]} for k, v in MODES.items()}
+                    "observation": v["observation"], "earlier": v["earlier"], "answer": v["answer"]}
+                for k, v in MODES.items()}
 
     def start(self, question: str, parent_id: str = "", review_id: str = "", scope: str = "",
               mode: str | None = None, model: str | None = None) -> dict:

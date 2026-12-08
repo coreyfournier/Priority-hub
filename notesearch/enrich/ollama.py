@@ -303,6 +303,8 @@ class AnthropicEndpoint(BaseEndpoint):
                                                 "data": base64.standard_b64encode(i).decode()}}
                    for i in images or []]
         content.append({"type": "text", "text": prompt})
+        if self.meter and (reason := self.meter.model_blocked(self.model)):
+            raise OllamaError(reason)
         try:
             response = self.client.beta.messages.create(
                 model=self.model,
@@ -377,6 +379,8 @@ class OpenAICompatEndpoint(BaseEndpoint):
     def generate(self, model, prompt, system, images, max_tokens, context, purpose="", cloud_model="",
                  json_mode=False) -> str:
         use_model = cloud_model or self.model
+        if self.meter and (reason := self.meter.model_blocked(use_model)):
+            raise OllamaError(reason)  # this model only: the endpoint stays in service for others
         content = [{"type": "image_url", "image_url": {
                        "url": f"data:{_image_type(i)};base64,{base64.standard_b64encode(i).decode()}"}}
                    for i in images or []]
@@ -496,6 +500,18 @@ class Meter:
             return f"daily spending limit of ${settings['daily_limit_usd']:.2f} reached"
         if self.edb.spent(day.replace(day=1).isoformat()) >= settings["monthly_limit_usd"]:
             return f"monthly spending limit of ${settings['monthly_limit_usd']:.2f} reached"
+        return None
+
+    def model_blocked(self, model: str) -> str | None:
+        """A reason when this model has its own cap and has reached it (Flash models have none)."""
+        cap = self.edb.model_cap(model)
+        if not cap:
+            return None
+        day = self.today()
+        if self.edb.spent(day.isoformat(), model) >= cap[0]:
+            return f"{model} has reached its own daily limit of ${cap[0]:.2f}; use a Flash model or wait until tomorrow"
+        if self.edb.spent(day.replace(day=1).isoformat(), model) >= cap[1]:
+            return f"{model} has reached its own monthly limit of ${cap[1]:.2f}; use a Flash model"
         return None
 
 

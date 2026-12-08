@@ -1240,29 +1240,50 @@ function endpointsCard(endpoints, cloudList) {
     ...items);
 }
 
+// Prices and caps per model. Flash models share the overall limits only; every other model also has its own daily and
+// monthly cap (its own row, else the default for other models), so one expensive model can't use the whole budget.
+const isFlash = m => /flash/i.test(m || "");
 function pricesCard(cloud, cloudEp, cloudList) {
-  const prices = cloud.settings.prices;
-  const names = [...new Set([...Object.keys(prices), ...(cloudEp ? [cloudEp.model] : [])])].sort();
+  const st = cloud.settings, prices = st.prices, caps = st.model_limits || {}, spent = cloud.by_model || {};
+  const names = [...new Set([...Object.keys(prices), ...Object.keys(caps), ...(cloudEp ? [cloudEp.model] : [])])].sort();
+  const num0 = (v, step) => h("input", { type: "number", min: 0, step, value: v ?? "", style: "width:6em" });
   const inputs = {};
+  const used = m => spent[m] || { today_usd: 0, month_usd: 0 };
   const rows = names.map(m => {
-    const pair = prices[m] || ["", ""];
-    inputs[m] = [h("input", { type: "number", min: 0, step: "0.01", value: pair[0] }), h("input", { type: "number", min: 0, step: "0.01", value: pair[1] })];
-    return h("tr", null, h("td", null, m, prices[m] ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price")),
-      h("td", null, inputs[m][0]), h("td", null, inputs[m][1]));
+    const pair = prices[m] || ["", ""], flash = isFlash(m), cap = caps[m] || null, u = used(m);
+    const eff = flash ? null : cap || st.other_model_limit;
+    inputs[m] = { price: [num0(pair[0], "0.01"), num0(pair[1], "0.01")],
+      cap: flash ? null : [num0(cap ? cap[0] : "", "0.5"), num0(cap ? cap[1] : "", "1")] };
+    if (inputs[m].cap) { inputs[m].cap[0].placeholder = st.other_model_limit[0]; inputs[m].cap[1].placeholder = st.other_model_limit[1]; }
+    const over = eff && (u.today_usd >= eff[0] || u.month_usd >= eff[1]);
+    return h("tr", null,
+      h("td", null, m, prices[m] ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price"),
+        over ? h("span", { class: "badge warn", style: "margin-left:6px" }, "cap reached") : null),
+      h("td", null, inputs[m].price[0]), h("td", null, inputs[m].price[1]),
+      flash ? h("td", { colspan: 2, class: "muted small" }, "Flash: shares the overall limits") : h("td", null, inputs[m].cap[0]),
+      flash ? null : h("td", null, inputs[m].cap[1]),
+      h("td", { class: "n" }, usd(u.today_usd), eff ? h("span", { class: "muted small" }, ` / ${usd(eff[0])}`) : null),
+      h("td", { class: "n" }, usd(u.month_usd), eff ? h("span", { class: "muted small" }, ` / ${usd(eff[1])}`) : null));
   });
+  const other = [num0(st.other_model_limit[0], "0.5"), num0(st.other_model_limit[1], "1")];
+  rows.push(h("tr", null, h("td", null, h("i", null, "Any other non-Flash model")), h("td", { colspan: 2, class: "muted small" }, "unpriced: counted at $2 / $12"),
+    h("td", null, other[0]), h("td", null, other[1]), h("td"), h("td")));
   const addSel = modelSelect("", cloudList.filter(m => !names.includes(m)), "Add a model…");
   const note = h("span", { class: "save-note" });
-  return card("Prices (USD per million tokens)",
-    "Used only to estimate spend and apply the limits. Check Google's pricing page (ai.google.dev/gemini-api/docs/pricing); thinking tokens count as output. A model without a price is counted at $2 / $12, so it reaches the limits early.",
-    h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Input", "Output"].map(t => h("th", null, t)))), h("tbody", null, rows)),
+  return card("Models: prices and caps",
+    "Prices (USD per million tokens) estimate spend; check Google's pricing page (ai.google.dev/gemini-api/docs/pricing); thinking tokens count as output. Flash models share the overall daily and monthly limits above. Every other model also has its own cap per day and month (empty: the default for other models), so it can't use up the whole budget; its spend still counts toward the overall limits.",
+    h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Input", "Output", "Own cap / day", "Own cap / month", "Today", "This month"].map(t => h("th", null, t)))), h("tbody", null, rows)),
     h("div", { class: "row" }, addSel,
       h("button", { class: "btn primary", onclick: async () => {
-        const body = {};
-        for (const [m, pair] of Object.entries(inputs)) if (pair[0].value !== "" && pair[1].value !== "") body[m] = [+pair[0].value, +pair[1].value];
-        if (addSel.value) body[addSel.value] = [0, 0];
-        try { await send("PATCH", "/admin/cloud", { prices: body }); flash(note, "Saved"); viewAdmin(); }
+        const body = { prices: {}, model_limits: {}, other_model_limit: [+other[0].value || 0, +other[1].value || 0] };
+        for (const [m, x] of Object.entries(inputs)) {
+          if (x.price[0].value !== "" && x.price[1].value !== "") body.prices[m] = [+x.price[0].value, +x.price[1].value];
+          if (x.cap) body.model_limits[m] = x.cap[0].value !== "" && x.cap[1].value !== "" ? [+x.cap[0].value, +x.cap[1].value] : null;
+        }
+        if (addSel.value) body.prices[addSel.value] = [0, 0];
+        try { await send("PATCH", "/admin/cloud", body); flash(note, "Saved"); viewAdmin(); }
         catch (err) { flash(note, err.message, false); }
-      } }, "Save prices"), note));
+      } }, "Save prices and caps"), note));
 }
 
 // ---------------------------------------------------------------- notes (beta): the new note store
@@ -3643,8 +3664,19 @@ const ASK_MODES = [["fast", "Fast", "Quick answers: a small model, 4 steps, less
 let askModeInfo = null;
 async function loadAskModes() {
   if (askModeInfo) return askModeInfo;
-  const [r, m] = await Promise.all([api(`${HUB}/ask`, { limit: 1 }).catch(() => ({})), api("/admin/cloud/models").catch(() => ({ models: [] }))]);
-  askModeInfo = { modes: r.modes || {}, models: m.models || [] };
+  // the models offered: each mode's default, then the ones set up in Settings › Spending and prices (not every model
+  // the account can use); any other name can still be typed
+  const [r, c] = await Promise.all([api(`${HUB}/ask`, { limit: 1 }).catch(() => ({})), api("/admin/cloud").catch(() => ({}))]);
+  const st = c.settings || {}, caps = st.model_limits || {};
+  const notes = {};
+  for (const [k, label] of ASK_MODES) { const d = (r.modes || {})[k]; if (d && d.model) notes[d.model] = [...(notes[d.model] || []), `${label} default`]; }
+  for (const m of new Set([...Object.keys(st.prices || {}), ...Object.keys(caps)])) {
+    notes[m] = notes[m] || [];
+    if (caps[m]) notes[m].push(`own cap ${usd(caps[m][0])}/day`);
+  }
+  const first = Object.values(r.modes || {}).map(d => d.model);
+  const models = [...new Set([...first, ...Object.keys(notes).sort()])].filter(Boolean);
+  askModeInfo = { modes: r.modes || {}, models: models.map(m => [m, (notes[m] || []).join(" · ")]) };
   return askModeInfo;
 }
 
@@ -3656,18 +3688,37 @@ function askChoice(current) {
   const buttons = ASK_MODES.map(([k, label, tip]) => h("button", { type: "button", class: "chip" + (k === mode ? " on" : ""), title: tip, "aria-pressed": String(k === mode),
     onclick: () => { mode = k; buttons.forEach((b, i) => { const on = ASK_MODES[i][0] === k; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }); hint(); } }, label));
   const note = h("span", { class: "muted small" });
+  const panel = h("div", { class: "ask-steps-info", hidden: true });
+  const infoBtn = h("button", { type: "button", class: "linkish ask-info-btn", title: "What steps are, and how the modes differ", "aria-expanded": "false",
+    onclick: () => { panel.hidden = !panel.hidden; infoBtn.setAttribute("aria-expanded", String(!panel.hidden)); if (!panel.hidden) fillInfo(); } }, "ⓘ");
+  const pages = chars => { const p = chars / 3000; return p < 1.5 ? "about 1 page" : `about ${Math.round(p)} pages`; };
+  const fillInfo = () => {
+    const modes = (askModeInfo && askModeInfo.modes) || {};
+    panel.replaceChildren(
+      h("p", null, h("b", null, "A step is one look-up. "), "Ask searches your notes, reads a note, checks your to-dos, meetings or code, then decides whether to look again or answer. It stops as soon as it can answer, so the number of steps is a limit, not a target."),
+      h("p", null, "Each step re-reads everything found so far, so a question that uses many steps costs more than one that answers quickly."),
+      h("table", { class: "grid ask-modes-table" },
+        h("thead", null, h("tr", null, ["", "Model", "Steps, at most", "Keeps of each result", "Keeps of the research", "Earlier turns"].map(t => h("th", null, t)))),
+        h("tbody", null, ASK_MODES.map(([k, label]) => { const m = modes[k]; if (!m) return null;
+          return h("tr", { class: k === mode ? "on" : "" }, h("td", null, h("b", null, label)), h("td", null, (k === mode && model.value.trim()) || m.model),
+            h("td", { class: "n" }, String(m.steps)), h("td", null, pages(m.observation)), h("td", null, pages(m.transcript)), h("td", { class: "n" }, String(m.earlier))); }))),
+      h("p", { class: "muted small" }, h("b", null, "Fast"), " for quick look-ups. ", h("b", null, "Balanced"), " for most questions. ",
+        h("b", null, "Deep"), " for questions that span several people, months, or notes and code, and for writing documents: it can look further, read longer notes in full and write longer answers."));
+  };
   const hint = () => {
     const info = askModeInfo && askModeInfo.modes[mode];
     model.placeholder = info ? info.model : "default model";
     note.textContent = info ? `${info.steps} steps` : "";
+    if (!panel.hidden) fillInfo();
   };
+  model.addEventListener("input", () => { if (!panel.hidden) fillInfo(); });
   loadAskModes().then(info => {
-    list.replaceChildren(...[...new Set([...Object.values(info.modes).map(m => m.model), ...info.models])].filter(Boolean).map(m => h("option", { value: m })));
+    list.replaceChildren(...info.models.map(([m, note]) => h("option", { value: m }, note)));
     hint();
   });
   hint();
   const el = h("div", { class: "row ask-choice" }, h("span", { class: "ask-modes", role: "group", "aria-label": "How hard to work" }, buttons),
-    h("label", { class: "inline small" }, "Model ", model, list), note);
+    h("label", { class: "inline small" }, "Model ", model, list), note, infoBtn, panel);
   return { el, value: () => ({ mode, model: model.value.trim() }) };
 }
 

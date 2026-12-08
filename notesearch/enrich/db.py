@@ -33,6 +33,8 @@ NON_FINGERPRINT_SETTINGS = {"enabled", "refetch_days", "timeout_seconds", "max_b
 
 # Cloud spending: estimated USD per million tokens (input, output), edited through the admin API, and the limits that
 # switch the cloud endpoint off for the rest of the day or month when reached. Unknown models use FALLBACK_PRICE.
+# Flash models share those limits only. Every other model also has its own [daily, monthly] cap (model_limits, else
+# other_model_limit), so an expensive model can't use up the whole budget; its spend still counts toward the totals.
 CLOUD_DEFAULTS = {
     "daily_limit_usd": 1.0,
     "monthly_limit_usd": 10.0,
@@ -40,8 +42,22 @@ CLOUD_DEFAULTS = {
         "gemini-3.5-flash-lite": [0.30, 2.50],
         "gemini-3.1-flash-lite": [0.25, 1.50],
         "gemini-2.5-flash-lite": [0.10, 0.40],
+        # Google's Standard price for prompts up to 200k tokens (longer prompts: $4 / $18); gemini-pro-latest is
+        # an alias of 3.1 Pro preview
+        "gemini-3.1-pro-preview": [2.00, 12.00],
+        "gemini-pro-latest": [2.00, 12.00],
     },
+    "model_limits": {
+        "gemini-3.1-pro-preview": [1.00, 4.00],
+        "gemini-pro-latest": [1.00, 4.00],
+    },
+    "other_model_limit": [0.50, 2.00],
 }
+
+
+def is_flash(model: str) -> bool:
+    """Flash models (and Flash-Lite) share the overall limits and have no cap of their own."""
+    return "flash" in (model or "").lower()
 FALLBACK_PRICE = [2.00, 12.00]  # deliberately high, so an unpriced model reaches the limits early
 MAX_ATTEMPTS = 5
 
@@ -153,6 +169,7 @@ class EnrichDB:
         if row:
             stored = json.loads(row[0])
             merged["prices"].update(stored.pop("prices", {}))
+            merged["model_limits"].update(stored.pop("model_limits", {}))
             merged.update(stored)
         return merged
 
@@ -165,6 +182,20 @@ class EnrichDB:
                 v = changes[key]
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
                     raise ValueError(f"{key} must be a number of dollars, 0 or more")
+        for key in ("model_limits", "other_model_limit"):
+            if key not in changes:
+                continue
+            caps = changes[key] if key == "model_limits" else {"other": changes[key]}
+            if not isinstance(caps, dict):
+                raise ValueError("model_limits must map a model name to [daily, monthly] USD")
+            for model, pair in caps.items():
+                if pair is None and key == "model_limits":
+                    continue  # removes a stored cap (the model falls back to other_model_limit)
+                if (not isinstance(pair, list) or len(pair) != 2
+                        or any(isinstance(x, bool) or not isinstance(x, (int, float)) or x < 0 for x in pair)):
+                    raise ValueError(f"the cap for {model} must be [daily, monthly] USD, 0 or more")
+                if is_flash(model) and key == "model_limits":
+                    raise ValueError(f"{model} is a Flash model: Flash models share the overall limits")
         prices = changes.get("prices", {})
         if not isinstance(prices, dict):
             raise ValueError("prices must map a model name to [input, output] USD per million tokens")
@@ -183,8 +214,18 @@ class EnrichDB:
                     stored_prices.pop(model, None)
                 else:
                     stored_prices[model] = [float(pair[0]), float(pair[1])]
-            stored.update({k: float(v) for k, v in changes.items() if k != "prices"})
+            stored_caps = stored.get("model_limits", {})
+            for model, pair in (changes.get("model_limits") or {}).items():
+                if pair is None:
+                    stored_caps.pop(model, None)
+                else:
+                    stored_caps[model] = [float(pair[0]), float(pair[1])]
+            if "other_model_limit" in changes:
+                stored["other_model_limit"] = [float(x) for x in changes["other_model_limit"]]
+            stored.update({k: float(v) for k, v in changes.items()
+                           if k in ("daily_limit_usd", "monthly_limit_usd")})
             stored["prices"] = stored_prices
+            stored["model_limits"] = stored_caps
             self.conn.execute("INSERT INTO config VALUES ('_cloud', ?) ON CONFLICT (name) DO UPDATE SET "
                               "settings = excluded.settings", (json.dumps(stored),))
             self.conn.commit()
@@ -207,10 +248,20 @@ class EnrichDB:
             self.conn.commit()
         return cost
 
-    def spent(self, since_day: str) -> float:
+    def spent(self, since_day: str, model: str | None = None) -> float:
         with self.lock:
+            if model is not None:
+                return self.conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage WHERE day >= ? AND model = ?",
+                                         (since_day, model)).fetchone()[0]
             return self.conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage WHERE day >= ?",
                                      (since_day,)).fetchone()[0]
+
+    def model_cap(self, model: str) -> list[float] | None:
+        """[daily, monthly] USD for a model with its own cap; None for Flash models (they share the overall limits)."""
+        if is_flash(model):
+            return None
+        s = self.cloud_settings()
+        return s["model_limits"].get(model) or s["other_model_limit"]
 
     def usage_rows(self, since_day: str) -> list[dict]:
         with self.lock:

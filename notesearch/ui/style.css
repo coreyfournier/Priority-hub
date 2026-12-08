@@ -765,3 +765,8 @@ details.repo summary > * { min-width: 0; }
 .ask-modes .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .ask-model { min-width: 12em; }
 .ask-how { font-weight: normal; margin-top: 2px; }
+.ask-info-btn { font-size: 1rem; padding: 0 4px; text-decoration: none; }
+.ask-steps-info { flex-basis: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; font-size: .9rem; }
+.ask-steps-info p { margin: 4px 0 8px; }
+.ask-modes-table { margin: 6px 0; }
+.ask-modes-table tr.on td { background: var(--accent-soft); }

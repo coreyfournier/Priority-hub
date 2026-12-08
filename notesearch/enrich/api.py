@@ -203,9 +203,14 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
                                            "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
                 for f in ("requests", "input_tokens", "output_tokens", "cost_usd"):
                     agg[f] += r[f]
-        daily = {}
+        daily, by_model = {}, {}
         for r in rows:
             daily[r["day"]] = daily.get(r["day"], 0.0) + r["cost_usd"]
+            m = by_model.setdefault(r["model"], {"today_usd": 0.0, "month_usd": 0.0})
+            if r["day"] == day.isoformat():
+                m["today_usd"] += r["cost_usd"]
+            if r["day"] >= month:
+                m["month_usd"] += r["cost_usd"]
         meter = worker.ollama.meter
         return JSONResponse({
             "settings": edb.cloud_settings(),
@@ -214,6 +219,7 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             "blocked": meter.blocked() if meter else None,
             "this_month_by_operation": sorted(by_op.values(), key=lambda a: -a["cost_usd"]),
             "daily_usd": [{"day": d, "cost_usd": c} for d, c in sorted(daily.items())],
+            "by_model": by_model,
         })
 
     async def patch_cloud(request: Request):

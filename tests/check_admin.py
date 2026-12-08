@@ -97,6 +97,7 @@ c = TestClient(build_app(edb, Worker(), T, endpoints, "", today))
 r = c.get("/cloud", headers=H).json()
 assert r["spent_today_usd"] > 0 and r["this_month_by_operation"], r
 print("GET /cloud:", round(r["spent_month_usd"], 4), [x["operation"] for x in r["this_month_by_operation"]])
+assert r["by_model"]["gemini-3.5-flash-lite"]["month_usd"] > 0 and "model_limits" in r["settings"], r["by_model"]
 assert c.patch("/cloud", headers=H, json={"daily_limit_usd": -1}).status_code == 400
 assert c.patch("/cloud", headers=H, json={"prices": {"gemini-3.5-flash": [1.5, 9]}}).status_code == 200
 assert edb.price("gemini-3.5-flash") == [1.5, 9.0]
