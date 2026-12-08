@@ -596,6 +596,11 @@ as "next_steps". The step is redone only when the transcript text or the model c
   file). The answer must cite labels; only labels that were given are kept, and the UI turns them into links to the
   exact section or file.
 - **Follow-ups** carry up to the last four questions and answers of the conversation, and their sources.
+- **Scopes:** a question can be about the Focus list (`focus`), the to-dos (`todos`), one Focus chat or email
+  (`msg:<key>`) or one Focus item (`task:<key>`). A scope adds its context to the system prompt. The **💡 Suggest**
+  button on a Focus item starts a `task:` question ("How do I get this done?"). The model researches the item first,
+  then gives the next step, a short plan, what is unclear and, when someone is waiting, a draft reply. The item is
+  source S1. If the item already has a suggestion, the button opens it instead of asking again.
 - **Kept for improvement:** questions, steps, answers, sources, ratings and notes, downloadable as JSON lines from
   `/ask/export`.
 

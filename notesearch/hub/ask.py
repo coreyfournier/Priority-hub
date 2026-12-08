@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS asks (
 """
 # added after the first version (added on start-up when missing)
 ASK_COLUMNS = {"review_id": "TEXT NOT NULL DEFAULT ''",  # a question about a PR review
-               "scope": "TEXT NOT NULL DEFAULT ''",      # or about the Focus list ("focus") or to-dos ("todos")
+               "scope": "TEXT NOT NULL DEFAULT ''",      # or about the Focus list ("focus"), to-dos ("todos"),
+                                                         # a Focus chat or email ("msg:<key>") or item ("task:<key>")
                "documents": "TEXT NOT NULL DEFAULT '[]'",  # documents this question wrote or revised
                "mode": "TEXT NOT NULL DEFAULT ''",          # fast, balanced or deep ('' = balanced)
                "model_choice": "TEXT NOT NULL DEFAULT ''"}  # a model the person picked ('' = the mode's default)
@@ -140,6 +141,15 @@ and by when, what the background is, who is involved, or for a draft reply. Use 
 background (notes, meetings, other chats, work items, code). A draft reply is for the user to send themselves: keep it
 short and in their voice. Cite the message itself as [S1]. The message, with the messages since their last reply
 marked with *:
+%s"""
+TASK_GUIDE = """
+This conversation is about one item in the user's Focus list: something waiting on them. When they ask how to solve it
+or get it done, research it first: read the note or meeting it came from (read_note), search for related notes, meetings,
+chats, emails, work items and PRs, read code when it's technical, and check action_notes for what they've already done.
+Then suggest, grounded in what you found: the one next step they can take now; a short plan (steps, who to involve, what
+to decide); what is unclear or blocking and who could answer it; and, when someone is waiting on a reply, a short draft
+in their voice for them to send themselves. Be concrete and brief. Say what you couldn't find rather than guess. Cite the
+item itself as [S1]. The item:
 %s"""
 REVIEW_GUIDE = """
 This conversation is about the user's code review of a pull request. They may ask whether a finding is right, what
@@ -322,8 +332,8 @@ class Ask:
             raise ValueError(f"mode must be one of {', '.join(MODES)}")
         if model not in (None, "") and not MODEL_NAME.fullmatch(str(model)):
             raise ValueError("model must be a model name")
-        if scope and scope not in SCOPES and not scope.startswith("msg:item:"):
-            raise ValueError(f"scope must be one of {', '.join(SCOPES)}, or msg:<a Focus chat or email>")
+        if scope and scope not in SCOPES and not scope.startswith(("msg:item:", "task:")):
+            raise ValueError(f"scope must be one of {', '.join(SCOPES)}, msg:<a Focus chat or email> or task:<a Focus item>")
         if parent_id:
             parent = self.get(parent_id)  # a follow-up stays on the same review or list, mode and model
             review_id, scope = parent.get("review_id") or review_id, parent.get("scope") or scope
@@ -378,7 +388,7 @@ class Ask:
         s = self.settings_fn()
         run = run or self.mode()
         extra, guide = {"review": (REVIEW_TOOLS, REVIEW_GUIDE), "focus": (FOCUS_TOOLS, FOCUS_GUIDE),
-                        "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE)}.get(kind, ({}, ""))
+                        "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE), "task": ({}, TASK_GUIDE)}.get(kind, ({}, ""))
         tools = {**TOOLS, **extra, **(DOC_TOOLS if self.documents else {})}
         system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
                            run["steps"]) + (DOC_GUIDE if self.documents else "") + \
@@ -421,7 +431,8 @@ class Ask:
         written: list[dict] = []  # documents this question wrote or revised
         try:
             snap = self.reviews.snapshot(a["review_id"]) if a.get("review_id") and self.reviews else None
-            kind = "review" if snap else ("message" if (a.get("scope") or "").startswith("msg:") else a.get("scope") or "")
+            scope = a.get("scope") or ""
+            kind = "review" if snap else "message" if scope.startswith("msg:") else "task" if scope.startswith("task:") else scope
             focus_items: list[dict] = []
             with httpx.Client(timeout=60, trust_env=False) as client:
                 if snap:
@@ -433,6 +444,8 @@ class Ask:
                     brief = self._todos_brief(client)
                 elif kind == "message":
                     brief = self._message_brief(a["scope"][4:], sources)
+                elif kind == "task":
+                    brief = self._task_brief(a["scope"][5:], sources)
                 else:
                     brief = ""
                 n, nudges = 0, 0
@@ -567,12 +580,30 @@ class Ask:
         if not m or not 1 <= int(m.group(1)) <= len(items):
             raise RuntimeError(f"no such item; the list has Q1-Q{len(items)}")
         i = items[int(m.group(1)) - 1]
-        src = {"type": "focus", "title": i["title"][:200], "note_id": i.get("note_id") or "",
-               "section_id": i.get("section_id") or "", "url": i.get("url") or "", "date": i.get("date") or ""}
-        lab = self._label(sources, src)
-        lines = [f"[{lab}] Q{m.group(1)} [{i['band']}] {i['title']}", f"kind: {i['kind']} | {i.get('detail', '')}",
+        lab = self._label(sources, self._item_source(i))
+        return self._item_detail(i, f"[{lab}] Q{m.group(1)}")[:MAX_OBSERVATION], f"read Q{m.group(1)}"
+
+    @staticmethod
+    def _item_source(i: dict) -> dict:
+        return {"type": "focus", "title": i["title"][:200], "note_id": i.get("note_id") or "",
+                "section_id": i.get("section_id") or "", "url": i.get("url") or "", "date": i.get("date") or ""}
+
+    def _task_brief(self, key: str, sources: dict | None = None) -> str:
+        """One Focus item for a suggestion of how to get it done: the item in full, as source S1."""
+        found = [i for show in ("open", "snoozed") for i in self.priorities.list(show)["items"] if i["key"] == key]
+        if not found:
+            raise RuntimeError("this item is no longer in Focus")
+        i = found[0]
+        if sources is not None and "S1" not in sources:
+            sources["S1"] = self._item_source(i)
+        return self._item_detail(i, "[S1]")
+
+    def _item_detail(self, i: dict, head: str) -> str:
+        lines = [f"{head} [{i['band']}] {i['title']}", f"kind: {i['kind']} | {i.get('detail', '')}",
                  f"date: {i.get('date') or '-'}" + (f" | due {i['due']}" if i.get("due") else ""),
                  f"why it's ranked here: {'; '.join(i.get('reasons') or []) or '-'}"]
+        if i.get("url"):
+            lines.append(f"link: {i['url']}")
         if i.get("note_id"):
             lines.append(f"note_id {i['note_id']}" + (f" | section_id {i['section_id']}" if i.get("section_id") else "")
                          + " (read it with read_note)")
@@ -593,7 +624,7 @@ class Ask:
             done = self.priorities.notes(key=i["key"], limit=10)["notes"]
             lines.append("What the user noted doing about it (newest first):\n" + "\n".join(
                 f"  {datetime.fromtimestamp(n['created']).strftime('%Y-%m-%d %H:%M')}: {n['text'][:500]}" for n in done))
-        return "\n".join(lines)[:MAX_OBSERVATION], f"read Q{m.group(1)}"
+        return "\n".join(lines)
 
     def _message_brief(self, key: str, sources: dict | None = None) -> str:
         c = self.priorities.context(key)

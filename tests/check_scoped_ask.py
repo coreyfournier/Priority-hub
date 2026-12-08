@@ -90,4 +90,25 @@ assert "Teams chat: App V2 (2026-12-03)" in sm and "  09:05 You: Looking" in sm 
 assert [x["id"] for x in c.get("/ask", headers=A, params={"scope": "msg:item:c1"}).json()["asks"]] == [m["id"]]
 assert t[-1]["sources"] == {"S1": {"type": "message", "title": "App V2 (2026-12-03)", "url": "https://teams/c1", "date": ""}}, t[-1]["sources"]
 assert c.post("/ask", headers=A, json={"question": "x", "scope": "msg:../etc"}).status_code == 400
+# one Focus item: a suggestion of how to get it done, with the item in the brief as S1
+script[:] = [{"tool": "read_note", "args": {"note_id": "n2"}}, {"answer": "Next step: open the runbook and list what changed [S1]."}]
+k = c.post("/ask", headers=A, json={"question": "How do I get this done?", "scope": "task:todo:x"}).json()
+t = wait(k["id"])
+st = prompts[-1]["system"]
+assert t[-1]["status"] == "done" and t[-1]["scope"] == "task:todo:x", t[-1]
+assert "one item in the user's Focus list" in st and "[S1] [P3] Update the runbook" in st and "note_id n2 | section_id n2/s0" in st, st[-700:]
+assert "focus_item" not in st and "App V2" not in st  # only this item, not the list
+assert t[-1]["sources"]["S1"]["type"] == "focus" and t[-1]["sources"]["S1"]["note_id"] == "n2", t[-1]["sources"]
+assert [x["id"] for x in c.get("/ask", headers=A, params={"scope": "task:todo:x"}).json()["asks"]] == [k["id"]]
+# a chat item: its conversation and link are in the brief
+script[:] = [{"answer": "Reply to Chris with the date [S1]."}]
+k2 = c.post("/ask", headers=A, json={"question": "How do I get this done?", "scope": "task:item:c1"}).json(); wait(k2["id"])
+st = prompts[-1]["system"]
+assert "link: https://teams/c1" in st and "* 09:10 Chris Park: Jordan can you confirm" in st, st[-700:]
+# an item no longer in Focus fails with a clear message
+script[:] = [{"answer": "x"}]
+g = c.post("/ask", headers=A, json={"question": "How?", "scope": "task:todo:gone"}).json(); t = wait(g["id"])
+assert t[-1]["status"] == "failed" and "no longer in Focus" in t[-1]["error"], t[-1]
+script.clear()
+print("task ok")
 print("ALL SCOPED ASK TESTS PASSED")

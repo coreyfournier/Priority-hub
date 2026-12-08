@@ -2621,7 +2621,7 @@ function historyList(params, onOpen) {
   const more = h("div");
   let scope = { ...params }, offset = 0, timer = null;
   const scopeLabel = a => a.review_id ? "about a PR review" : a.scope === "focus" ? "about Focus" : a.scope === "todos" ? "about to-dos"
-    : (a.scope || "").startsWith("msg:") ? "about a message" : "";
+    : (a.scope || "").startsWith("msg:") ? "about a message" : (a.scope || "").startsWith("task:") ? "about a Focus item" : "";
   const load = async append => {
     if (!append) { offset = 0; list.replaceChildren(h("li", { class: "loading" }, "Loading…")); }
     let r;
@@ -2696,10 +2696,18 @@ function askPanel(o) {
         } }, "History")),
       hist);
   };
+  const auto = async () => {
+    convo.replaceChildren(h("div", { class: "loading" }, "Loading…"));
+    try {
+      const r = await api(`${HUB}/ask`, { ...o.history, limit: 1 });
+      if (r.asks.length) return showThread(r.asks[0].id);
+      showThread((await send("POST", `${HUB}/ask`, { question: o.auto, ...o.extra })).id);
+    } catch (err) { convo.replaceChildren(h("div", { class: "error" }, err.message)); }
+  };
   const box = h("details", { class: "enrich ask-review", open: !!o.open,
     ontoggle: e => { if (e.target.open && !convo.childElementCount) drawStart(); } },
     h("summary", null, h("b", null, o.title), h("span", { class: "muted small" }, ` · ${o.note}; uses the Ask model`)), convo);
-  if (o.open) drawStart();
+  if (o.open) (o.auto ? auto : drawStart)();
   return h("div", { class: "review-ask" }, box);
 }
 
@@ -3049,8 +3057,9 @@ function prioRow(it, idx, items, show) {
         h("button", { class: "btn small", title: it.pinned ? "Unpin" : "Pin to the top", onclick: () => setPrio(it, { pinned: !it.pinned }) }, it.pinned ? "Unpin" : "Pin"),
         snooze,
         notesToggle(it),
+        suggestBtn(it),
         h("button", { class: "btn small primary", title: "Done: remove from Focus", onclick: () => setPrio(it, { done: true }) }, "Done")]
-        : [notesToggle(it), h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")]));
+        : [notesToggle(it), suggestBtn(it), h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")]));
   row.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", it.key); row.classList.add("dragging"); });
   row.addEventListener("dragend", () => row.classList.remove("dragging"));
   row.addEventListener("dragover", e => { e.preventDefault(); row.classList.add("drop-target"); });
@@ -3062,6 +3071,35 @@ function prioRow(it, idx, items, show) {
     if (from >= 0 && from !== idx) move(items[from], items, idx);
   });
   return row;
+}
+
+// Suggest how to get a Focus item done: Ask researches the item (its note, related chats, work items, code) and proposes
+// the next step and a plan. Opens the item's last suggestion if there is one; "New question" asks again.
+const SUGGEST_Q = "How do I get this done? Suggest the next step and a short plan.";
+const suggestBtn = it => h("button", { class: "btn small", title: "Suggest how to get this done (Ask researches it)",
+  onclick: e => { e.stopPropagation(); showSuggest(it); } }, "💡 Suggest");
+
+function showSuggest(it) {
+  document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
+  document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`)?.classList.add("selected");
+  openPeek();
+  notePane.hidden = false;
+  layout.classList.add("reading");
+  const scope = `task:${it.key}`;
+  notePane.replaceChildren(
+    h("div", { class: "note-tools" },
+      h("button", { class: "btn small", type: "button", onclick: closeNote, title: "Close (Esc)" }, "✕ Close"),
+      h("button", { class: "btn small", onclick: () => openFocusItem(it) }, "Open the item"),
+      h("button", { class: "btn small", onclick: () => { closeNote(); setPrio(it, { done: true }); } }, "Done")),
+    h("header", { class: "note-head" }, h("h1", null, inline(it.title)),
+      h("div", { class: "note-meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), h("span", null, it.detail),
+        it.due ? h("span", null, `due ${fmtDate(it.due, false)}`) : null, h("span", { class: "badge" }, it.band)),
+      it.reasons && it.reasons.length ? h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))) : null),
+    askPanel({ title: "Suggestion", open: true, auto: SUGGEST_Q, extra: { scope }, history: { scope },
+      note: "researches the item, its notes, chats, work items and code",
+      placeholder: "e.g. \"Who should I involve?\"",
+      examples: [SUGGEST_Q, "Draft a short reply or update I could send.", "Break this into steps I can do today."] }));
+  notePane.scrollTop = 0;
 }
 
 // A chat or email from Focus: show the conversation, why it's here and what's asked, before opening it in Teams/Outlook
