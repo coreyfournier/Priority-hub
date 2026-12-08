@@ -194,7 +194,9 @@ function sensitiveOf(ids) {
 const hubNoteDocId = id => `${SENS_PREFIX}hub:${id}`;
 
 // content, blurred with a "show" button when any of ids is sensitive and not shown yet (inline: for a title in a line)
-function veil(content, ids, inlineVeil = false) {
+// quiet: blurred with no button of its own, for the names around an item (sender, people, reasons); the item's
+// one "show" shows them too
+function veil(content, ids, inlineVeil = false, quiet = false) {
   const hit = sensitiveOf(ids);
   if (!hit || sensShown.has(hit.id)) {
     if (!Array.isArray(content)) return content;
@@ -205,6 +207,7 @@ function veil(content, ids, inlineVeil = false) {
   const tag = inlineVeil ? "span" : "div";
   const inner = h(tag, { class: "veil-content", inert: true, "aria-hidden": "true" }, content);
   const label = SENS_LABEL[hit.info.category] || "May be sensitive";
+  if (quiet) return h(tag, { class: "veil quiet" + (inlineVeil ? " inline" : ""), "data-sens": hit.id }, inner);
   return h(tag, { class: "veil" + (inlineVeil ? " inline" : ""), "data-sens": hit.id }, inner,
     h("button", { class: "veil-btn", type: "button", title: "Hidden because it may be sensitive. Click to show it.",
       onclick: e => { e.preventDefault(); e.stopPropagation(); showSensitive(hit.id); } }, "🔒 ", label, inlineVeil ? "" : " · show"));
@@ -222,6 +225,23 @@ function sensBar(id, redraw) {
   bar.redraw = redraw;
   return bar;
 }
+// Why it was flagged: the model's few words can say a lot ("criticism of staff performance"), so they show only
+// while you hold them open, and close again on their own after 15 s
+function whyBtn(reason) {
+  const out = h("span", { class: "sens-why" });
+  const closed = () => out.replaceChildren(h("button", { class: "linkish small", type: "button", title: "Show why it was flagged",
+    onclick: e => { e.stopPropagation(); open(); } }, "Why?"));
+  let timer = null;
+  const open = () => {
+    out.replaceChildren(h("span", { class: "muted" }, reason), " ",
+      h("button", { class: "linkish small", type: "button", onclick: e => { e.stopPropagation(); clearTimeout(timer); closed(); } }, "Hide why"));
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (document.body.contains(out)) closed(); }, 15000);
+  };
+  closed();
+  return out;
+}
+
 function sensBarOf(id, redraw) {
   const info = sensInfo(id);
   const local = SENS_LOCAL.get(id);
@@ -237,7 +257,7 @@ function sensBarOf(id, redraw) {
   const btn = (label, m, title) => h("button", { class: "linkish small", type: "button", title, onclick: () => mark(m) }, label);
   if (info && info.by === "you") return h("div", { class: "sens-bar" }, "🔒 You marked this sensitive · ", btn("Undo", "auto", "Let the automatic check decide again"));
   if (info) return h("div", { class: "sens-bar" }, `🔒 May be sensitive: ${SENS_LABEL[info.category] || info.category}`,
-    sensShown.has(id) && info.reason ? h("span", { class: "muted" }, ` (${info.reason})`) : null, " · ",
+    info.reason ? [" · ", whyBtn(info.reason)] : null, " · ",
     btn("Not sensitive", "clear", "Never blur this one"),
     sensShown.has(id) ? [" · ", h("button", { class: "linkish small", type: "button", title: "Blur it again",
       onclick: () => { sensShown.delete(id); redraw(); } }, "Hide")] : null);
@@ -524,7 +544,7 @@ async function showNote(noteId, sectionId, query) {
     n.todo ? h("div", { class: "note-meta" }, h("span", { class: "badge " + (n.todo.done ? "" : "warn") }, n.todo.done ? "done" : "open"),
       n.todo.due ? h("span", null, `Due ${fmtDate(n.todo.due)}`) : null,
       n.todo.linked_note ? h("a", { href: "#", onclick: e => { e.preventDefault(); openNote(n.todo.linked_note.note_id); } }, `For: ${n.todo.linked_note.title}`) : null) : null,
-    n.people.length ? h("div", { class: "note-people" }, n.people.map(p => personChip(p))) : null,
+    n.people.length ? veil(h("div", { class: "note-people" }, n.people.map(p => personChip(p))), noteId, false, true) : null,
     sensBar(noteId, () => showNote(noteId, sectionId, query)),
   );
   if (n.encrypted) {
@@ -3096,7 +3116,7 @@ async function viewFocus(params) {
   if (show === "open" && items.length) {
     const top = items[0];
     parts.push(h("div", { class: "next-up clickable", title: "Open where it came from", onclick: () => openFocusItem(top) }, h("div", { class: "muted small" }, "Next up"),
-      h("div", { class: "next-title" }, veil(top.title, itemDocs(top), true)), h("div", { class: "muted small" }, `${KIND_LABEL[top.kind] || top.kind} · ${top.detail}`)));
+      h("div", { class: "next-title" }, veil(top.title, itemDocs(top), true)), h("div", { class: "muted small" }, `${KIND_LABEL[top.kind] || top.kind} · `, veil(top.detail, itemDocs(top), true, true))));
   }
   if (!items.length) parts.push(h("div", { class: "empty" }, show === "open" ? (data.total ? "Nothing matches these filters." : "Nothing waiting on you. 🎉") : `Nothing ${show}.`));
   if (show === "done") {
@@ -3163,10 +3183,10 @@ function prioRow(it, idx, items, show) {
     h("span", { class: "grip", title: "Drag to reorder" }, "⋮⋮"),
     h("div", { class: "prio-main", onclick: open },
       h("div", { class: "prio-title" }, it.pinned ? "📌 " : "", it.isNew ? h("span", { class: "badge new-item", title: "New since you last looked" }, "New") : null, it.isNew ? " " : "", tagged ? h("span", { class: "badge tag-you", title: `${it.extra.tagged_by} tagged you` }, "@ you") : null, tagged ? " " : "", veil(inline(it.title), itemDocs(it), true)),
-      h("div", { class: "meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), h("span", null, it.detail),
+      h("div", { class: "meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), veil(h("span", null, it.detail), itemDocs(it), true, true),
         it.due ? h("span", { class: "badge " + (it.due <= isoDay(new Date()) ? "sev-blocker" : "sev-major") }, `due ${fmtDate(it.due, false)}`) : h("span", null, fmtDate(it.date, false)),
         it.manual ? h("span", { class: "muted small" }, "set by you") : null),
-      it.reasons.length ? h("div", { class: "reasons" }, it.reasons.map(r => h("span", { class: "chip static" }, r))) : null,
+      it.reasons.length ? veil(h("div", { class: "reasons" }, it.reasons.map(r => h("span", { class: "chip static" }, r))), itemDocs(it), false, true) : null,
       it.notes ? veil(notesLine(it), itemDocs(it)) : null),
     h("div", { class: "prio-actions" },
       show === "open" ? [
@@ -3211,9 +3231,9 @@ function showSuggest(it) {
       h("button", { class: "btn small", onclick: () => openFocusItem(it) }, "Open the item"),
       h("button", { class: "btn small", onclick: () => { closeNote(); setPrio(it, { done: true }); } }, "Done")),
     h("header", { class: "note-head" }, h("h1", null, veil(inline(it.title), itemDocs(it), true)),
-      h("div", { class: "note-meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), h("span", null, it.detail),
+      h("div", { class: "note-meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), veil(h("span", null, it.detail), itemDocs(it), true, true),
         it.due ? h("span", null, `due ${fmtDate(it.due, false)}`) : null, h("span", { class: "badge" }, it.band)),
-      it.reasons && it.reasons.length ? h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))) : null),
+      it.reasons && it.reasons.length ? veil(h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))), itemDocs(it), false, true) : null),
     askPanel({ title: "Suggestion", open: true, auto: SUGGEST_Q, extra: { scope }, history: { scope },
       note: "researches the item, its notes, chats, work items and code",
       placeholder: "e.g. \"Who should I involve?\"",
@@ -3263,9 +3283,9 @@ async function showFocusContext(it) {
       c.url ? h("a", { class: "btn small primary", href: c.url, target: "_blank", rel: "noopener noreferrer" }, `Open in ${app} ↗`) : null,
       h("button", { class: "btn small", onclick: () => { closeNote(); setPrio(it, { done: true }); } }, "Done")),
     h("header", { class: "note-head" }, h("h1", null, veil(c.title || "(untitled)", itemDocs(it), true)),
-      h("div", { class: "note-meta" }, h("span", null, it.detail), h("span", null, c.container || ""),
+      h("div", { class: "note-meta" }, veil(h("span", null, it.detail), itemDocs(it), true, true), h("span", null, c.container || ""),
         h("span", null, fmtDateTime(c.occurred)), h("span", { class: "badge" }, it.band)),
-      it.reasons && it.reasons.length ? h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))) : null,
+      it.reasons && it.reasons.length ? veil(h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))), itemDocs(it), false, true) : null,
       it.extra && it.extra.item_id ? sensBar(it.extra.item_id, () => showFocusContext(it)) : null),
     veil([summary, report, ...body], itemDocs(it)),
     h("div", { class: "fx-notes" }, h("div", { class: "panel-title" }, "What I did"), notesPanel(it, { inPreview: true })),
@@ -3566,7 +3586,7 @@ function dayRow(e, day, targets, linkedTo) {
     h("span", { class: "day-icon", title: DAY_KIND[e.type] || e.type }, DAY_ICON[e.type] || "•"),
     h("span", { class: "grow day-row-text" }, veil(h("span", null, e.title), e.item_id, true),
       e.type === "chat" && e.until && e.until !== e.time ? h("span", { class: "muted small" }, ` · until ${clock(e.until)}`) : null,
-      e.detail ? h("span", { class: "muted small" }, ` · ${e.detail}`) : null),
+      e.detail ? veil(h("span", { class: "muted small" }, ` · ${e.detail}`), e.item_id, true, true) : null),
     e.item_id && day && linkedTo ? h("button", { class: "btn small", type: "button", title: "Unlink from this meeting",
       onclick: ev => { ev.stopPropagation(); linkItem(day, e.item_id, ""); } }, "Unlink") : null,
     e.item_id && day && !linkedTo && (targets || []).length ? linkPicker(day, e.item_id, targets, null, { label: "Link…" }) : null);

@@ -797,3 +797,5 @@ details.repo summary > * { min-width: 0; }
 .veil.inline > .veil-content { display: inline-block; max-width: 14em; overflow: hidden; white-space: nowrap; vertical-align: bottom; }
 .veil.inline > .veil-btn { position: static; transform: none; margin-left: 4px; padding: 0 8px; vertical-align: middle; box-shadow: none; }
 .sens-bar { margin-top: 6px; font-size: 12.5px; }
+.veil.quiet { min-height: 0; }
+.veil.inline.quiet > .veil-content { max-width: 10em; }
