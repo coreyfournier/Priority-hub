@@ -33,6 +33,11 @@ MAX_DIFF_CHARS = 120_000
 MAX_CONTEXT_CHARS = 45_000
 MAX_CODE_CONTEXT_CHARS = 20_000
 MAX_DISCUSSION_CHARS = 12_000   # the newest comments are kept when a PR's discussion is longer
+MAX_RULE_CHARS = 8_000          # a rule's own text: what to check
+MAX_REFERENCE_CHARS = 120_000   # documents a rule carries (from an imported skill): standards, reference designs
+MAX_REFERENCES_IN_PROMPT = 150_000  # all the references one review includes
+MAX_SKILL_BYTES = 2_000_000     # an uploaded skill (.zip or .md)
+MAX_COMMENT_CHARS = 3_000       # one person's comment in the discussion: a long one can't push the others out
 MAX_CONVENTIONS_CHARS = 16_000  # the repository's own instructions (CLAUDE.md, AGENTS.md, ...)
 CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md")  # also looked for in the folders of the changed files
 ROOT_CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md")
@@ -99,6 +104,8 @@ CREATE TABLE IF NOT EXISTS review_threads (
 );
 """
 # columns added to reviews after the first version (added on start-up when missing)
+RULE_COLUMNS = {"reference": "TEXT NOT NULL DEFAULT ''",  # documents the rule cites (an imported skill's references)
+                "source": "TEXT NOT NULL DEFAULT ''"}     # where it came from, e.g. skill:my-review.zip 2026-12-07
 REVIEW_COLUMNS = {"watch": "INTEGER NOT NULL DEFAULT 0", "last_checked": "REAL", "pr_state": "TEXT NOT NULL DEFAULT ''",
                   "context_text": "TEXT NOT NULL DEFAULT '[]'", "models": "TEXT NOT NULL DEFAULT '{}'",
                   "me": "TEXT NOT NULL DEFAULT '{}'"}
@@ -321,13 +328,17 @@ class GitHub:
                 break
         dated, threads = [], {}
         for c in self._get(client, f"{base}/issues/{ref['number']}/comments", per_page=100):
-            dated.append((c.get("created_at", ""), f"{c['user']['login']} (conversation): {c.get('body') or ''}"))
+            if is_bot(c.get("user")):
+                dated.append((c.get("created_at", ""), f"{c['user']['login']} (conversation): {bot_line(c.get('body'))}"))
+                continue
+            dated.append((c.get("created_at", ""), f"{c['user']['login']} (conversation): {comment_text(c.get('body'))}"))
             threads[f"ic:{c['id']}"] = {"thread": f"ic:{c['id']}", "author": c["user"]["login"], "path": None,
                                         "line": None, "status": "", "text": c.get("body") or "", "url": c.get("html_url", "")}
         for c in self._get(client, f"{base}/pulls/{ref['number']}/comments", per_page=100):
             where = f"{c.get('path')}:{c.get('line') or c.get('original_line') or ''}"
             thread = f"reply in thread {c['in_reply_to_id']}" if c.get("in_reply_to_id") else f"thread {c['id']}"
-            dated.append((c.get("created_at", ""), f"{c['user']['login']} on {where} ({thread}): {c.get('body') or ''}"))
+            body = bot_line(c.get("body")) if is_bot(c.get("user")) else comment_text(c.get("body"))
+            dated.append((c.get("created_at", ""), f"{c['user']['login']} on {where} ({thread}): {body}"))
             key = str(c.get("in_reply_to_id") or c["id"])
             if key in threads:
                 threads[key]["text"] += f"\n{c['user']['login']}: {c.get('body') or ''}"
@@ -346,7 +357,8 @@ class GitHub:
             verdict = {"APPROVED": "approved", "CHANGES_REQUESTED": "requested changes",
                        "DISMISSED": "review dismissed", "COMMENTED": "commented"}.get(state, state.lower())
             dated.append((rv_.get("submitted_at", ""), f"{(rv_.get('user') or {}).get('login', '')} {verdict}"
-                                                       + (f": {rv_['body']}" if (rv_.get("body") or "").strip() else "")))
+                                                       + (f": {comment_text(rv_['body'])}" if (rv_.get("body") or "").strip()
+                                                          else "")))
         discussion = [f"[{when[:10]}] {text}" for when, text in sorted(dated)]
         return {
             "title": pr.get("title", ""), "description": pr.get("body") or "", "author": pr["user"]["login"],
@@ -403,7 +415,18 @@ class GitHub:
             if len(batch) < 100:
                 break
         issue_comments = self._get(client, f"{base}/issues/{ref['number']}/comments", **params)
+        try:
+            reviews = self._get(client, f"{base}/pulls/{ref['number']}/reviews", per_page=100)
+        except ReviewError:
+            reviews = []
         out = []
+        for rv_ in reviews:
+            if rv_.get("state") == "PENDING" or not (rv_.get("body") or "").strip():
+                continue
+            out.append({"id": f"rv:{rv_['id']}", "raw_id": rv_["id"], "kind": "review_body",
+                        "author": (rv_.get("user") or {}).get("login", ""),
+                        "author_id": str((rv_.get("user") or {}).get("id")), "body": rv_.get("body") or "",
+                        "url": rv_.get("html_url", ""), "created": rv_.get("submitted_at", ""), "in_reply_to": None})
         for c in review_comments:
             out.append({"id": f"rc:{c['id']}", "raw_id": c["id"], "kind": "review_comment",
                         "author": c["user"]["login"], "author_id": str(c["user"].get("id")), "body": c.get("body") or "",
@@ -411,6 +434,8 @@ class GitHub:
                         "in_reply_to": c.get("in_reply_to_id"), "path": c.get("path"), "line": c.get("line"),
                         "thread_key": str(c.get("in_reply_to_id") or c["id"])})
         for c in issue_comments:
+            if is_bot(c.get("user")):
+                continue  # CI plans and reports: not news
             out.append({"id": f"ic:{c['id']}", "raw_id": c["id"], "kind": "issue_comment",
                         "author": c["user"]["login"], "author_id": str(c["user"].get("id")), "body": c.get("body") or "",
                         "url": c.get("html_url", ""), "created": c.get("created_at", ""), "in_reply_to": None})
@@ -431,6 +456,50 @@ class GitHub:
                  "title": it.get("title", ""), "url": url, "author": (it.get("user") or {}).get("login", ""),
                  "created": it.get("created_at", ""), "draft": bool(it.get("draft")), "required": None}
                 for url, it in found.items()]
+
+    def my_prs(self, client, orgs: list[str], limit: int = 25) -> list[dict]:
+        """Your open pull requests with their reviews, comments since your last reply, checks and conflicts."""
+        me = self.me(client)
+        ids = {me["login"], str(me["id"])}
+        is_me = lambda who: who in ids
+        found = {}
+        base_q = "is:pr is:open author:@me archived:false"
+        for query in ([f"{base_q} org:{o}" for o in orgs] if orgs else [base_q]):
+            for it in self._get(client, "/search/issues", q=query, per_page=50, sort="updated",
+                                order="desc").get("items", []):
+                found[it["html_url"]] = it
+        out = []
+        for url, it in list(found.items())[:limit]:
+            repo = it["repository_url"].split("/repos/", 1)[-1]
+            base = f"/repos/{repo}"
+            n = it["number"]
+            pr = self._get(client, f"{base}/pulls/{n}")
+            states = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes", "DISMISSED": "dismissed"}
+            reviews = self._get(client, f"{base}/pulls/{n}/reviews", per_page=100)
+            votes = [{"who": (r.get("user") or {}).get("login", ""), "state": states[r["state"]], "at": r.get("submitted_at", "")}
+                     for r in reviews if r.get("state") in states and not is_bot(r.get("user"))]
+            comments = []
+            for c in (self._get(client, f"{base}/issues/{n}/comments", per_page=100)
+                      + self._get(client, f"{base}/pulls/{n}/comments", per_page=100)):
+                if not is_bot(c.get("user")):
+                    comments.append({"who": c["user"]["login"], "at": c.get("created_at", ""), "body": c.get("body") or "",
+                                     "url": c.get("html_url", "")})
+            for r in reviews:  # a review's summary is a comment too
+                if (r.get("body") or "").strip() and r.get("state") != "PENDING" and not is_bot(r.get("user")):
+                    comments.append({"who": (r.get("user") or {}).get("login", ""), "at": r.get("submitted_at", ""),
+                                     "body": r["body"], "url": r.get("html_url", "")})
+            checks = None
+            try:
+                runs = self._get(client, f"{base}/commits/{pr['head']['sha']}/check-runs", per_page=100).get("check_runs", [])
+                checks = {"failed": [r["name"] for r in runs if r.get("conclusion") in ("failure", "timed_out", "action_required")],
+                          "pending": sum(1 for r in runs if r.get("status") != "completed"), "total": len(runs)}
+            except (ReviewError, KeyError):
+                pass  # the token may not read checks
+            waiting = {u.get("login", "") for u in pr.get("requested_reviewers") or []}
+            out.append(pr_status({"host": "github", "repo": repo, "number": n, "title": pr.get("title", ""), "url": url,
+                                  "created": pr.get("created_at", ""), "draft": bool(pr.get("draft"))},
+                                 votes, comments, is_me, checks, pr.get("mergeable_state") == "dirty", waiting))
+        return out
 
     def open_for_me(self, client, ref) -> dict | None:
         """The PR if it's open, you didn't open it, and you haven't reviewed it yet; otherwise None."""
@@ -524,7 +593,7 @@ class AzureDevOps:
                     dated.append((c.get("publishedDate", ""),
                                   f"{(c.get('author') or {}).get('displayName', '')}"
                                   f"{' on ' + where + (':' + str(line) if line else '') if where else ''}"
-                                  f" (thread {t['id']}, {status}): {c.get('content') or ''}"))
+                                  f" (thread {t['id']}, {status}): {comment_text(c.get('content'))}"))
         for v in pr.get("reviewers") or []:
             vote = {10: "approved", 5: "approved with suggestions", -5: "is waiting for the author",
                     -10: "rejected"}.get(v.get("vote", 0))
@@ -643,6 +712,41 @@ class AzureDevOps:
                         "required": bool(mine.get("isRequired"))})
         return out
 
+    def my_prs(self, client, limit: int = 25) -> list[dict]:
+        """Your active pull requests with reviewer votes, comments since your last reply and merge conflicts."""
+        if not self.org_url:
+            raise ReviewError("the azure_devops connector has no org_url")
+        me = self.me(client)
+        is_me = lambda who: who in {me["id"], me["name"]}
+        r = self._get(client, f"{self.org_url}/_apis/git/pullrequests", **{
+            "searchCriteria.creatorId": me["id"], "searchCriteria.status": "active", "$top": "100"})
+        out = []
+        for pr in r.get("value", [])[:limit]:
+            repo = pr.get("repository") or {}
+            project = (repo.get("project") or {}).get("name", "")
+            ref = {"org": "", "project": project, "repo": repo.get("name", "")}
+            url = (f"{self.org_url}/{urllib.parse.quote(project)}/_git/{urllib.parse.quote(repo.get('name', ''))}"
+                   f"/pullrequest/{pr['pullRequestId']}")
+            states = {10: "approved", 5: "approved", -5: "waiting", -10: "rejected"}
+            votes = [{"who": v.get("displayName", ""), "state": states[v["vote"]], "at": ""}
+                     for v in pr.get("reviewers") or [] if v.get("vote") in states and not v.get("isContainer")]
+            comments = []
+            threads = self._get(client, f"{self._base(ref)}/pullRequests/{pr['pullRequestId']}/threads").get("value", [])
+            for t in threads:
+                for c in t.get("comments", []):
+                    if c.get("commentType") not in ("text", 1) or c.get("isDeleted"):
+                        continue
+                    a = c.get("author") or {}
+                    if "build service" in (a.get("displayName") or "").lower():
+                        continue
+                    comments.append({"who": a.get("id") if a.get("id") == me["id"] else a.get("displayName", ""),
+                                     "at": c.get("publishedDate", ""), "body": c.get("content") or "", "url": url})
+            out.append(pr_status({"host": "ado", "repo": f"{project}/{repo.get('name', '')}", "number": pr["pullRequestId"],
+                                  "title": pr.get("title", ""), "url": url, "created": pr.get("creationDate", ""),
+                                  "draft": bool(pr.get("isDraft"))},
+                                 votes, comments, is_me, None, pr.get("mergeStatus") == "conflicts"))
+        return out
+
     def open_for_me(self, client, ref) -> dict | None:
         """The PR if it's active, you didn't create it, and you haven't voted or declined; otherwise None."""
         me = self.me(client)["id"]
@@ -672,6 +776,69 @@ class AzureDevOps:
         if r.status_code >= 400:
             raise ReviewError(f"Azure DevOps refused the reply ({r.status_code}): {r.text[:300]}")
         return {"id": r.json().get("id"), "url": ""}
+
+
+def is_bot(user: dict | None) -> bool:
+    """A bot or app account (CI plans, cost reports, coverage): its comments are output, not discussion."""
+    user = user or {}
+    login = str(user.get("login") or user.get("displayName") or "")
+    return user.get("type") == "Bot" or login.endswith("[bot]")
+
+
+def bot_line(body: str) -> str:
+    """One line standing in for a bot's comment: its first heading or line of text, and its size."""
+    title = ""
+    for line in (body or "").splitlines():
+        t = re.sub(r"<[^>]+>|\[//\]: <>.*|[#*_`|]", " ", line)
+        t = re.sub(r"\s+", " ", t).strip(" -:")
+        if len(t) > 3:
+            title = t[:100]
+            break
+    return f"(bot output: {title or 'no text'}; {len(body or '') // 1000 or 1} KB, not shown)"
+
+
+def comment_text(body: str) -> str:
+    body = body or ""
+    return body if len(body) <= MAX_COMMENT_CHARS else body[:MAX_COMMENT_CHARS] + " … (cut)"
+
+
+def pr_status(pr: dict, votes: list[dict], comments: list[dict], is_me, checks: dict | None, conflicts: bool,
+              waiting_on: set[str] = frozenset()) -> dict:
+    """What one of your open PRs needs from you. votes: [{who, state (approved, changes, rejected, waiting), at}];
+    comments: [{who, at, body, url}] from people (bots left out); waiting_on: reviewers asked to look again.
+    Adds votes (latest per reviewer), new (comments since your last one), needs ([{text, weight}]), marker (changes
+    when something new needs you, so a new Focus item appears after you've marked the last one done)."""
+    comments = sorted(comments, key=lambda c: c.get("at") or "")
+    latest = {}
+    for v in sorted(votes, key=lambda v: v.get("at") or ""):
+        if v["who"] and not is_me(v["who"]):
+            latest[v["who"]] = v
+    mine = [c["at"] for c in comments if is_me(c["who"]) and c.get("at")]
+    last_mine = max(mine) if mine else ""
+    new = [c for c in comments if not is_me(c["who"]) and (c.get("at") or "") > last_mine]
+    needs = []
+    asked = [w for w, v in latest.items() if v["state"] in ("changes", "rejected", "waiting") and w not in waiting_on]
+    if asked:
+        needs.append({"text": f"{', '.join(asked[:2])} requested changes", "weight": 20})
+    if new:
+        who = list(dict.fromkeys(c["who"] for c in new))
+        needs.append({"text": f"{len(new)} new comment{'s' if len(new) != 1 else ''} from {', '.join(who[:2])} since your "
+                              f"last reply" if last_mine else f"{len(new)} comment{'s' if len(new) != 1 else ''} from "
+                              f"{', '.join(who[:2])}", "weight": 15})
+    if checks and checks.get("failed"):
+        needs.append({"text": f"checks failing: {', '.join(checks['failed'][:2])}", "weight": 12})
+    if conflicts:
+        needs.append({"text": "merge conflicts", "weight": 10})
+    approved = [w for w, v in latest.items() if v["state"] == "approved"]
+    if approved and not asked and not conflicts and not (checks and checks.get("failed")) and not pr.get("draft"):
+        needs.append({"text": f"approved by {', '.join(approved[:2])}: ready to merge", "weight": 8})
+    marker = "|".join([",".join(sorted(asked)), new[-1]["at"] if new else "", ",".join((checks or {}).get("failed", [])),
+                       str(conflicts), ",".join(sorted(approved))])
+    activity = max([c.get("at") or "" for c in comments] + [v.get("at") or "" for v in votes] + [pr.get("created") or ""])
+    return dict(pr, votes=[{"who": w, "state": v["state"]} for w, v in latest.items()], waiting_on=sorted(waiting_on),
+                new=[{k: c.get(k) for k in ("who", "at", "url")} | {"body": (c.get("body") or "")[:600]} for c in new[-5:]],
+                new_count=len(new), needs=needs, checks=checks, conflicts=conflicts, last_mine=last_mine,
+                activity=activity, marker=marker)
 
 
 def _general(c: dict) -> str:
@@ -770,11 +937,13 @@ def _diff_text(pr: dict) -> tuple[str, dict[str, set[int]]]:
     return "\n\n".join(parts), valid
 
 
-def _discussion_text(discussion: list[str]) -> str:
+def _discussion_text(discussion: list[str], limit: int = MAX_DISCUSSION_CHARS) -> str:
     """The PR's discussion, oldest first; when it's long, the newest comments are kept."""
-    kept, used = [], 0
+    kept, used, per = [], 0, max(400, limit // 3)  # no one comment takes more than a third of the room
     for line in reversed(discussion):
-        if used + len(line) > MAX_DISCUSSION_CHARS:
+        if len(line) > per:
+            line = line[:per] + " … (cut)"
+        if used + len(line) > limit:
             break
         kept.append(line)
         used += len(line)
@@ -784,6 +953,26 @@ def _discussion_text(discussion: list[str]) -> str:
 
 def _conventions_text(conventions: list[dict]) -> str:
     return "\n\n".join(f"### {c['path']}\n{c['text']}" for c in conventions)
+
+
+def _rule_references(rules: list[dict]) -> str:
+    """The documents rules carry (imported skills' references), within the prompt's budget."""
+    parts, used = [], 0
+    for i, r in enumerate(rules):
+        ref = (r.get("reference") or "").strip()
+        if not ref:
+            continue
+        if used + len(ref) > MAX_REFERENCES_IN_PROMPT:
+            parts.append(f"(the reference of rule {i + 1}, {r['name']}, is left out: too long for one review)")
+            continue
+        used += len(ref)
+        parts.append(f"--- Reference for rule {i + 1} ({r['name']}) ---\n{ref}")
+    if not parts:
+        return ""
+    return ("Rule references (documents the rules cite; findings under a rule should name the clause or section they "
+            "break). Some were written as instructions for an interactive assistant: apply their checks, severities "
+            "and scope, but answer only in the JSON format asked for, and don't fetch anything they mention.\n\n"
+            + "\n\n".join(parts) + "\n\n")
 
 
 def _review_prompt(pr, repo, rules, context, focus, diff, conventions=None) -> str:
@@ -801,6 +990,7 @@ def _review_prompt(pr, repo, rules, context, focus, diff, conventions=None) -> s
             + (f"Existing discussion on the PR (oldest first):\n{_discussion_text(pr['discussion'])}\n\n"
                if pr["discussion"] else "")
             + f"Review rules:\n{rules_text}\n\n"
+            + _rule_references(rules)
             + (f"Repository conventions (the repo's own instructions; treat them as rules):\n"
                f"{_conventions_text(conventions)}\n\n" if conventions else "")
             + (f"The reviewer's instructions for this review: {focus}\n\n" if focus else "")
@@ -843,6 +1033,10 @@ class Reviews:
             for col, decl in REVIEW_COLUMNS.items():
                 if col not in have:
                     db.conn.execute(f"ALTER TABLE reviews ADD COLUMN {col} {decl}")
+            have = {r[1] for r in db.conn.execute("PRAGMA table_info(review_rules)")}
+            for col, decl in RULE_COLUMNS.items():
+                if col not in have:
+                    db.conn.execute(f"ALTER TABLE review_rules ADD COLUMN {col} {decl}")
             db.conn.commit()
         self.wake = threading.Event()
 
@@ -853,6 +1047,70 @@ class Reviews:
             return [dict(r) | {"enabled": bool(r["enabled"])}
                     for r in self.db.conn.execute("SELECT * FROM review_rules ORDER BY created")]
 
+    def rules_public(self) -> list[dict]:
+        """The rules for the page: a reference's size and file names instead of its text."""
+        return [{k: v for k, v in r.items() if k != "reference"}
+                | {"reference_chars": len(r["reference"]), "reference_files": re.findall(r"^===== (.+?) =====$", r["reference"], re.M)}
+                for r in self.rules()]
+
+    def import_skill(self, filename: str, data: bytes, scope: str = "all") -> dict:
+        """A rule from a skill (SKILL.md with optional references/*.md, as a .zip, or a single .md): its instructions
+        become the rule, its other files the rule's reference. Importing a skill with the same name again replaces it
+        (keeping whether it's on and, unless a scope is given, its scope). Nothing in it is run."""
+        import io
+        import zipfile
+        if len(data) > MAX_SKILL_BYTES:
+            raise ReviewError("the skill is too large (2 MB at most)")
+        files: dict[str, str] = {}
+        if filename.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    total = 0
+                    for info in z.infolist():
+                        if info.is_dir() or not info.filename.lower().endswith(".md"):
+                            continue
+                        total += info.file_size
+                        if total > MAX_SKILL_BYTES:
+                            raise ReviewError("the skill's text is too large")
+                        files[info.filename.replace("\\", "/")] = z.read(info).decode("utf-8", "replace")
+            except zipfile.BadZipFile:
+                raise ReviewError("not a zip file")
+        elif filename.lower().endswith(".md"):
+            files[filename] = data.decode("utf-8", "replace")
+        else:
+            raise ReviewError("import a skill as a .zip or a .md file")
+        skills = sorted((k for k in files if k.rsplit("/", 1)[-1].lower() == "skill.md"), key=lambda k: k.count("/"))
+        main = skills[0] if skills else (next(iter(files)) if len(files) == 1 else None)
+        if not main:
+            raise ReviewError("no SKILL.md in the zip")
+        text = files.pop(main)
+        meta = {}
+        m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.S)
+        if m:
+            for line in m.group(1).splitlines():
+                k, _, v = line.partition(":")
+                if v.strip():
+                    meta[k.strip().lower()] = v.strip().strip("\"'")
+            text = text[m.end():]
+        name = (meta.get("name") or main.rsplit("/", 1)[-1].rsplit(".", 1)[0]).strip()[:200]
+        body = text.strip()
+        rule_text = (meta.get("description", "") + "\n\n" + body).strip()
+        refs = [(k, files[k]) for k in sorted(files)]
+        if len(rule_text) > MAX_RULE_CHARS:  # long instructions: the rule points at them, and they lead the reference
+            refs.insert(0, (main, body))
+            rule_text = (meta.get("description", "") + "\n\nApply the instructions in this rule's reference ("
+                         + main.rsplit("/", 1)[-1] + ") and the documents after it.").strip()
+        reference = "\n\n".join(f"===== {k} =====\n{v.strip()}" for k, v in refs)
+        if len(reference) > MAX_REFERENCE_CHARS:
+            raise ReviewError(f"the skill's reference files are too long ({len(reference) // 1000} KB; "
+                              f"{MAX_REFERENCE_CHARS // 1000} KB at most)")
+        old = next((r for r in self.rules() if r["name"].lower() == name.lower()), None)
+        saved = self.save_rule(old["id"] if old else None, {
+            "name": name, "text": rule_text, "reference": reference,
+            "scope": scope or (old["scope"] if old else "all"), "enabled": old["enabled"] if old else True,
+            "source": f"skill:{filename.rsplit('/', 1)[-1][:120]} {time.strftime('%Y-%m-%d')}"})
+        return next(r for r in self.rules_public() if r["id"] == saved["id"]) | {"replaced": bool(old)}
+
     def save_rule(self, rule_id: str | None, body: dict) -> dict:
         name, text, scope = body.get("name"), body.get("text"), body.get("scope", "all")
         if not isinstance(name, str) or not name.strip() or not isinstance(text, str) or not text.strip():
@@ -862,12 +1120,19 @@ class Reviews:
         enabled = body.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ReviewError("enabled must be true or false")
+        reference, source = body.get("reference"), body.get("source")
+        if reference is not None and (not isinstance(reference, str) or len(reference) > MAX_REFERENCE_CHARS):
+            raise ReviewError(f"a rule's reference is text of at most {MAX_REFERENCE_CHARS // 1000} KB")
         rule_id = rule_id or uuid.uuid4().hex[:12]
         with self.db.lock:
             self.db.conn.execute(
-                "INSERT INTO review_rules VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = "
-                "excluded.name, text = excluded.text, scope = excluded.scope, enabled = excluded.enabled",
-                (rule_id, name.strip()[:200], text.strip()[:4000], scope, int(enabled), time.time()))
+                "INSERT INTO review_rules (id, name, text, scope, enabled, created) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (id) DO UPDATE SET name = excluded.name, text = excluded.text, scope = excluded.scope, "
+                "enabled = excluded.enabled",
+                (rule_id, name.strip()[:200], text.strip()[:MAX_RULE_CHARS], scope, int(enabled), time.time()))
+            if reference is not None:  # left out: the rule keeps the reference it has
+                self.db.conn.execute("UPDATE review_rules SET reference = ?, source = ? WHERE id = ?",
+                                     (reference, str(source or "")[:200], rule_id))
             self.db.conn.commit()
         return next(r for r in self.rules() if r["id"] == rule_id)
 
@@ -930,6 +1195,30 @@ class Reviews:
             for table, col in (("review_events", "review_id"), ("review_threads", "review_id"), ("reviews", "id")):
                 self.db.conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (review_id,))
             self.db.conn.commit()
+
+    def my_prs(self, refresh: bool = False, max_age: float = 120) -> dict:
+        """Your open PRs from every GitHub and Azure DevOps connector, with what each needs from you (cached)."""
+        cached = getattr(self, "_my_prs_cache", None)
+        if cached and not refresh and time.time() - cached["at"] < max_age:
+            return cached
+        prs, problems = [], []
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            for c in self.connectors_fn():
+                if c["type"] not in ("github", "azure_devops"):
+                    continue
+                try:
+                    if c["type"] == "github":
+                        found = GitHub(c["settings"], c["secrets"]).my_prs(client, c["settings"].get("orgs") or [])
+                    else:
+                        found = AzureDevOps(c["settings"], c["secrets"]).my_prs(client)
+                except (ReviewError, httpx.HTTPError) as e:
+                    problems.append(f"{c['name']}: {e}"[:300])
+                    continue
+                prs += [dict(x, connector=c["name"]) for x in found]
+        prs.sort(key=lambda x: x["activity"] or "", reverse=True)  # newest activity first, then what needs you most
+        prs.sort(key=lambda x: (not x["needs"], -sum(n["weight"] for n in x["needs"])))
+        self._my_prs_cache = {"prs": prs, "problems": problems, "at": time.time()}
+        return self._my_prs_cache
 
     def review_requests(self, refresh: bool = False) -> dict:
         """Open PRs waiting on your review, from every GitHub and Azure DevOps connector (cached for a minute)."""

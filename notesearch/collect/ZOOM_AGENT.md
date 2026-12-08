@@ -20,7 +20,7 @@ In a Claude Code session on the work PC (while you're on the VPN), paste:
 /loop 1h <the prompt below>
 ```
 
-The session must stay open. To run without a session, use Windows Task Scheduler every hour with
+The session must stay open. To run without a session, run `install-tasks.ps1` from this folder (see README.md), or set up Windows Task Scheduler every hour with
 `claude -p "<the prompt below>"`, after allowing the Zoom tools and PowerShell in Claude Code's settings so it doesn't stop
 to ask.
 

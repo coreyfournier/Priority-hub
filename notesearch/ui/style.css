@@ -684,3 +684,13 @@ details.repo summary > * { min-width: 0; }
 .day-quote { font-style: italic; color: var(--muted); font-size: 12.5px; font-weight: 400; margin: 2px 0 4px; }
 
 .badge.new-item { background: var(--p1, #c62828); color: #fff; }
+
+/* a Focus row marked done or snoozed: fades and folds away while the list refreshes quietly */
+.prio.leaving { opacity: 0; padding-top: 0; padding-bottom: 0; margin: 0; border-width: 0; overflow: hidden;
+  transition: opacity .2s ease, max-height .25s ease .1s, padding .25s ease .1s, margin .25s ease .1s; }
+
+/* My PRs */
+.card.needs-you { border-left: 3px solid var(--p1, #c62828); }
+.card .needs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.new-comments { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
+.new-comments li { margin: 2px 0; overflow-wrap: anywhere; }

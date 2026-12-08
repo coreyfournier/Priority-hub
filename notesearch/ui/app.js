@@ -238,6 +238,15 @@ function markMenu(view, params) {
 }
 
 let lastListKey = null;
+// A quiet refresh (after an action on the page): the page stays as it is while the new one is built off-screen, then
+// the new one replaces it at the same scroll position: no "Loading…" and no jump to the top.
+let quietNext = false, pendingMount = null, renderSeq = 0;
+function mount(el) {
+  if (quietNext) { quietNext = false; pendingMount = el; return; }
+  pendingMount = null;
+  listPane.replaceChildren(el);
+}
+function refresh() { quietNext = true; lastListKey = null; render(); }
 let lastNoteKey = null;
 
 function render() {
@@ -252,7 +261,17 @@ function render() {
     lastListKey = listKey;
     if (view !== "notes") window.onbeforeunload = null;
     const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk };
-    (views[view] || viewSearch)(listParams);
+    const seq = ++renderSeq, quiet = quietNext;
+    if (!quiet) pendingMount = null;
+    const keep = { top: listPane.scrollTop, y: window.scrollY };
+    const done = (views[view] || viewSearch)(listParams);
+    if (quiet) Promise.resolve(done).catch(() => {}).finally(() => {
+      quietNext = false;
+      const el = pendingMount; pendingMount = null;
+      if (!el || seq !== renderSeq) return;  // moved on meanwhile: that page wins
+      listPane.replaceChildren(el);
+      listPane.scrollTop = keep.top; window.scrollTo(0, keep.y);
+    });
   }
   const noteKey = params.get("note") ? `${params.get("note")}|${params.get("s") || ""}|${params.get("q") || ""}` : "";
   if (noteKey !== lastNoteKey) {
@@ -313,7 +332,7 @@ async function viewSearch(params) {
     ));
   form.querySelectorAll("select, input[type=date]").forEach(el => el.addEventListener("change", () => form.requestSubmit()));
   const results = h("div", { class: "results-wrap" });
-  listPane.replaceChildren(h("div", { class: "list-inner" }, form, results));
+  mount(h("div", { class: "list-inner" }, form, results));
   if (!q && !Object.values(f).some(Boolean)) {
     input.focus();
     return showRecent(results, "Recently changed notes");
@@ -638,7 +657,7 @@ async function viewTodos(params) {
     h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: carried, onchange: e => set({ carried: e.target.checked ? "1" : "" }) }),
       "Include items ticked in a later note"));
   const out = h("div");
-  listPane.replaceChildren(h("div", { class: "list-inner" }, controls,
+  mount(h("div", { class: "list-inner" }, controls,
     askPanel({ title: "Ask about your to-dos", extra: { scope: "todos" }, history: { scope: "todos" },
       note: "knows your open to-dos and meeting next steps, and can read the notes behind them",
       placeholder: "e.g. \"Which of these are overdue or blocking someone?\"",
@@ -686,7 +705,7 @@ async function viewTodos(params) {
 
 function stepRow(st, showMeeting) {
   const done = async () => {
-    try { await send("POST", `${HUB}/priorities/state`, { key: st.key, changes: { done: !st.done }, title: st.text }); lastListKey = null; render(); }
+    try { await send("POST", `${HUB}/priorities/state`, { key: st.key, changes: { done: !st.done }, title: st.text }); refresh(); }
     catch (err) { alert(err.message); }
   };
   return h("div", { class: "todo" + (st.mine ? "" : " not-mine") + (st.done ? " is-done" : ""), "data-sid": st.section_id || "", tabindex: 0,
@@ -703,7 +722,7 @@ async function viewMeetingSteps(params) {
   const days = params.get("days") || "30";
   const mineOnly = params.get("mine") === "1";
   const root = h("div", { class: "list-inner" });
-  listPane.replaceChildren(root);
+  mount(root);
   loading(root);
   let r;
   try { r = await api(`${HUB}/next-steps`, { days, ...(mineOnly ? { mine: "1" } : {}) }); } catch (err) { return failed(root, err); }
@@ -737,7 +756,7 @@ async function viewBrowse(params) {
     h("button", { class: "btn small", onclick: () => shift(1), title: "Next day" }, "›"),
     h("button", { class: "btn small", onclick: () => go("browse", {}) }, "Today"));
   const day = h("div"), recentEl = h("div");
-  listPane.replaceChildren(h("div", { class: "list-inner" }, nav, h("div", { class: "panel-title" }, fmtDate(dayIso)), day, recentEl));
+  mount(h("div", { class: "list-inner" }, nav, h("div", { class: "panel-title" }, fmtDate(dayIso)), day, recentEl));
   loading(day);
   try {
     const r = await api(`/dates/${dayIso}`);
@@ -758,7 +777,7 @@ async function viewBrowse(params) {
 async function viewPeople() {
   const filter = h("input", { type: "search", placeholder: "Filter names…", "aria-label": "Filter names" });
   const grid = h("div", { class: "people-grid" });
-  listPane.replaceChildren(h("div", { class: "list-inner" }, h("div", { class: "searchbar" }, filter),
+  mount(h("div", { class: "list-inner" }, h("div", { class: "searchbar" }, filter),
     h("div", { class: "summary-line" }, "People mentioned in your notes, by number of sections. Choose one to see their notes."), grid));
   loading(grid);
   try {
@@ -816,7 +835,7 @@ const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI mode
 async function viewAdmin() {
   const section = route().params.get("section") || "sources";
   const root = h("div", { class: "list-inner admin" });
-  listPane.replaceChildren(root);
+  mount(root);
   loading(root);
   const nav = h("div", { class: "seg admin-nav" }, ADMIN_SECTIONS.map(([k, label]) =>
     h("button", { type: "button", class: k === section ? "on" : "", onclick: () => go("admin", k === "sources" ? {} : { section: k }) }, label)));
@@ -1313,7 +1332,7 @@ async function viewNotes(params) {
   const id = params.get("id");
   if (reuseNotesView("notes", id)) return;
   const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
-  listPane.replaceChildren(root);
+  mount(root);
   const side = h("aside", { class: "notes-side" });
   const main = h("section", { class: "notes-main" });
   root.append(side, main);
@@ -1384,7 +1403,7 @@ async function viewImportPreview(params) {
   const id = params.get("id");
   if (reuseNotesView("preview", id)) return;
   const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
-  listPane.replaceChildren(root);
+  mount(root);
   const side = h("aside", { class: "notes-side" }), main = h("section", { class: "notes-main" });
   root.append(side, main);
   if (!listCache[`${HUB}/notes-preview`]) loading(side);
@@ -2003,7 +2022,7 @@ async function viewCode(params) {
       h("label", null, "Language", h("input", { name: "lang", value: language, placeholder: "e.g. C#", size: 10 }))));
   repoSel.addEventListener("change", () => q && form.requestSubmit());
   const out = h("div");
-  listPane.replaceChildren(h("div", { class: "list-inner" }, form, out));
+  mount(h("div", { class: "list-inner" }, form, out));
   if (!repoCache.length) {
     out.replaceChildren(h("div", { class: "empty" }, "No repositories are searchable yet. Choose them in Admin › Repositories."));
     return;
@@ -2145,18 +2164,34 @@ function repoRow(r, keys, all) {
 const SEV_CLASS = { blocker: "sev-blocker", major: "sev-major", minor: "sev-minor", nit: "sev-nit", question: "sev-question" };
 let reviewPoll = null;
 
+// The Reviews page in sections, like Settings: start a review and what's waiting on you; past reviews; rules; settings
+const REVIEW_SECTIONS = [["new", "Review a PR"], ["mine", "My PRs"], ["past", "Past reviews"], ["rules", "Rules"], ["settings", "Settings"]];
+let reviewsLimit = 50;
+
 async function viewReviews(params) {
   clearTimeout(reviewPoll);
   const id = params.get("id");
   const root = h("div", { class: "list-inner" });
-  listPane.replaceChildren(root);
+  mount(root);
   if (id) return showReview(root, id);
+  const section = params.get("section") || "new";
+  loading(root);
   const url = h("input", { type: "url", placeholder: "Pull request link (GitHub or Azure DevOps), or owner/repo#12", required: true });
   const focus = h("textarea", { rows: 2, placeholder: "Optional: what to focus on, e.g. \"check the retry logic against what we agreed in the design review\"" });
   const note = h("span", { class: "save-note" });
   let data, rules;
-  try { [data, rules] = await Promise.all([api(`${HUB}/reviews`), api(`${HUB}/review-rules`)]); }
+  try { [data, rules] = await Promise.all([api(`${HUB}/reviews`, { limit: reviewsLimit }), section === "rules" ? api(`${HUB}/review-rules`) : null]); }
   catch (err) { return failed(root, err); }
+  const unread = data.reviews.reduce((n, r) => n + (r.unread || 0), 0);
+  const nav = h("div", { class: "seg admin-nav" }, REVIEW_SECTIONS.map(([k, label]) =>
+    h("button", { type: "button", class: k === section ? "on" : "", onclick: () => go("reviews", k === "new" ? {} : { section: k }) },
+      label, k === "past" && unread ? h("span", { class: "tab-badge" }, String(unread)) : null)));
+  if (section === "past") return root.replaceChildren(nav, pastReviews(data.reviews, params.get("q") || ""));
+  if (section === "mine") return root.replaceChildren(nav, myPrs());
+  if (section === "rules") return root.replaceChildren(nav, rulesSection(rules.rules));
+  if (section === "settings") return root.replaceChildren(nav, reviewSettings(data.settings),
+    h("p", { class: "muted small" }, h("a", { href: `${API}${HUB}/reviews/export`, download: "pr-reviews.jsonl" }, "Download review history for training (JSON lines)"),
+      " · one record per finding: the PR, rules and context used, the model's suggestion, what you posted or changed, your rating, and the replies."));
   const pick = sourcePicker(data.settings.review_sources || {});
   const form = h("form", { class: "review-start", onsubmit: async e => {
     e.preventDefault();
@@ -2164,25 +2199,82 @@ async function viewReviews(params) {
     catch (err) { flash(note, err.message, false); }
   } }, h("div", { class: "searchbar" }, url, h("button", { class: "btn primary", type: "submit" }, "Review")), focus,
     h("details", { class: "sources-pick" }, h("summary", { class: "muted small" }, "What to search for context: ", pick.summary), pick.el), note);
-  root.replaceChildren(
+  const recent = data.reviews.slice(0, 3);
+  root.replaceChildren(nav,
     h("h2", { class: "page-h" }, "Review a pull request"),
     h("p", { class: "muted small" }, "Your rules are applied, and your notes, transcripts, chats, email, pages and other repositories are searched for decisions that bear on the change. Nothing is posted until you choose comments and click Post."),
     form,
     reviewRequests(),
-    h("div", { class: "panel-title" }, "Past reviews"),
-    data.reviews.length ? h("ul", { class: "results" }, data.reviews.map(r => h("li", { class: "card", onclick: () => go("reviews", { id: r.id }) },
-      h("div", { class: "card-title row" }, h("span", { class: "grow" }, r.title || r.pr_url),
-        r.status !== "running" ? h("button", { class: "btn small icon", title: "Remove this review", onclick: e => { e.stopPropagation(); removeReview(r); } }, "✕") : null),
-      h("div", { class: "meta" }, h("span", null, fmtDateTime(r.created)), h("span", null, r.repo_key),
-        h("span", { class: "badge " + (r.status === "failed" ? "warn" : r.status === "done" ? "okb" : "meaning") }, r.status === "running" ? r.step : r.status),
-        r.unread ? h("span", { class: "badge sev-major" }, `${r.unread} new`) : null,
-        r.watch ? h("span", { class: "muted small" }, "watching") : null,
-        r.pr_state && !["open", "active"].includes(r.pr_state) ? h("span", { class: "muted small" }, r.pr_state) : null))))
-      : h("p", { class: "muted" }, "No reviews yet."),
-    rulesSection(rules.rules),
-    reviewSettings(data.settings),
-    h("p", { class: "muted small" }, h("a", { href: `${API}${HUB}/reviews/export`, download: "pr-reviews.jsonl" }, "Download review history for training (JSON lines)"),
-      " · one record per finding: the PR, rules and context used, the model's suggestion, what you posted or changed, your rating, and the replies."));
+    recent.length ? h("div", { class: "row" }, h("div", { class: "panel-title grow" }, "Your latest reviews"),
+      h("button", { class: "btn small", onclick: () => go("reviews", { section: "past" }) }, `All past reviews${unread ? ` · ${unread} new` : ""}`)) : null,
+    recent.length ? reviewCards(recent) : null);
+}
+
+function reviewCards(list) {
+  return h("ul", { class: "results" }, list.map(r => h("li", { class: "card", onclick: () => go("reviews", { id: r.id }) },
+    h("div", { class: "card-title row" }, h("span", { class: "grow" }, r.title || r.pr_url),
+      r.status !== "running" ? h("button", { class: "btn small icon", title: "Remove this review", onclick: e => { e.stopPropagation(); removeReview(r); } }, "✕") : null),
+    h("div", { class: "meta" }, h("span", null, fmtDateTime(r.created)), h("span", null, r.repo_key),
+      h("span", { class: "badge " + (r.status === "failed" ? "warn" : r.status === "done" ? "okb" : "meaning") }, r.status === "running" ? r.step : r.status),
+      r.unread ? h("span", { class: "badge sev-major" }, `${r.unread} new`) : null,
+      r.watch ? h("span", { class: "muted small" }, "watching") : null,
+      r.pr_state && !["open", "active"].includes(r.pr_state) ? h("span", { class: "muted small" }, r.pr_state) : null))));
+}
+
+// My PRs: your open pull requests, what each needs from you first (changes requested, new comments, failing checks,
+// conflicts, ready to merge), then the ones waiting on others
+function myPrs() {
+  const box = h("div", null, h("div", { class: "loading" }, "Checking GitHub and Azure DevOps…"));
+  const VOTE = { approved: ["okb", "approved"], changes: ["sev-major", "changes requested"], rejected: ["sev-blocker", "rejected"], waiting: ["sev-major", "waiting for you"], dismissed: ["", "dismissed"] };
+  const card = x => h("li", { class: "card req" + (x.needs.length ? " needs-you" : "") },
+    h("div", { class: "card-title" }, h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.title || `#${x.number}`)),
+    h("div", { class: "meta" },
+      h("span", { class: "badge" }, x.host === "ado" ? "ADO" : "GitHub"), h("span", null, `${x.repo} #${x.number}`),
+      x.draft ? h("span", { class: "badge" }, "draft") : null,
+      ...x.votes.map(v => h("span", { class: "badge " + (VOTE[v.state] || ["", v.state])[0] }, `${v.who}: ${(VOTE[v.state] || ["", v.state])[1]}`)),
+      x.waiting_on.length ? h("span", { class: "muted small" }, `waiting on ${x.waiting_on.join(", ")}`) : null,
+      x.checks ? h("span", { class: "muted small" }, x.checks.failed.length ? "" : x.checks.pending ? `checks running (${x.checks.pending})` : x.checks.total ? "checks passed" : "") : null,
+      x.activity ? h("span", { class: "muted small" }, `active ${ago(Date.parse(x.activity) / 1000)}`) : null),
+    x.needs.length ? h("div", { class: "needs" }, x.needs.map(n => h("span", { class: "badge sev-major" }, n.text))) : h("div", { class: "muted small" }, "Nothing needed from you right now."),
+    x.new.length ? h("ul", { class: "new-comments" }, x.new.map(c => h("li", null, h("b", null, c.who), " ", h("span", { class: "muted small" }, c.at ? ago(Date.parse(c.at) / 1000) : ""), ": ",
+      c.url ? h("a", { href: c.url, target: "_blank", rel: "noopener noreferrer" }, inline(c.body.slice(0, 280))) : inline(c.body.slice(0, 280))))) : null);
+  const load = refresh => api(`${HUB}/reviews/mine`, refresh ? { refresh: 1 } : {}).then(d => {
+    const needs = d.prs.filter(x => x.needs.length), rest = d.prs.filter(x => !x.needs.length);
+    box.replaceChildren(
+      h("div", { class: "row" }, h("h2", { class: "page-h grow" }, `My pull requests · ${d.prs.length}`),
+        h("button", { class: "btn small", onclick: () => { box.querySelector(".results")?.classList.add("dim"); load(true); } }, "Refresh")),
+      ...d.problems.map(p => h("div", { class: "alert" }, p)),
+      needs.length ? h("div", { class: "panel-title" }, `Need you · ${needs.length}`) : null,
+      needs.length ? h("ul", { class: "results" }, needs.map(card)) : null,
+      rest.length ? h("div", { class: "panel-title" }, `Waiting on others · ${rest.length}`) : null,
+      rest.length ? h("ul", { class: "results" }, rest.map(card)) : null,
+      !d.prs.length ? h("p", { class: "muted" }, "You have no open pull requests.") : null,
+      h("p", { class: "muted small" }, "Your open pull requests on GitHub and Azure DevOps, checked live with the connectors' tokens. The ones that need you are also in Focus."));
+  }).catch(err => box.replaceChildren(h("div", { class: "error" }, err.message)));
+  load(false);
+  return box;
+}
+
+// Past reviews: searchable by title, repository or link; ones with new replies first in their own group
+function pastReviews(all, q) {
+  const input = h("input", { type: "search", value: q, placeholder: "Find a review by title, repository or link", enterkeyhint: "search" });
+  const out = h("div");
+  const draw = () => {
+    const words = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const hit = r => words.every(w => `${r.title} ${r.repo_key} ${r.pr_url}`.toLowerCase().includes(w));
+    const shown = all.filter(hit), fresh = shown.filter(r => r.unread), rest = shown.filter(r => !r.unread);
+    out.replaceChildren(
+      !all.length ? h("p", { class: "muted" }, "No reviews yet.") : !shown.length ? h("p", { class: "muted" }, "No review matches.") : null,
+      fresh.length ? h("div", { class: "panel-title" }, `With new replies · ${fresh.length}`) : null,
+      fresh.length ? reviewCards(fresh) : null,
+      fresh.length && rest.length ? h("div", { class: "panel-title" }, "Others") : null,
+      rest.length ? reviewCards(rest) : null,
+      all.length >= reviewsLimit ? h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { reviewsLimit += 50; refresh(); } }, "Show older reviews"),
+        h("span", { class: "muted small" }, `the latest ${all.length}`)) : null);
+  };
+  input.addEventListener("input", draw);
+  draw();
+  return h("div", null, h("div", { class: "searchbar" }, input), out);
 }
 
 // Open PRs waiting on your review: requested from you (or your teams) and not yet reviewed, voted on or declined
@@ -2229,7 +2321,7 @@ function drawRequests(box, d, load) {
 
 async function removeReview(r) {
   if (!confirm(`Remove your Priority Hub review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
-  try { await send("DELETE", `${HUB}/reviews/${r.id}`); lastListKey = null; go("reviews", {}); render(); }
+  try { await send("DELETE", `${HUB}/reviews/${r.id}`); if (route().params.get("id")) go("reviews", { section: "past" }); else refresh(); }
   catch (err) { alert(err.message); }
 }
 
@@ -2240,7 +2332,35 @@ function rulesSection(rules) {
   } }, "Add a rule"));
   draw();
   return h("section", { class: "admin admin-card", style: "margin-top:18px" }, h("h2", null, "Review rules"),
-    h("p", { class: "sub" }, "Checked on every review they apply to. Scope: all repositories, project:<name> (from Admin › Repositories), or repo:<key> such as repo:github:acme/payments."), list);
+    h("p", { class: "sub" }, "Checked on every review they apply to. Scope: all repositories, project:<name> (from Admin › Repositories), or repo:<key> such as repo:github:acme/payments."),
+    skillImport(rules, draw), list);
+}
+
+// Import a skill (a .zip with SKILL.md and references/*.md, or one .md) as a rule: its instructions become the rule and
+// its other files the documents the rule cites. Kept here on your hub, not in any repository; nothing in it is run.
+function skillImport(rules, redraw) {
+  const file = h("input", { type: "file", accept: ".zip,.md" });
+  const scope = h("input", { placeholder: "all", size: 26, title: "all, project:<name> or repo:<key>" });
+  const note = h("span", { class: "save-note" });
+  const go_ = h("button", { class: "btn small primary", type: "button", onclick: async () => {
+    const f = file.files[0];
+    if (!f) return flash(note, "Choose a .zip or .md file", false);
+    go_.disabled = true;
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      const r = await send("POST", `${HUB}/review-rules/import`, { filename: f.name, data: btoa(bin), scope: scope.value.trim() });
+      const at = rules.findIndex(x => x.id === r.id);
+      if (at >= 0) rules[at] = r; else rules.push(r);
+      redraw();
+      flash(note, `${r.replaced ? "Replaced" : "Added"} "${r.name}" with ${Math.round(r.reference_chars / 1000)} KB of reference`);
+      file.value = "";
+    } catch (err) { flash(note, err.message, false); }
+    go_.disabled = false;
+  } }, "Import");
+  return h("details", { class: "skill-import" }, h("summary", null, "Import a skill as a rule"),
+    h("p", { class: "muted small" }, "A Claude skill (.zip with SKILL.md and references, or a single .md): its instructions become the rule, and its reference files are given to reviews in its scope, so findings can cite their clauses. Importing a skill with the same name again updates it. It is stored on your hub only."),
+    h("div", { class: "row" }, file, h("label", { class: "inline" }, "Scope ", scope), go_, note));
 }
 
 function ruleEditor(r, redraw, rules) {
@@ -2250,9 +2370,13 @@ function ruleEditor(r, redraw, rules) {
   const text = h("textarea", { rows: 3, placeholder: "What to check, in your words." });
   text.value = r.text;
   const note = h("span", { class: "save-note" });
+  if ((r.text || "").length > 300) text.rows = 8;
   return h("div", { class: "rule" },
     h("div", { class: "row" }, h("label", { class: "grow" }, "Name", name), h("label", null, "Scope", scope), h("label", { class: "inline" }, enabled, " On")),
     text,
+    r.reference_chars ? h("div", { class: "muted small" }, `Reference: ${Math.round(r.reference_chars / 1000)} KB`,
+      r.reference_files && r.reference_files.length ? ` (${r.reference_files.map(f => f.split("/").pop()).join(", ")})` : "",
+      r.source ? ` · ${r.source}` : "", " · included in reviews in this rule's scope; import the skill again to update it") : null,
     h("div", { class: "row" },
       h("button", { class: "btn primary small", onclick: async () => {
         try {
@@ -2622,7 +2746,7 @@ function watchRow(reviewId, r) {
   return h("div", { class: "row" }, h("label", { class: "inline" }, toggle, " Watch this PR for replies"),
     h("span", { class: "muted small" }, r.last_checked ? `last checked ${ago(r.last_checked)}` : "not checked yet"),
     h("button", { class: "btn small", onclick: async () => {
-      try { const out = await send("POST", `${HUB}/reviews/${reviewId}/check`); flash(msg, `${out.new} new`); if (out.new) { lastListKey = null; render(); } }
+      try { const out = await send("POST", `${HUB}/reviews/${reviewId}/check`); flash(msg, `${out.new} new`); if (out.new) { refresh(); } }
       catch (err) { flash(msg, err.message, false); }
     } }, "Check now"), msg);
 }
@@ -2669,7 +2793,7 @@ setInterval(updateReviewBadge, 60000);
 
 // ---------------------------------------------------------------- Focus (priorities)
 
-const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report", ticket: "ADO ticket" };
+const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report", ticket: "ADO ticket", my_pr: "your PR" };
 
 const FOCUS_DEFAULTS = { bands: "P1,P2,P3", days: 14, kinds: "todo,next_step,message,review,ticket" };
 const FOCUS_PAGE = 25;
@@ -2686,7 +2810,7 @@ function focusFilters() {
 }
 
 function focusFilterBar(f, data) {
-  const save = changes => { localStorage.setItem("focusFilters", JSON.stringify({ ...f, ...changes })); focusLimit = FOCUS_PAGE; lastListKey = null; render(); };
+  const save = changes => { localStorage.setItem("focusFilters", JSON.stringify({ ...f, ...changes })); focusLimit = FOCUS_PAGE; refresh(); };
   const sel = (value, options, onchange) => h("select", { onchange: e => onchange(e.target.value) },
     options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
   const kinds = new Set(f.kinds.split(",").filter(Boolean));
@@ -2709,7 +2833,7 @@ const focusTabs = show => h("div", { class: "seg" }, FOCUS_TABS.map(([v, l]) =>
 async function viewFocus(params) {
   const show = params.get("show") || "open";
   const root = h("div", { class: "list-inner focus" });
-  listPane.replaceChildren(root);
+  mount(root);
   if (show === "notes") return focusNotesView(root, params);
   loading(root);
   const f = focusFilters();
@@ -2760,7 +2884,7 @@ async function viewFocus(params) {
     });
     parts.push(list);
     if (show === "open" && data.matching > items.length) {
-      parts.push(h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { focusLimit += FOCUS_PAGE; lastListKey = null; render(); } },
+      parts.push(h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { focusLimit += FOCUS_PAGE; refresh(); } },
         `Show ${Math.min(FOCUS_PAGE, data.matching - items.length)} more`), h("span", { class: "muted small" }, `${items.length} of ${data.matching}`)));
     }
   }
@@ -2914,7 +3038,7 @@ async function viewToday(params) {
   const today = isoDayOf(new Date());
   const day = /^\d{4}-\d\d-\d\d$/.test(params.get("d") || "") ? params.get("d") : today;
   const root = h("div", { class: "list-inner today" });
-  listPane.replaceChildren(root);
+  mount(root);
   loading(root);
   let r;
   try { r = await api(`${HUB}/day/${day}`); } catch (err) { return failed(root, err); }
@@ -2963,7 +3087,7 @@ async function viewToday(params) {
 // A meeting (or a recording, or a note at a time): time, title, join link, the recording, and your notes on it
 // Put an item with a meeting ("" = automatic, "none" = on its own), then redraw the day
 async function linkItem(day, itemId, target) {
-  try { await send("PUT", `${HUB}/day/${day}/link`, { item_id: itemId, target }); lastListKey = null; render(); }
+  try { await send("PUT", `${HUB}/day/${day}/link`, { item_id: itemId, target }); refresh(); }
   catch (err) { alert(err.message); }
 }
 
@@ -3154,13 +3278,16 @@ async function move(it, items, to) {
   const above = rest[target - 1], below = rest[target];
   try {
     await send("POST", `${HUB}/priorities/reorder`, { key: it.key, above: above ? above.key : null, below: below ? below.key : null });
-    lastListKey = null; render();
+    refresh();
   } catch (err) { alert(err.message); }
 }
 
 async function setPrio(it, changes) {
-  try { await send("POST", `${HUB}/priorities/state`, { key: it.key, changes, title: it.title || "" }); lastListKey = null; render(); }
-  catch (err) { alert(err.message); }
+  const row = document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`);
+  const leaves = changes.done === true || !!changes.snoozed_until;
+  if (row && leaves) { row.style.maxHeight = row.offsetHeight + "px"; void row.offsetHeight; row.classList.add("leaving"); row.style.maxHeight = "0px"; }
+  try { await send("POST", `${HUB}/priorities/state`, { key: it.key, changes, title: it.title || "" }); refresh(); }
+  catch (err) { if (row) { row.classList.remove("leaving"); row.style.maxHeight = ""; } alert(err.message); }
 }
 
 function focusSettings(s, aiOn) {
@@ -3205,7 +3332,7 @@ function focusSettings(s, aiOn) {
           report_watch: list(watch.value), report_day_pct: Number(dayPct.value), report_week_pct: Number(weekPct.value),
           focus_notify: notifyBands.map(l => l.querySelector("input")).filter(i => i.checked).map(i => i.value),
           ...(hook.value.trim() ? { notify_webhook: hook.value.trim() } : {}) });
-        flash(note, "Saved"); lastListKey = null; setTimeout(render, 400);
+        flash(note, "Saved"); setTimeout(refresh, 400);
       } catch (err) { flash(note, err.message, false); }
     } }, "Save"), note));
 }
@@ -3228,7 +3355,7 @@ async function viewAsk(params) {
   clearTimeout(askPoll);
   const id = params.get("id");
   const root = h("div", { class: "list-inner ask" });
-  listPane.replaceChildren(root);
+  mount(root);
   if (id) return showAsk(root, id);
   const input = askInput(null);
   let settings = {};

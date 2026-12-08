@@ -567,9 +567,16 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return handler
 
     async def reviews_list(request):
-        return JSONResponse({"reviews": reviews.list(), "settings": {k: db.settings()[k] for k in (
+        try:
+            limit = max(1, min(500, int(request.query_params.get("limit") or 50)))
+        except ValueError:
+            limit = 50
+        return JSONResponse({"reviews": reviews.list(limit), "settings": {k: db.settings()[k] for k in (
             "review_endpoint", "review_model", "planner_model", "watch_minutes", "notify_webhook",
             "review_sources")}})
+
+    async def reviews_mine(request):
+        return JSONResponse(await run_in_threadpool(reviews.my_prs, request.query_params.get("refresh") == "1"))
 
     async def reviews_unread(request):
         return JSONResponse(reviews.unread())
@@ -646,7 +653,18 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                                     str(b.get("overall") or "")))
 
     async def rules_list(request):
-        return JSONResponse({"rules": reviews.rules()})
+        return JSONResponse({"rules": reviews.rules_public()})
+
+    async def rules_import(request):
+        import base64
+        import binascii
+        b = await body_json(request)
+        try:
+            data = base64.b64decode(str(b.get("data") or ""), validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("data must be the file in base64")
+        return JSONResponse(await run_in_threadpool(reviews.import_skill, str(b.get("filename") or ""), data,
+                                                    str(b.get("scope") or "")), 201)
 
     async def rules_create(request):
         return JSONResponse(reviews.save_rule(None, await body_json(request)), 201)
@@ -907,6 +925,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/reviews", review_call(reviews_list), methods=["GET"]),
         Route("/reviews", review_call(reviews_start), methods=["POST"]),
         Route("/reviews/unread", review_call(reviews_unread), methods=["GET"]),
+        Route("/reviews/mine", review_call(reviews_mine), methods=["GET"]),
         Route("/reviews/requests", review_call(reviews_requests), methods=["GET"]),
         Route("/reviews/export", review_call(reviews_export), methods=["GET"]),
         Route("/reviews/{review_id}", review_call(reviews_get), methods=["GET"]),
@@ -922,6 +941,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/reviews/{review_id}/reply", review_call(reviews_reply), methods=["POST"]),
         Route("/review-rules", review_call(rules_list), methods=["GET"]),
         Route("/review-rules", review_call(rules_create), methods=["POST"]),
+        Route("/review-rules/import", review_call(rules_import), methods=["POST"]),
         Route("/review-rules/{rule_id}", review_call(rules_update), methods=["PUT"]),
         Route("/review-rules/{rule_id}", review_call(rules_delete), methods=["DELETE"]),
         Route("/priorities", prio_list, methods=["GET"]),

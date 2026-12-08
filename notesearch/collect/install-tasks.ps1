@@ -1,0 +1,122 @@
+<#
+.SYNOPSIS
+  Runs the Priority Hub collector and push agents from Windows Task Scheduler, so they work without an open window or
+  Claude Code session.
+
+.DESCRIPTION
+  Registers tasks for the signed-in user (no administrator rights needed):
+    - "Priority Hub collector": starts at log-on with no window (pyw.exe), restarts if it stops.
+    - "Priority Hub agent - <name>": one per push agent (Teams, Zoom, artifacts ...), every N minutes, running
+      `claude -p` with the agent's prompt. A run is skipped when the hub can't be reached (off the VPN), and never
+      overlaps the previous run.
+  Each agent's prompt is read from this folder's <NAME>_AGENT.md ("The prompt" block), with {HUB_URL} and {TIME_ZONE}
+  filled in, and saved to %USERPROFILE%\.notesearch\agents\<name>.md. Output goes to
+  %USERPROFILE%\.notesearch\logs\<name>-<date>.log (kept 7 days). Run the script again after updating the project to
+  refresh the prompts.
+
+  `claude -p` can't stop to ask for permission: allow the tools each agent uses first (see -AllowedTools, or run the
+  agent once in an interactive session and choose "always allow").
+
+.EXAMPLE
+  .\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York
+  Collector plus every agent, at their documented intervals.
+
+.EXAMPLE
+  .\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York -Agents teams -Every 20 -AllowedTools "mcp__m365","PowerShell"
+  Only the Teams agent, every 20 minutes, with those tools allowed.
+
+.EXAMPLE
+  .\install-tasks.ps1 -Remove
+  Removes every Priority Hub task (prompts and logs are kept).
+#>
+[CmdletBinding()]
+param(
+  [string]$Hub = "http://nas.local:8767",
+  [string]$Name = $env:COMPUTERNAME.ToLower(),
+  [string]$TimeZone = "",
+  [string[]]$Agents = @(),            # e.g. teams, zoom, artifacts; empty = all
+  [int]$Every = 0,                    # minutes between agent runs; 0 = each agent's own interval
+  [string[]]$AllowedTools = @(),      # passed to claude -p --allowedTools
+  [switch]$NoCollector,
+  [switch]$NoAgents,
+  [switch]$Remove
+)
+$ErrorActionPreference = "Stop"
+$Folder = "\Priority Hub\"
+$Home_ = Join-Path $env:USERPROFILE ".notesearch"
+$Project = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+
+if ($Remove) {
+  Get-ScheduledTask -TaskPath $Folder -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false
+  Write-Host "Removed the Priority Hub tasks. Prompts and logs in $Home_ are kept."
+  return
+}
+
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+
+# ---------------------------------------------------------------- the collector
+if (-not $NoCollector) {
+  $token = Join-Path $Home_ "token"
+  if (-not (Test-Path $token)) { throw "No collector token at $token. Create one in Settings > Sources (Set up a collector on another computer) and save it there." }
+  $pyw = (Get-Command pyw.exe -ErrorAction SilentlyContinue).Source
+  if (-not $pyw) { throw "pyw.exe (the Python launcher) wasn't found. Install Python 3.10+ from python.org with the launcher." }
+  $action = New-ScheduledTaskAction -Execute $pyw -WorkingDirectory $Project `
+    -Argument "-m notesearch.collect --hub $Hub --name $Name --token-file `"$token`""
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+    -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+  Register-ScheduledTask -TaskPath $Folder -TaskName "Priority Hub collector" -Action $action -Principal $principal `
+    -Trigger (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME") -Settings $settings -Force | Out-Null
+  Write-Host "Collector: starts at log-on (start it now with: Start-ScheduledTask -TaskPath '$Folder' -TaskName 'Priority Hub collector')"
+}
+
+# ---------------------------------------------------------------- the push agents
+if (-not $NoAgents) {
+  if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { throw "The claude command (Claude Code) wasn't found on PATH." }
+  if (-not $TimeZone) {
+    $iana = $null
+    try { [void][TimeZoneInfo]::TryConvertWindowsIdToIanaId((Get-TimeZone).Id, [ref]$iana) } catch { }
+    if (-not $iana) { throw "Give your time zone, e.g. -TimeZone America/New_York (this PowerShell can't work it out)." }
+    $TimeZone = $iana
+  }
+  $agentDir = Join-Path $Home_ "agents"; $logDir = Join-Path $Home_ "logs"
+  New-Item -ItemType Directory -Force $agentDir, $logDir | Out-Null
+  $files = Get-ChildItem (Join-Path $PSScriptRoot "*_AGENT.md")
+  if (-not $files) { throw "No *_AGENT.md files next to this script." }
+  foreach ($f in $files) {
+    $id = ($f.BaseName -replace "_AGENT$", "").ToLower()
+    if ($Agents.Count -and $Agents -notcontains $id) { continue }
+    $text = Get-Content -Raw -Encoding UTF8 $f.FullName
+    $m = [regex]::Match($text, "(?ms)^## The prompt\s*\r?\n.*?^``````[^\n]*\n(.*?)^``````")
+    if (-not $m.Success) { Write-Warning "$($f.Name): no prompt block; skipped"; continue }
+    $prompt = $m.Groups[1].Value.Replace("{HUB_URL}", $Hub.TrimEnd("/")).Replace("{TIME_ZONE}", $TimeZone)
+    $minutes = $Every
+    if (-not $minutes) {
+      $loop = [regex]::Match($text, "(?m)^/loop (\d+)([mh]) ")
+      $minutes = if ($loop.Success) { [int]$loop.Groups[1].Value * $(if ($loop.Groups[2].Value -eq "h") { 60 } else { 1 }) } else { 60 }
+    }
+    $promptFile = Join-Path $agentDir "$id.md"
+    [IO.File]::WriteAllText($promptFile, $prompt, (New-Object Text.UTF8Encoding $false))
+    $allow = if ($AllowedTools.Count) { "--allowedTools " + (($AllowedTools | ForEach-Object { "'$_'" }) -join " ") } else { "" }
+    $runner = Join-Path $agentDir "run-$id.ps1"
+    @"
+# Written by install-tasks.ps1: runs the $id agent once. Edit $id.md to change its prompt.
+`$log = Join-Path '$logDir' ("$id-" + (Get-Date -Format yyyy-MM-dd) + ".log")
+Get-ChildItem '$logDir' -Filter '$id-*.log' | Where-Object LastWriteTime -lt (Get-Date).AddDays(-7) | Remove-Item -ErrorAction SilentlyContinue
+try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 '$($Hub.TrimEnd("/"))/health' | Out-Null }
+catch { Add-Content `$log "`$(Get-Date -Format s) the hub isn't reachable (off the VPN?): skipped"; exit 0 }
+Add-Content `$log "===== `$(Get-Date -Format s) start"
+Get-Content -Raw -Encoding UTF8 '$promptFile' | & claude -p $allow 2>&1 | Out-File -Append -Encoding utf8 `$log
+Add-Content `$log "===== `$(Get-Date -Format s) end (exit `$LASTEXITCODE)"
+exit `$LASTEXITCODE
+"@ | Set-Content -Encoding UTF8 $runner
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -WorkingDirectory $Home_ `
+      -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runner`""
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $minutes)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+      -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes ([Math]::Max(20, $minutes - 5)))
+    Register-ScheduledTask -TaskPath $Folder -TaskName "Priority Hub agent - $id" -Action $action -Principal $principal `
+      -Trigger $trigger -Settings $settings -Force | Out-Null
+    Write-Host "Agent $($id): every $minutes min; prompt $promptFile; logs $logDir\$id-<date>.log"
+  }
+}
+Write-Host "`nSee them in Task Scheduler under 'Priority Hub' (Last Run Result 0x0 = fine). Remove them with: .\install-tasks.ps1 -Remove"

@@ -329,7 +329,7 @@ class Indexer:
                     for kind, label in (("ocr", "Text in image"), ("image_descriptions", "Image")):
                         if md5 and md5 in by_kind.get(kind, {}):
                             parts.append((kind, f"{label} {att.get('name', att_id)}", by_kind[kind][md5][0]))
-            for url in links.get(sid, []):
+            for url in dict.fromkeys(textproc.normalize_url(u) for u in links.get(sid, [])):
                 if url in by_kind.get("links", {}):
                     parts.append(("links", f"Linked page {url}", by_kind["links"][url][0]))
             if doc_id in by_kind.get("next_steps", {}) and sid == self._first_section(doc_id):

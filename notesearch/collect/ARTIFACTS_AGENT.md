@@ -22,7 +22,7 @@ In the Claude Code session on the work PC (while you're on the VPN), paste:
 ```
 
 Artifacts change less often than chats, so every two hours is plenty. If the Zoom and Teams agents run in the same
-session, run them one after the other. To run without a session, use Windows Task Scheduler with
+session, run them one after the other. To run without a session, run `install-tasks.ps1` from this folder (see README.md), or set up Windows Task Scheduler with
 `claude -p "<the prompt below>"`, after allowing the artifact tools and PowerShell in Claude Code's settings.
 
 ## The prompt

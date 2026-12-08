@@ -67,6 +67,8 @@ TOOLS = {
 REVIEW_TOOLS = {
     "pr_overview": "The pull request under review: title, description, author, branches, changed files, the review's "
                    "summary and findings, and the discussion on the PR. args: none",
+    "pr_discussion": "Everything said on the pull request as it is now: comments, review summaries, inline comments "
+                     "and approvals, by whom and when. Read it for what reviewers asked for. args: none",
     "pr_diff": "The diff of one changed file, with line numbers. args: path",
     "pr_file": "Read any file of the repository at the PR's latest commit. args: path, start_line, end_line "
                "(default the first 200 lines; at most 400 at a time)",
@@ -545,11 +547,17 @@ class Ask:
 
     def _review_tool(self, snap: dict, tool: str, a: dict, sources: dict) -> tuple[str, str]:
         pr, review = snap["pr"], snap["review"]
+        from .review import _discussion_text
         if tool == "pr_overview":
             files = "\n".join(f"- {f['path']} ({f['status']})" for f in pr.get("files", []))
-            disc = "\n".join(pr.get("discussion") or [])[-6000:] or "(no comments)"
-            return (f"{self._review_brief(snap)}\n\nDescription:\n{pr.get('description', '')[:4000]}\n\nChanged files:\n"
-                    f"{files}\n\nDiscussion on the PR (newest last):\n{disc}"), "read the PR overview"
+            disc = _discussion_text(pr.get("discussion") or [], 2500) or "(no comments)"
+            return (f"{self._review_brief(snap)}\n\nDiscussion on the PR (newest last; pr_discussion has more):\n{disc}"
+                    f"\n\nDescription:\n{pr.get('description', '')[:1500]}\n\nChanged files:\n{files}"), \
+                "read the PR overview"
+        if tool == "pr_discussion":
+            disc = _discussion_text(pr.get("discussion") or [], MAX_OBSERVATION - 200) or "(no comments)"
+            return (f"Discussion on the PR as it is now, oldest first (bot output shown as one line):\n{disc}",
+                    f"read the PR discussion ({len(pr.get('discussion') or [])} comment(s))")
         if tool == "pr_diff":
             path = str(a.get("path") or "").lstrip("/")
             f = next((x for x in pr.get("files", []) if x["path"] == path), None)

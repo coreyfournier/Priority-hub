@@ -28,8 +28,18 @@ Needs Python 3.10 or later; nothing else to install. Outlook desktop also needs 
 
    It checks for due connectors every minute, and keeps its progress and sign-in tokens in
    `%USERPROFILE%\.notesearch\state` (only on that PC).
-4. To start it at sign-in: Task Scheduler > Create Task > trigger "At log on", action `pyw.exe` (no window) with the
-   same arguments, "Start in" = the project folder.
+4. To run it without a window, and the push agents (Teams, Zoom, artifacts) without an open Claude Code session, let
+   Task Scheduler do it. From the project folder, in PowerShell:
+
+   ```
+   .\notesearch\collect\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York
+   ```
+
+   This registers, for you only: the collector at log-on (restarted if it stops), and each agent every 30 minutes to
+   2 hours as its instructions say, skipped while the hub can't be reached. Options: `-Agents teams,zoom` for some
+   agents only, `-Every 20` for another interval, `-NoCollector` or `-NoAgents`, `-AllowedTools` to pass Claude Code
+   the tools an agent needs (it can't stop to ask when it runs unattended), and `-Remove` to take everything away.
+   Logs are in `%USERPROFILE%\.notesearch\logs`. Run it again after updating the project, to refresh the prompts.
 
 The PC must reach the NAS on port 8767: at home, or over your VPN.
 

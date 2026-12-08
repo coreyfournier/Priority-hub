@@ -232,6 +232,8 @@ class Priorities:
         if not owner:
             return False
         o = " ".join(owner.lower().replace(".", " ").split())
+        if o in ("me", "i", "myself"):
+            return True  # commitments in the user's own notes
         for n in self.my_names():
             if o == n or o.split()[0] == n or (" " in n and (o in n or n in o)):
                 return True
@@ -352,6 +354,30 @@ class Priorities:
                         "people": [r["author"]], "note_id": "", "section_id": "", "url": r["url"] or r["pr_url"],
                         "waiting": r["kind"] == "reply", "text": r["body"],
                         "extra": {"review_id": r["review_id"], "event_id": r["event_id"]}})
+        return out
+
+    # ------------------------------------------------------------ your own pull requests that need you
+
+    def _my_prs(self) -> list[dict]:
+        if not self.reviews:
+            return []
+        try:
+            data = self.reviews.my_prs(max_age=600)  # Focus can show a PR a few minutes late; the My PRs page is live
+        except Exception:
+            log.exception("your pull requests are unavailable")
+            return []
+        out = []
+        for pr in data["prs"]:
+            if not pr["needs"]:
+                continue
+            when = (pr["activity"] or pr["created"] or "")[:10] or None
+            out.append({"key": "mypr:" + hashlib.sha1(f"{pr['url']}|{pr['marker']}".encode()).hexdigest()[:16],
+                        "kind": "my_pr", "title": pr["title"], "detail": f"your PR · {pr['repo']} #{pr['number']}",
+                        "date": when, "due": None, "people": [n["who"] for n in pr["new"]], "note_id": "",
+                        "section_id": "", "url": pr["url"],
+                        "waiting": any(n["weight"] >= 15 for n in pr["needs"]),
+                        "text": "\n".join(f"{n['who']}: {n['body']}" for n in pr["new"])[:1500],
+                        "extra": {"needs": pr["needs"], "host": pr["host"], "number": pr["number"]}})
         return out
 
     # ------------------------------------------------------------ Azure DevOps tickets assigned to you
@@ -534,6 +560,10 @@ class Priorities:
         elif c["extra"].get("verdict") == "check":
             reasons.append(c["extra"].get("reason") or "check their change")
         age = (today - written).days
+        if c["kind"] == "my_pr":
+            for n in c["extra"].get("needs", []):
+                score += n["weight"] / 2
+                reasons.append(n["text"])
         if c["kind"] == "ticket":
             score += 8
             reasons.append("assigned to you in Azure DevOps")
@@ -755,7 +785,8 @@ class Priorities:
         """The ranked list. Filters (open items only): bands (P1..P4), days (written in the last N days), kinds (todo,
         next_step, message, review), limit. Pinned items and items due within a week are always kept."""
         s = self.settings_fn()
-        candidates = self._todos() + self._steps() + self._review_activity() + self._requests() + self._tickets()
+        candidates = (self._todos() + self._steps() + self._review_activity() + self._requests() + self._tickets()
+                      + self._my_prs())
         if self.reports:
             try:
                 candidates += self.reports.candidates(int(s.get("priority_request_days", 7)))
@@ -802,7 +833,7 @@ class Priorities:
             cutoff = (self.today() - timedelta(days=days)).isoformat() if days else ""
             soon = (self.today() + timedelta(days=7)).isoformat()
             group = {"todo": "todo", "ns_todo": "todo", "next_step": "next_step", "email": "message", "chat": "message", "report": "message",
-                     "review_reply": "review", "ticket": "ticket"}
+                     "review_reply": "review", "my_pr": "review", "ticket": "ticket"}
 
             def keep(i):
                 if i["pinned"] or (i.get("due") and i["due"] <= soon):

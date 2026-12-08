@@ -332,14 +332,39 @@ def without_owner(names: set[str], owner_names: set[str]) -> set[str]:
 _BARE_URL = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
 
 
+_TRACKING = re.compile(r"^(utm_[a-z]+|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|igshid|si|ref_src|_hsenc|_hsmkt)$", re.I)
+
+
+def normalize_url(url: str) -> str:
+    """One spelling per page, so a link is fetched and summarized once wherever it appears: lower-case scheme and
+    host, no default port, no #fragment (the server sends the same page), no tracking parameters, no trailing slash."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    url = (url or "").strip()
+    try:
+        p = urlsplit(url)
+        host = (p.hostname or "").lower()
+        port = p.port
+    except ValueError:
+        return url
+    if p.scheme.lower() not in ("http", "https") or not host:
+        return url
+    scheme = p.scheme.lower()
+    netloc = host + (f":{port}" if port and not (scheme == "http" and port == 80 or scheme == "https" and port == 443) else "")
+    if p.username:
+        netloc = f"{p.username}{':' + p.password if p.password else ''}@{netloc}"
+    query = urlencode([(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if not _TRACKING.match(k)])
+    path = p.path.rstrip("/") if len(p.path) > 1 else ""
+    return urlunsplit((scheme, netloc, path, query, ""))
+
+
 def section_links(section: Section) -> list[tuple[str, str]]:
-    """Links from anchors plus bare URLs in the text, de-duplicated, http(s) only."""
+    """Links from anchors plus bare URLs in the text, de-duplicated (by normalize_url), http(s) only."""
     found = {}
     for href, text in section.links:
         if href and href.lower().startswith(("http://", "https://")):
-            found.setdefault(href.strip(), text)
+            found.setdefault(normalize_url(href), text)
     for url in _BARE_URL.findall(section.text):
-        found.setdefault(url.rstrip(".,;:"), "")
+        found.setdefault(normalize_url(url.rstrip(".,;:")), "")
     return list(found.items())
 
 
