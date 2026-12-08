@@ -28,6 +28,19 @@ log = logging.getLogger("notesearch.hub")
 
 MAX_OBSERVATION = 6000
 MAX_TRANSCRIPT = 70_000
+# How hard a conversation works, chosen on the Ask page (a follow-up keeps its conversation's choice unless changed).
+# model: which setting gives the default model (the person can name another); steps: None = the ask_max_steps setting;
+# observation: characters kept of each tool result; transcript: characters of research kept in the prompt (newest);
+# earlier/earlier_chars: earlier turns of the conversation shown, and how much of each answer; answer: max tokens.
+MODES = {
+    "fast": {"model": "planner_model", "steps": 4, "observation": 3000, "transcript": 30_000, "earlier": 2,
+             "earlier_chars": 1500, "answer": 4000},
+    "balanced": {"model": "ask_model", "steps": None, "observation": MAX_OBSERVATION, "transcript": MAX_TRANSCRIPT,
+                 "earlier": 4, "earlier_chars": 3000, "answer": 8000},
+    "deep": {"model": "review_model", "steps": 16, "observation": 12_000, "transcript": 200_000, "earlier": 8,
+             "earlier_chars": 6000, "answer": 16_000},
+}
+MODEL_NAME = re.compile(r"[\w.\-:/]{1,100}")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS asks (
     id        TEXT PRIMARY KEY,
@@ -49,7 +62,9 @@ CREATE TABLE IF NOT EXISTS asks (
 # added after the first version (added on start-up when missing)
 ASK_COLUMNS = {"review_id": "TEXT NOT NULL DEFAULT ''",  # a question about a PR review
                "scope": "TEXT NOT NULL DEFAULT ''",      # or about the Focus list ("focus") or to-dos ("todos")
-               "documents": "TEXT NOT NULL DEFAULT '[]'"}  # documents this question wrote or revised
+               "documents": "TEXT NOT NULL DEFAULT '[]'",  # documents this question wrote or revised
+               "mode": "TEXT NOT NULL DEFAULT ''",          # fast, balanced or deep ('' = balanced)
+               "model_choice": "TEXT NOT NULL DEFAULT ''"}  # a model the person picked ('' = the mode's default)
 SCOPES = ("focus", "todos")
 
 TOOLS = {
@@ -283,15 +298,36 @@ class Ask:
         self.get(ask_id)
         self._update(ask_id, rating=rating, rating_note=(note or "")[:2000])
 
-    def start(self, question: str, parent_id: str = "", review_id: str = "", scope: str = "") -> dict:
+    def mode(self, mode: str = "", model_choice: str = "") -> dict:
+        """What a question runs with: its mode's limits and the model (the person's pick, else the mode's default)."""
+        s = self.settings_fn()
+        m = MODES.get(mode or "balanced", MODES["balanced"])
+        steps = m["steps"] or int(s.get("ask_max_steps", 8))
+        model = model_choice or s.get(m["model"]) or s.get("ask_model", "")
+        return {**m, "name": mode or "balanced", "steps": min(steps, 20), "model": model}
+
+    def modes(self) -> dict:
+        """The choices for the Ask page: each mode's default model and limits."""
+        return {k: {"model": self.mode(k)["model"], "steps": self.mode(k)["steps"], "transcript": v["transcript"],
+                    "answer": v["answer"]} for k, v in MODES.items()}
+
+    def start(self, question: str, parent_id: str = "", review_id: str = "", scope: str = "",
+              mode: str | None = None, model: str | None = None) -> dict:
+        """mode / model None: a follow-up keeps its conversation's; a new question uses balanced and the default."""
         question = (question or "").strip()
         if not question:
             raise ValueError("ask a question")
+        if mode not in (None, "") and mode not in MODES:
+            raise ValueError(f"mode must be one of {', '.join(MODES)}")
+        if model not in (None, "") and not MODEL_NAME.fullmatch(str(model)):
+            raise ValueError("model must be a model name")
         if scope and scope not in SCOPES and not scope.startswith("msg:item:"):
             raise ValueError(f"scope must be one of {', '.join(SCOPES)}, or msg:<a Focus chat or email>")
         if parent_id:
-            parent = self.get(parent_id)  # a follow-up stays on the same review or list
+            parent = self.get(parent_id)  # a follow-up stays on the same review or list, mode and model
             review_id, scope = parent.get("review_id") or review_id, parent.get("scope") or scope
+            mode = parent.get("mode") or "" if mode is None else mode
+            model = parent.get("model_choice") or "" if model is None else model
         if scope and not self.priorities:
             raise ValueError("Focus is not available")
         if review_id:
@@ -300,12 +336,13 @@ class Ask:
             if self.reviews.get(review_id)["status"] != "done":
                 raise ValueError("the review hasn't finished")
         ask_id = uuid.uuid4().hex[:12]
-        model = self.settings_fn().get("ask_model", "")
+        mode, model = mode or "", (model or "").strip()
+        run = self.mode(mode, model)
         with self.db.lock:
             self.db.conn.execute("INSERT INTO asks (id, user_id, parent_id, question, status, model, created, review_id, "
-                                 "scope) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)",
-                                 (ask_id, self.user, parent_id or "", question[:4000], model, time.time(), review_id or "",
-                                  "" if review_id else scope or ""))
+                                 "scope, mode, model_choice) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
+                                 (ask_id, self.user, parent_id or "", question[:4000], run["model"], time.time(),
+                                  review_id or "", "" if review_id else scope or "", mode, model))
             self.db.conn.commit()
         threading.Thread(target=self._run, args=(ask_id,), name=f"ask-{ask_id}", daemon=True).start()
         return self.get(ask_id)
@@ -317,37 +354,39 @@ class Ask:
         for i in ids:
             a = self.get(i)
             yield json.dumps({k: a.get(k) for k in ("id", "parent_id", "question", "steps", "answer", "sources", "model",
-                                                    "rating", "rating_note", "created", "review_id", "scope")},
+                                                    "rating", "rating_note", "created", "review_id", "scope", "mode")},
                              ensure_ascii=False) + "\n"
 
     # ------------------------------------------------------------ the loop
 
-    def _llm(self, client, prompt: str, brief: str = "", kind: str = "") -> dict:
+    def _llm(self, client, prompt: str, brief: str = "", kind: str = "", run: dict | None = None) -> dict:
         """One step. Gemini Flash sometimes returns nothing for this kind of prompt (Google's filter drops a malformed
         native function call it attempted: finish_reason MALFORMED_FUNCTION_CALL); that step is then retried on the
         planner model, which doesn't do this."""
-        reply = self._llm_once(client, prompt, brief, kind, "")
+        run = run or self.mode()
+        reply = self._llm_once(client, prompt, brief, kind, run["model"], run)
         fallback = self.settings_fn().get("planner_model", "")
-        if not reply.get("tool") and not reply.get("answer") and fallback and fallback != self.settings_fn().get("ask_model"):
-            log.info("ask: empty reply from the ask model; retrying this step on %s", fallback)
-            retry = self._llm_once(client, prompt, brief, kind, fallback)
+        if not reply.get("tool") and not reply.get("answer") and fallback and fallback != run["model"]:
+            log.info("ask: empty reply from %s; retrying this step on %s", run["model"], fallback)
+            retry = self._llm_once(client, prompt, brief, kind, fallback, run)
             if retry.get("tool") or retry.get("answer"):
                 return retry
         return reply
 
-    def _llm_once(self, client, prompt: str, brief: str, kind: str, model: str) -> dict:
+    def _llm_once(self, client, prompt: str, brief: str, kind: str, model: str, run: dict | None = None) -> dict:
         s = self.settings_fn()
+        run = run or self.mode()
         extra, guide = {"review": (REVIEW_TOOLS, REVIEW_GUIDE), "focus": (FOCUS_TOOLS, FOCUS_GUIDE),
                         "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE)}.get(kind, ({}, ""))
         tools = {**TOOLS, **extra, **(DOC_TOOLS if self.documents else {})}
         system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
-                           int(s.get("ask_max_steps", 8))) + (DOC_GUIDE if self.documents else "") + \
+                           run["steps"]) + (DOC_GUIDE if self.documents else "") + \
             (guide % brief if guide else "")
         for attempt in range(4):
             r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
-                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": model or s.get("ask_model", ""),
+                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": model or run["model"],
                                   "prompt": prompt, "system": system,
-                                  "max_tokens": 8000, "purpose": "ask", "json": True}, timeout=300)
+                                  "max_tokens": run["answer"], "purpose": "ask", "json": True}, timeout=300)
             if r.status_code < 400:
                 text = r.json()["text"]
                 objs = [_step(o) for o in _objects(text)]
@@ -369,9 +408,9 @@ class Ask:
         return " / ".join(names) if names else "the person whose notes these are"
 
     def _run(self, ask_id: str) -> None:
-        s = self.settings_fn()
-        max_steps = int(s.get("ask_max_steps", 8))
         a = self.get(ask_id)
+        run = self.mode(a.get("mode") or "", a.get("model_choice") or "")
+        max_steps = run["steps"]
         earlier = self.thread(ask_id)[:-1]
         sources: dict[str, dict] = {}
         for prev in earlier:
@@ -398,8 +437,8 @@ class Ask:
                 n, nudges = 0, 0
                 while True:
                     prompt = self._prompt(a["question"], earlier, steps, observations, final=n >= max_steps,
-                                          documents=self._thread_documents(earlier, written))
-                    reply = self._llm(client, prompt, brief, kind)
+                                          documents=self._thread_documents(earlier, written), run=run)
+                    reply = self._llm(client, prompt, brief, kind, run)
                     if not reply.get("answer") and not reply.get("tool"):
                         log.warning("ask %s: a reply with no tool call or answer: %r", ask_id, reply.get("raw", "")[:600])
                     if not reply.get("answer") and not reply.get("tool") and nudges < 3 and n < max_steps:
@@ -434,19 +473,20 @@ class Ask:
                         obs, summary = f"error: {e}", f"error: {str(e)[:120]}"
                     steps.append({"thought": str(reply.get("thought") or "")[:500], "tool": tool, "args": args,
                                   "summary": summary})
-                    observations.append(obs[:MAX_OBSERVATION])
+                    observations.append(obs[:run["observation"]])
                     self._update(ask_id, steps=steps, **({"documents": written} if written else {}))
         except Exception as e:
             if not isinstance(e, RuntimeError):
                 log.error("ask %s failed:\n%s", ask_id, traceback.format_exc())
             self._update(ask_id, steps=steps, status="failed", error=str(e)[:1000], finished=time.time())
 
-    def _prompt(self, question, earlier, steps, observations, final, documents=None) -> str:
+    def _prompt(self, question, earlier, steps, observations, final, documents=None, run=None) -> str:
+        run = run or self.mode()
         parts = [f"Today is {self.today():%A, %B %d, %Y}."]
         if earlier:
             parts.append("Earlier in this conversation:")
-            for e in earlier[-4:]:
-                parts.append(f"Q: {e['question']}\nA: {e['answer'][:3000]}")
+            for e in earlier[-run["earlier"]:]:
+                parts.append(f"Q: {e['question']}\nA: {e['answer'][:run['earlier_chars']]}")
         parts.append(f"Question: {question}")
         if documents:
             parts.append("Documents written in this conversation (revise them with revise_document):\n" +
@@ -455,8 +495,8 @@ class Ask:
         for st, obs in zip(steps, observations):
             trail.append(f"Step: {st['tool']} {json.dumps(st['args'])}\nResult:\n{obs}")
         text = "\n\n".join(trail)
-        if len(text) > MAX_TRANSCRIPT:  # keep the newest results when it gets long
-            text = "… (earlier results trimmed)\n" + text[-MAX_TRANSCRIPT:]
+        if len(text) > run["transcript"]:  # keep the newest results when it gets long
+            text = "… (earlier results trimmed)\n" + text[-run["transcript"]:]
         if text:
             parts.append("Steps so far:\n" + text)
         if final:

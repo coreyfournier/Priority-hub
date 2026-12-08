@@ -580,6 +580,14 @@ as "next_steps". The step is redone only when the transcript text or the model c
 
 - **Each step:** the model returns JSON with either a tool call or the final answer. It gets at most `ask_max_steps`
   (default 8) tool calls, then is told to answer.
+- **Fast / Balanced / Deep** (`MODES`), picked above the question box, with an optional model that overrides the
+  mode's default. A follow-up keeps its conversation's choice unless changed. The question records the model it ran on.
+
+  | Mode | Default model | Steps | Each tool result | Research kept | Earlier turns | Answer |
+  |---|---|---|---|---|---|---|
+  | Fast | `planner_model` | 4 | 3,000 chars | 30,000 chars | 2 × 1,500 | 4,000 tokens |
+  | Balanced | `ask_model` | `ask_max_steps` | 6,000 | 70,000 | 4 × 3,000 | 8,000 |
+  | Deep | `review_model` | 16 | 12,000 | 200,000 | 8 × 6,000 | 16,000 |
 - **Tools** are read-only, through the server's REST API, plus Focus from the hub:
   - `search_notes`, `read_note`, `notes_on_date`
   - `open_todos`, `meeting_next_steps`, `whats_next`

@@ -3635,15 +3635,52 @@ function askSettings(st) {
       } }, "Save"), msg));
 }
 
-function askInput(parentId) {
+// How hard Ask works: Fast / Balanced / Deep set the default model, steps and how much context it keeps; a model can be
+// picked over the mode's default. A conversation keeps its choice for its follow-ups (shown, and changeable, there).
+const ASK_MODES = [["fast", "Fast", "Quick answers: a small model, 4 steps, less context"],
+  ["balanced", "Balanced", "The usual: the Ask model and your step setting"],
+  ["deep", "Deep", "Harder questions and documents: the PR review model, up to 16 steps, about 3× the context, longer answers"]];
+let askModeInfo = null;
+async function loadAskModes() {
+  if (askModeInfo) return askModeInfo;
+  const [r, m] = await Promise.all([api(`${HUB}/ask`, { limit: 1 }).catch(() => ({})), api("/admin/cloud/models").catch(() => ({ models: [] }))]);
+  askModeInfo = { modes: r.modes || {}, models: m.models || [] };
+  return askModeInfo;
+}
+
+function askChoice(current) {
+  let mode = current.mode || "balanced";
+  const listId = `ask-models-${Math.random().toString(36).slice(2)}`;
+  const model = h("input", { class: "ask-model", list: listId, value: current.model || "", size: 22, title: "Use this model for this conversation (empty: the mode's default)" });
+  const list = h("datalist", { id: listId });
+  const buttons = ASK_MODES.map(([k, label, tip]) => h("button", { type: "button", class: "chip" + (k === mode ? " on" : ""), title: tip, "aria-pressed": String(k === mode),
+    onclick: () => { mode = k; buttons.forEach((b, i) => { const on = ASK_MODES[i][0] === k; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }); hint(); } }, label));
+  const note = h("span", { class: "muted small" });
+  const hint = () => {
+    const info = askModeInfo && askModeInfo.modes[mode];
+    model.placeholder = info ? info.model : "default model";
+    note.textContent = info ? `${info.steps} steps` : "";
+  };
+  loadAskModes().then(info => {
+    list.replaceChildren(...[...new Set([...Object.values(info.modes).map(m => m.model), ...info.models])].filter(Boolean).map(m => h("option", { value: m })));
+    hint();
+  });
+  hint();
+  const el = h("div", { class: "row ask-choice" }, h("span", { class: "ask-modes", role: "group", "aria-label": "How hard to work" }, buttons),
+    h("label", { class: "inline small" }, "Model ", model, list), note);
+  return { el, value: () => ({ mode, model: model.value.trim() }) };
+}
+
+function askInput(parentId, current = {}) {
   const ta = h("textarea", { rows: parentId ? 2 : 3, placeholder: parentId ? "Ask a follow-up…" : "e.g. What did we decide about contractor access, and what's still open?" });
   const msg = h("span", { class: "save-note" });
+  const choice = askChoice(current);
   const form = h("form", { class: "ask-form", onsubmit: async e => {
     e.preventDefault();
     if (!ta.value.trim()) return;
-    try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "" }); go("ask", { id: a.id }); }
+    try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "", ...choice.value() }); go("ask", { id: a.id }); }
     catch (err) { flash(msg, err.message, false); }
-  } }, ta, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
+  } }, ta, choice.el, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
     h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
   ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
   return form;
@@ -3660,7 +3697,7 @@ async function showAsk(root, id) {
   if (last.status === "running") {
     askPoll = setTimeout(() => { if (route().view === "ask" && route().params.get("id") === id) showAsk(root, id); }, 2000);
   } else {
-    parts.push(askInput(last.id));
+    parts.push(askInput(last.id, { mode: last.mode, model: last.model_choice }));
   }
   root.replaceChildren(...parts);
   if (last.status === "running") root.querySelector(".ask-turn:last-of-type")?.scrollIntoView({ block: "end" });
@@ -3672,7 +3709,8 @@ function askTurn(a) {
     h("ol", null, a.steps.map(st => h("li", null,
       h("b", null, `${TOOL_LABEL[st.tool] || st.tool}: `), st.summary,
       st.thought ? h("div", { class: "muted small" }, st.thought) : null))));
-  const body = [h("div", { class: "ask-q" }, a.question), steps];
+  const how = `${(ASK_MODES.find(m => m[0] === (a.mode || "balanced")) || ASK_MODES[1])[1]} · ${a.model || "default model"}`;
+  const body = [h("div", { class: "ask-q" }, a.question, h("div", { class: "muted small ask-how" }, how)), steps];
   if (a.status === "running") body.push(h("div", { class: "loading" }, "Thinking…"));
   else if (a.status === "failed") body.push(h("div", { class: "alert" }, `Couldn't answer: ${a.error}`));
   else {

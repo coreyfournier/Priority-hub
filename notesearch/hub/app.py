@@ -779,9 +779,12 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def ask_start(request):
         b = await body_json(request)
+        mode, model = b.get("mode"), b.get("model")  # absent: a follow-up keeps its conversation's
         return JSONResponse(await run_in_threadpool(S(request).ask.start, str(b.get("question") or ""),
                                                     str(b.get("parent_id") or ""), str(b.get("review_id") or ""),
-                                                    str(b.get("scope") or "")), 201)
+                                                    str(b.get("scope") or ""),
+                                                    None if mode is None else str(mode),
+                                                    None if model is None else str(model)), 201)
 
     async def ask_history(request):
         q = request.query_params
@@ -793,7 +796,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                   q=q.get("q", ""), offset=offset, with_total=True)
         return JSONResponse({"asks": rows, "total": total,
                              "settings": {k: db.settings(U(request))[k] for k in
-                                                               ("ask_model", "ask_max_steps")}})
+                                                               ("ask_model", "ask_max_steps")},
+                             "modes": S(request).ask.modes()})
 
     async def ask_thread(request):
         return JSONResponse({"thread": S(request).ask.thread(request.path_params["ask_id"])})

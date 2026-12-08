@@ -758,3 +758,10 @@ details.repo summary > * { min-width: 0; }
 }
 .doc-sheet .md-table { display: block; overflow-x: auto; max-width: 100%; }
 .doc-sheet .md-table th, .doc-sheet .md-table td { word-break: normal; overflow-wrap: normal; }
+
+/* Ask: Fast / Balanced / Deep and the model */
+.ask-choice { flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; }
+.ask-modes { display: inline-flex; gap: 4px; }
+.ask-modes .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.ask-model { min-width: 12em; }
+.ask-how { font-weight: normal; margin-top: 2px; }
