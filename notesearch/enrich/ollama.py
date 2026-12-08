@@ -14,6 +14,7 @@ The pool tries endpoints in order and moves on when one is unavailable or fails 
 same model name, so their results are interchangeable; a cloud endpoint uses its own model.
 """
 import base64
+import contextvars
 import logging
 import threading
 import time
@@ -460,6 +461,19 @@ def make_endpoint(cfg: dict, queue: AgentQueue, cloud_key: str = "") -> BaseEndp
     raise ValueError(f"unknown endpoint type {kind}")
 
 
+# who a model call is for (set around a call made for the hub; 0 for the enricher's own work)
+CURRENT_USER: contextvars.ContextVar[int] = contextvars.ContextVar("current_user", default=0)
+
+
+def as_user(user: int, fn, *args, **kwargs):
+    """Run fn with CURRENT_USER set, so its spending is recorded under that person."""
+    token = CURRENT_USER.set(user)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        CURRENT_USER.reset(token)
+
+
 class Meter:
     """Cloud spending: records each request's tokens and estimated cost, and blocks cloud endpoints at the limits."""
 
@@ -469,7 +483,8 @@ class Meter:
 
     def record(self, endpoint: str, model: str, operation: str, input_tokens: int, output_tokens: int) -> None:
         try:
-            self.edb.record_usage(self.today().isoformat(), endpoint, model, operation, input_tokens, output_tokens)
+            self.edb.record_usage(self.today().isoformat(), endpoint, model, operation, input_tokens, output_tokens,
+                                  CURRENT_USER.get())
         except Exception:
             log.exception("could not record cloud usage")
 

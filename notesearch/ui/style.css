@@ -694,3 +694,7 @@ details.repo summary > * { min-width: 0; }
 .card .needs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .new-comments { margin: 6px 0 0; padding-left: 18px; font-size: 13px; }
 .new-comments li { margin: 2px 0; overflow-wrap: anywhere; }
+
+/* a setting shared by everyone (only an admin changes it) */
+.shared-tag { display: inline-block; font-size: 0.72em; font-weight: 600; letter-spacing: 0.02em; padding: 0 0.45em;
+  border-radius: 0.6em; border: 1px solid var(--line, #ccd); color: var(--muted, #667); vertical-align: 0.1em; cursor: help; }

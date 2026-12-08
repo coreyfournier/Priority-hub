@@ -20,6 +20,9 @@ from datetime import datetime
 
 import httpx
 
+from .. import migrate, users
+from ..users import OWNER
+
 log = logging.getLogger("notesearch.hub")
 
 MAX_OBSERVATION = 6000
@@ -27,6 +30,7 @@ MAX_TRANSCRIPT = 70_000
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS asks (
     id        TEXT PRIMARY KEY,
+    user_id   INTEGER NOT NULL,
     parent_id TEXT NOT NULL DEFAULT '',   -- the previous question in the same conversation
     question  TEXT NOT NULL,
     status    TEXT NOT NULL,              -- running, done, failed
@@ -178,29 +182,26 @@ def _fmt_list(items, fmt, limit=None):
 
 class Ask:
     def __init__(self, db, settings_fn, search_url, search_token, enricher_url, admin_token, priorities=None,
-                 today=None, owner_names=None):
-        self.db, self.settings_fn, self.priorities = db, settings_fn, priorities
+                 today=None, owner_names=None, user: int = OWNER):
+        self.db, self.settings_fn, self.priorities, self.user = db, settings_fn, priorities, user
         self.owner_names = list(owner_names or [])
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
         self.today = today or (lambda: datetime.now().date())
         self.reviews = None  # set by the hub: questions about a PR review use it
         with db.lock:
-            db.conn.executescript(SCHEMA)
-            have = {r[1] for r in db.conn.execute("PRAGMA table_info(asks)")}
-            for col, decl in ASK_COLUMNS.items():
-                if col not in have:
-                    db.conn.execute(f"ALTER TABLE asks ADD COLUMN {col} {decl}")
+            migrate.add_users(db.conn, SCHEMA, ("asks",), extra_columns={"asks": ASK_COLUMNS})
             db.conn.commit()
 
     # ------------------------------------------------------------ storage
 
     def get(self, ask_id: str) -> dict:
         with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM asks WHERE id = ?", (ask_id,)).fetchone()
+            r = self.db.conn.execute("SELECT * FROM asks WHERE id = ? AND user_id = ?", (ask_id, self.user)).fetchone()
         if not r:
             raise ValueError("no such question")
         d = dict(r)
+        d.pop("user_id", None)
         d["steps"], d["sources"] = json.loads(d["steps"]), json.loads(d["sources"])
         return d
 
@@ -220,7 +221,7 @@ class Ask:
         """Saved conversations, newest first: the latest question of each (only those about one review, or one scope,
         when given). With q, every question whose question or answer contains the words. With with_total, returns
         (rows, total)."""
-        where, args = [], []
+        where, args = ["user_id = ?"], [self.user]
         if review_id:
             where.append("review_id = ?"); args.append(review_id)
         elif scope:
@@ -230,7 +231,8 @@ class Ask:
             for w in words:
                 where.append("(question LIKE ? OR answer LIKE ?)"); args += [f"%{w}%", f"%{w}%"]
         else:
-            where.append("id NOT IN (SELECT parent_id FROM asks WHERE parent_id != '')")
+            where.append("id NOT IN (SELECT parent_id FROM asks WHERE user_id = ? AND parent_id != '')")
+            args.append(self.user)
         sql_where = " WHERE " + " AND ".join(where)
         with self.db.lock:
             rows = self.db.conn.execute(
@@ -246,8 +248,8 @@ class Ask:
             if k in fields:
                 fields[k] = json.dumps(fields[k])
         with self.db.lock:
-            self.db.conn.execute(f"UPDATE asks SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
-                                 (*fields.values(), ask_id))
+            self.db.conn.execute(f"UPDATE asks SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ? AND user_id = ?",
+                                 (*fields.values(), ask_id, self.user))
             self.db.conn.commit()
 
     def rate(self, ask_id: str, rating: str | None, note: str = "") -> None:
@@ -275,9 +277,9 @@ class Ask:
         ask_id = uuid.uuid4().hex[:12]
         model = self.settings_fn().get("ask_model", "")
         with self.db.lock:
-            self.db.conn.execute("INSERT INTO asks (id, parent_id, question, status, model, created, review_id, scope) "
-                                 "VALUES (?, ?, ?, 'running', ?, ?, ?, ?)",
-                                 (ask_id, parent_id or "", question[:4000], model, time.time(), review_id or "",
+            self.db.conn.execute("INSERT INTO asks (id, user_id, parent_id, question, status, model, created, review_id, "
+                                 "scope) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)",
+                                 (ask_id, self.user, parent_id or "", question[:4000], model, time.time(), review_id or "",
                                   "" if review_id else scope or ""))
             self.db.conn.commit()
         threading.Thread(target=self._run, args=(ask_id,), name=f"ask-{ask_id}", daemon=True).start()
@@ -285,7 +287,8 @@ class Ask:
 
     def export(self):
         with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM asks WHERE status = 'done' ORDER BY created")]
+            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM asks WHERE user_id = ? AND status = 'done' "
+                                                      "ORDER BY created", (self.user,))]
         for i in ids:
             a = self.get(i)
             yield json.dumps({k: a.get(k) for k in ("id", "parent_id", "question", "steps", "answer", "sources", "model",
@@ -315,7 +318,7 @@ class Ask:
         system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
                            int(s.get("ask_max_steps", 8))) + (guide % brief if guide else "")
         for attempt in range(4):
-            r = client.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
+            r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
                             json={"endpoint": s.get("review_endpoint", "cloud"), "model": model or s.get("ask_model", ""),
                                   "prompt": prompt, "system": system,
                                   "max_tokens": 8000, "purpose": "ask", "json": True}, timeout=300)
@@ -608,7 +611,7 @@ class Ask:
     # ------------------------------------------------------------ tools
 
     def _get(self, client, path: str, **params) -> dict | list:
-        headers = {"Authorization": f"Bearer {self.search_token}"} if self.search_token else {}
+        headers = users.headers(self.user, self.search_token) if self.search_token else {}
         r = client.get(f"{self.search_url}/api/v1/{path}",
                        params={k: v for k, v in params.items() if v not in (None, "")}, headers=headers, timeout=60)
         if r.status_code >= 400:

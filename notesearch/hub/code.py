@@ -16,6 +16,9 @@ import time
 import uuid
 from pathlib import Path
 
+from .. import migrate
+from ..users import OWNER
+
 STATUSES = ("active", "legacy", "deprecated", "archived")
 USER_FIELDS = ("searchable", "index_code", "aliases", "description", "project", "version", "status", "same_as",
                "branch")
@@ -23,7 +26,8 @@ MAX_FILE_CHARS = 1_000_000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
-    key            TEXT PRIMARY KEY,      -- github:owner/name or ado:org/project/name
+    user_id        INTEGER NOT NULL,
+    key            TEXT NOT NULL,         -- github:owner/name or ado:org/project/name
     connector      TEXT NOT NULL,
     host           TEXT NOT NULL,         -- github or ado
     full_name      TEXT NOT NULL,
@@ -53,17 +57,19 @@ CREATE TABLE IF NOT EXISTS repos (
     indexed_at     REAL,
     files          INTEGER NOT NULL DEFAULT 0,
     bytes          INTEGER NOT NULL DEFAULT 0,
-    code_message   TEXT NOT NULL DEFAULT ''
+    code_message   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_id, key)
 );
 CREATE TABLE IF NOT EXISTS files (
     id       INTEGER PRIMARY KEY,
+    user_id  INTEGER NOT NULL,
     repo     TEXT NOT NULL,
     path     TEXT NOT NULL,
     language TEXT NOT NULL DEFAULT '',
     size     INTEGER NOT NULL,
     content  TEXT NOT NULL,
     sync     TEXT NOT NULL DEFAULT '',
-    UNIQUE (repo, path)
+    UNIQUE (user_id, repo, path)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, content, content='files', content_rowid='id',
                                                        tokenize='trigram');
@@ -94,7 +100,8 @@ class CodeStore:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
-        self.conn.executescript(SCHEMA)
+        # each person's repositories and code are their own (two people may both have the same repository)
+        migrate.add_users(self.conn, SCHEMA, ("repos", "files"))
         self.lock = threading.RLock()
         self.version = 0          # code or catalog changed: publish a new code snapshot
         self.catalog_version = 0  # catalog changed: re-annotate ingested items in the sources snapshot
@@ -104,6 +111,7 @@ class CodeStore:
 
     def _row(self, r) -> dict:
         d = dict(r)
+        d.pop("user_id", None)
         d["aliases"] = json.loads(d["aliases"] or "[]")
         d["external"] = json.loads(d["external"] or "{}")
         d["searchable"], d["index_code"] = bool(d["searchable"]), bool(d["index_code"])
@@ -111,16 +119,17 @@ class CodeStore:
         d["label"] = repo_label(d)
         return d
 
-    def repos(self) -> list[dict]:
+    def repos(self, user: int = OWNER) -> list[dict]:
         with self.lock:
-            return [self._row(r) for r in self.conn.execute("SELECT * FROM repos ORDER BY host, lower(full_name)")]
+            return [self._row(r) for r in self.conn.execute("SELECT * FROM repos WHERE user_id = ? ORDER BY host, "
+                                                            "lower(full_name)", (user,))]
 
-    def repo(self, key: str) -> dict | None:
+    def repo(self, key: str, user: int = OWNER) -> dict | None:
         with self.lock:
-            r = self.conn.execute("SELECT * FROM repos WHERE key = ?", (key,)).fetchone()
+            r = self.conn.execute("SELECT * FROM repos WHERE user_id = ? AND key = ?", (user, key)).fetchone()
         return self._row(r) if r else None
 
-    def discovered(self, connector: str, repos: list[dict]) -> int:
+    def discovered(self, connector: str, repos: list[dict], user: int = OWNER) -> int:
         """Upsert what a connector found; settings made on the Admin page are kept."""
         now = time.time()
         n = 0
@@ -130,14 +139,14 @@ class CodeStore:
                 if not re.fullmatch(r"(github|ado):[^\s]{3,300}", key):
                     continue
                 self.conn.execute(
-                    "INSERT INTO repos (key, connector, host, full_name, name, web_url, default_branch, archived, fork, "
-                    "source_description, pushed_at, external, first_seen, last_seen) VALUES "
-                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET "
+                    "INSERT INTO repos (user_id, key, connector, host, full_name, name, web_url, default_branch, archived, "
+                    "fork, source_description, pushed_at, external, first_seen, last_seen) VALUES "
+                    "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, key) DO UPDATE SET "
                     "connector = excluded.connector, full_name = excluded.full_name, name = excluded.name, "
                     "web_url = excluded.web_url, default_branch = excluded.default_branch, archived = excluded.archived, "
                     "fork = excluded.fork, source_description = excluded.source_description, "
                     "pushed_at = excluded.pushed_at, external = excluded.external, last_seen = excluded.last_seen",
-                    (key, connector, key.split(":", 1)[0], str(r.get("full_name") or key.split(":", 1)[1])[:300],
+                    (user, key, connector, key.split(":", 1)[0], str(r.get("full_name") or key.split(":", 1)[1])[:300],
                      str(r.get("name") or "")[:200], str(r.get("web_url") or "")[:500],
                      str(r.get("default_branch") or "")[:200], int(bool(r.get("archived"))), int(bool(r.get("fork"))),
                      str(r.get("description") or "")[:2000], str(r.get("pushed_at") or "")[:40],
@@ -147,7 +156,7 @@ class CodeStore:
             self.version += 1
         return n
 
-    def update(self, keys: list[str], changes: dict) -> list[dict]:
+    def update(self, keys: list[str], changes: dict, user: int = OWNER) -> list[dict]:
         unknown = set(changes) - set(USER_FIELDS)
         if unknown:
             raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}")
@@ -180,45 +189,45 @@ class CodeStore:
             clean["status"] = changes["status"]
         if "same_as" in changes:
             target = changes["same_as"] or ""
-            if not isinstance(target, str) or (target and (target in keys or not self.repo(target))):
+            if not isinstance(target, str) or (target and (target in keys or not self.repo(target, user))):
                 raise ValueError("same_as must be the key of another known repository, or empty")
             clean["same_as"] = target
         with self.lock:
             for k in keys:
-                if not self.repo(k):
+                if not self.repo(k, user):
                     raise ValueError(f"unknown repository {k}")
             sets = ", ".join(f"{f} = ?" for f in clean)
             if sets:
-                self.conn.executemany(f"UPDATE repos SET {sets} WHERE key = ?",
-                                      [(*clean.values(), k) for k in keys])
+                self.conn.executemany(f"UPDATE repos SET {sets} WHERE user_id = ? AND key = ?",
+                                      [(*clean.values(), user, k) for k in keys])
             # code is kept only for searchable primaries with code indexing on
             for k in keys:
-                r = self.repo(k)
+                r = self.repo(k, user)
                 if not (r["searchable"] and r["index_code"] and not r["same_as"]):
-                    self._drop_code(k)
+                    self._drop_code(k, user)
             self.conn.commit()
             self.version += 1
             self.catalog_version += 1
-        return [self.repo(k) for k in keys]
+        return [self.repo(k, user) for k in keys]
 
-    def selected_repos(self, connector: str) -> list[str]:
+    def selected_repos(self, connector: str, user: int = OWNER) -> list[str]:
         """Keys of this connector's repositories chosen for collecting (directly, or through a chosen "same as")."""
         with self.lock:
             return [r[0] for r in self.conn.execute(
-                "SELECT r.key FROM repos r LEFT JOIN repos p ON p.key = r.same_as "
-                "WHERE r.connector = ? AND (r.searchable = 1 OR p.searchable = 1)", (connector,))]
+                "SELECT r.key FROM repos r LEFT JOIN repos p ON p.user_id = r.user_id AND p.key = r.same_as "
+                "WHERE r.user_id = ? AND r.connector = ? AND (r.searchable = 1 OR p.searchable = 1)", (user, connector))]
 
-    def repo_counts(self) -> dict[str, dict]:
+    def repo_counts(self, user: int = OWNER) -> dict[str, dict]:
         """connector -> {"found": repositories listed, "chosen": repositories chosen for collecting}."""
         with self.lock:
             return {r[0]: {"found": r[1], "chosen": r[2] or 0} for r in self.conn.execute(
-                "SELECT connector, count(*), sum(searchable) FROM repos GROUP BY connector")}
+                "SELECT connector, count(*), sum(searchable) FROM repos WHERE user_id = ? GROUP BY connector", (user,))}
 
-    def code_repos(self, connector: str) -> list[dict]:
+    def code_repos(self, connector: str, user: int = OWNER) -> list[dict]:
         """Repositories whose code this connector should fetch."""
         with self.lock:
-            rows = self.conn.execute("SELECT * FROM repos WHERE connector = ? AND searchable = 1 AND index_code = 1 "
-                                     "AND same_as = ''", (connector,)).fetchall()
+            rows = self.conn.execute("SELECT * FROM repos WHERE user_id = ? AND connector = ? AND searchable = 1 AND "
+                                     "index_code = 1 AND same_as = ''", (user, connector)).fetchall()
         out = []
         for d in map(self._row, rows):
             branch = d["branch"] or d["default_branch"]
@@ -228,11 +237,11 @@ class CodeStore:
                         "external": d["external"], "web_url": d["web_url"]})
         return out
 
-    def annotation(self, key: str) -> dict | None:
-        r = self.repo(key)
+    def annotation(self, key: str, user: int = OWNER) -> dict | None:
+        r = self.repo(key, user)
         if not r:
             return None
-        primary = self.repo(r["same_as"]) if r["same_as"] else None
+        primary = self.repo(r["same_as"], user) if r["same_as"] else None
         return {"searchable": r["searchable"] or bool(primary and primary["searchable"]), "label": r["label"],
                 "full_name": r["full_name"], "aliases": r["aliases"], "project": r["project"],
                 "version": r["version"], "status": r["status"], "description": r["description"],
@@ -240,18 +249,18 @@ class CodeStore:
 
     # ------------------------------------------------------------ code sync
 
-    def begin(self, connector: str, key: str, commit: str) -> str:
-        r = self.repo(key)
+    def begin(self, connector: str, key: str, commit: str, user: int = OWNER) -> str:
+        r = self.repo(key, user)
         if not r or r["connector"] != connector:
             raise ValueError(f"unknown repository {key} for connector {connector}")
         sync = uuid.uuid4().hex
-        self.syncs[sync] = {"key": key, "commit": commit, "branch": r["branch"] or r["default_branch"],
+        self.syncs[sync] = {"user": user, "key": key, "commit": commit, "branch": r["branch"] or r["default_branch"],
                             "started": time.time(), "files": 0}
         return sync
 
-    def add_files(self, sync: str, files: list[dict]) -> int:
+    def add_files(self, sync: str, files: list[dict], user: int = OWNER) -> int:
         s = self.syncs.get(sync)
-        if not s:
+        if not s or s["user"] != user:
             raise ValueError("unknown or expired sync; start again")
         n = 0
         with self.lock:
@@ -260,42 +269,45 @@ class CodeStore:
                 if not path or not isinstance(content, str) or len(content) > MAX_FILE_CHARS:
                     continue
                 self.conn.execute(
-                    "INSERT INTO files (repo, path, language, size, content, sync) VALUES (?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT (repo, path) DO UPDATE SET language = excluded.language, size = excluded.size, "
+                    "INSERT INTO files (user_id, repo, path, language, size, content, sync) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (user_id, repo, path) DO UPDATE SET language = excluded.language, size = excluded.size, "
                     "content = excluded.content, sync = excluded.sync WHERE files.content != excluded.content",
-                    (s["key"], path[:1000], str(f.get("language") or "")[:40], len(content), content, sync))
+                    (user, s["key"], path[:1000], str(f.get("language") or "")[:40], len(content), content, sync))
                 # unchanged files: only mark them as seen in this sync (no reindexing)
-                self.conn.execute("UPDATE files SET sync = ? WHERE repo = ? AND path = ? AND sync != ?",
-                                  (sync, s["key"], path[:1000], sync))
+                self.conn.execute("UPDATE files SET sync = ? WHERE user_id = ? AND repo = ? AND path = ? AND sync != ?",
+                                  (sync, user, s["key"], path[:1000], sync))
                 n += 1
             self.conn.commit()
         s["files"] += n
         return n
 
-    def end(self, sync: str, message: str = "") -> dict:
-        s = self.syncs.pop(sync, None)
-        if not s:
+    def end(self, sync: str, message: str = "", user: int = OWNER) -> dict:
+        s = self.syncs.get(sync)
+        if not s or s["user"] != user:
             raise ValueError("unknown or expired sync")
+        del self.syncs[sync]
         with self.lock:
-            removed = self.conn.execute("DELETE FROM files WHERE repo = ? AND sync != ?", (s["key"], sync)).rowcount
-            files, size = self.conn.execute("SELECT count(*), coalesce(sum(size), 0) FROM files WHERE repo = ?",
-                                            (s["key"],)).fetchone()
+            removed = self.conn.execute("DELETE FROM files WHERE user_id = ? AND repo = ? AND sync != ?",
+                                        (user, s["key"], sync)).rowcount
+            files, size = self.conn.execute("SELECT count(*), coalesce(sum(size), 0) FROM files WHERE user_id = ? AND "
+                                            "repo = ?", (user, s["key"])).fetchone()
             self.conn.execute("UPDATE repos SET indexed_commit = ?, indexed_branch = ?, indexed_at = ?, files = ?, "
-                              "bytes = ?, code_message = ? WHERE key = ?",
-                              (s["commit"], s["branch"], time.time(), files, size, message[:500], s["key"]))
+                              "bytes = ?, code_message = ? WHERE user_id = ? AND key = ?",
+                              (s["commit"], s["branch"], time.time(), files, size, message[:500], user, s["key"]))
             self.conn.commit()
             self.version += 1
         return {"files": files, "removed": removed}
 
-    def code_problem(self, key: str, message: str) -> None:
+    def code_problem(self, key: str, message: str, user: int = OWNER) -> None:
         with self.lock:
-            self.conn.execute("UPDATE repos SET code_message = ? WHERE key = ?", (message[:500], key))
+            self.conn.execute("UPDATE repos SET code_message = ? WHERE user_id = ? AND key = ?", (message[:500], user, key))
             self.conn.commit()
 
-    def _drop_code(self, key: str) -> None:
-        n = self.conn.execute("DELETE FROM files WHERE repo = ?", (key,)).rowcount
+    def _drop_code(self, key: str, user: int) -> None:
+        n = self.conn.execute("DELETE FROM files WHERE user_id = ? AND repo = ?", (user, key)).rowcount
         if n:
-            self.conn.execute("UPDATE repos SET indexed_commit = '', files = 0, bytes = 0 WHERE key = ?", (key,))
+            self.conn.execute("UPDATE repos SET indexed_commit = '', files = 0, bytes = 0 WHERE user_id = ? AND key = ?",
+                              (user, key))
 
     def publish(self, dest: Path) -> None:
         with self.lock:

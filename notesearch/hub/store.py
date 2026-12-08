@@ -8,6 +8,9 @@ import threading
 import time
 from pathlib import Path
 
+from .. import migrate
+from ..users import OWNER, SYSTEM, scoped_id
+
 # Kinds of ingested items; the indexer uses them as the section kind, so search can filter on them
 KINDS = ("email", "chat", "meeting", "transcript", "page", "work_item", "pull_request", "document")
 FORMATS = ("text", "html", "markdown", "vtt")
@@ -96,10 +99,21 @@ HUB_DEFAULTS = {
     "agent_hub_url": "",           # the hub's address as the push agents' computer reaches it (filled into their prompts)
     "my_names": [],                # names meetings use for you (next steps owned by these are yours); empty: OWNER_NAMES
 }
+# settings shared by everyone (stored under user 0): which models and endpoints run, and how the hub is reached.
+# Only an admin changes them. Every other setting is each person's own.
+SYSTEM_SETTINGS = {"review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps", "watch_minutes",
+                   "agent_hub_url"}
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id       INTEGER PRIMARY KEY,
+    name     TEXT NOT NULL DEFAULT '',
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    created  REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS items (
-    item_id     TEXT PRIMARY KEY,
+    item_id     TEXT PRIMARY KEY,          -- unique across people (see users.scoped_id)
+    user_id     INTEGER NOT NULL,
     connector   TEXT NOT NULL,
     kind        TEXT NOT NULL,
     external_id TEXT NOT NULL,
@@ -115,55 +129,70 @@ CREATE TABLE IF NOT EXISTS items (
     hash        TEXT NOT NULL,
     received    REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS items_connector ON items (connector, occurred);
+CREATE INDEX IF NOT EXISTS items_connector ON items (user_id, connector, occurred);
 CREATE TABLE IF NOT EXISTS connectors (
-    name             TEXT PRIMARY KEY,
+    user_id          INTEGER NOT NULL,
+    name             TEXT NOT NULL,
     type             TEXT NOT NULL,
     runs_on          TEXT NOT NULL,     -- the collector that runs it, e.g. "nas" or "work-pc"
     enabled          INTEGER NOT NULL DEFAULT 1,
     interval_minutes INTEGER NOT NULL DEFAULT 15,
     settings         TEXT NOT NULL DEFAULT '{}',
     secrets          TEXT NOT NULL DEFAULT '{}',
-    created          REAL NOT NULL
+    created          REAL NOT NULL,
+    PRIMARY KEY (user_id, name)
 );
 CREATE TABLE IF NOT EXISTS connector_status (
-    name        TEXT PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
+    name        TEXT NOT NULL,
     collector   TEXT NOT NULL DEFAULT '',
     last_run    REAL,
     ok          INTEGER,
     message     TEXT NOT NULL DEFAULT '',
     items_sent  INTEGER NOT NULL DEFAULT 0,
     auth_prompt TEXT NOT NULL DEFAULT '',
-    updated     REAL
+    updated     REAL,
+    PRIMARY KEY (user_id, name)
 );
 -- "Run now" on the Admin page: the collector runs the connector at its next check-in, then reports and clears it
 CREATE TABLE IF NOT EXISTS run_requests (
-    name      TEXT PRIMARY KEY,
-    requested REAL NOT NULL
+    user_id   INTEGER NOT NULL,
+    name      TEXT NOT NULL,
+    requested REAL NOT NULL,
+    PRIMARY KEY (user_id, name)
 );
 CREATE TABLE IF NOT EXISTS collectors (
-    name      TEXT PRIMARY KEY,
+    user_id   INTEGER NOT NULL,
+    name      TEXT NOT NULL,
     last_seen REAL NOT NULL,
     version   TEXT NOT NULL DEFAULT '',
-    platform  TEXT NOT NULL DEFAULT ''
+    platform  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_id, name)
 );
 -- the user's decisions about which note section a transcript belongs to
 CREATE TABLE IF NOT EXISTS link_overrides (
+    user_id       INTEGER NOT NULL,
     transcript_id TEXT NOT NULL,
     section_id    TEXT NOT NULL,
     action        TEXT NOT NULL,      -- confirm or reject
     created       REAL NOT NULL,
-    PRIMARY KEY (transcript_id, section_id)
+    PRIMARY KEY (user_id, transcript_id, section_id)
 );
+-- user 0 holds the settings shared by everyone (SYSTEM_SETTINGS)
 CREATE TABLE IF NOT EXISTS settings (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
+    user_id INTEGER NOT NULL,
+    key     TEXT NOT NULL,
+    value   TEXT NOT NULL,
+    PRIMARY KEY (user_id, key)
 );
 """
 
 
-def item_id(connector: str, external_id: str) -> str:
-    return f"{connector}:{hashlib.sha1(external_id.encode()).hexdigest()[:20]}"
+USER_TABLES = ("items", "connectors", "connector_status", "run_requests", "collectors", "link_overrides", "settings")
+
+
+def item_id(connector: str, external_id: str, user: int = OWNER) -> str:
+    return scoped_id(user, f"{connector}:{hashlib.sha1(external_id.encode()).hexdigest()[:20]}")
 
 
 def _to_epoch(value, name: str) -> float:
@@ -221,7 +250,14 @@ class HubDB:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
-        self.conn.executescript(SCHEMA)
+        converted = migrate.add_users(self.conn, SCHEMA, USER_TABLES)
+        if "settings" in converted:  # shared settings move to user 0
+            keys = sorted(SYSTEM_SETTINGS)
+            self.conn.execute(f"UPDATE settings SET user_id = ? WHERE key IN ({','.join('?' * len(keys))})",
+                              (SYSTEM, *keys))
+        self.conn.execute("INSERT OR IGNORE INTO users (id, name, is_admin, created) VALUES (?, '', 1, ?)",
+                          (OWNER, time.time()))
+        self.conn.commit()
         self.lock = threading.RLock()
         self.version = 0  # bumped on every change that affects the published snapshot
 
@@ -230,17 +266,45 @@ class HubDB:
 
     # ------------------------------------------------------------ settings
 
-    def settings(self) -> dict:
+    # ------------------------------------------------------------ users
+
+    def users(self) -> list[dict]:
         with self.lock:
-            rows = dict(self.conn.execute("SELECT key, value FROM settings").fetchall())
+            return [{"id": r["id"], "name": r["name"], "admin": bool(r["is_admin"])}
+                    for r in self.conn.execute("SELECT * FROM users ORDER BY id")]
+
+    def user(self, user: int) -> dict | None:
+        return next((u for u in self.users() if u["id"] == user), None)
+
+    def rename_user(self, user: int, name: str) -> dict:
+        if not isinstance(name, str) or len(name.strip()) > 80:
+            raise ValueError("name must be at most 80 characters")
+        with self.lock:
+            if not self.conn.execute("UPDATE users SET name = ? WHERE id = ?", (name.strip(), user)).rowcount:
+                raise KeyError(user)
+            self.conn.commit()
+        return self.user(user)
+
+    # ------------------------------------------------------------ settings
+
+    def settings(self, user: int = OWNER) -> dict:
+        """The person's settings, with the shared ones (SYSTEM_SETTINGS) filled in."""
+        with self.lock:
+            rows = self.conn.execute("SELECT user_id, key, value FROM settings WHERE user_id IN (?, ?)",
+                                     (SYSTEM, user)).fetchall()
         merged = copy.deepcopy(HUB_DEFAULTS)
-        merged.update({k: json.loads(v) for k, v in rows.items() if k in HUB_DEFAULTS})
+        for owner, key, value in rows:
+            if key in HUB_DEFAULTS and (owner == SYSTEM) == (key in SYSTEM_SETTINGS):
+                merged[key] = json.loads(value)
         return merged
 
-    def update_settings(self, changes: dict) -> dict:
+    def update_settings(self, changes: dict, user: int = OWNER) -> dict:
+        admin = bool((self.user(user) or {}).get("admin"))
         for key, value in changes.items():
             if key not in HUB_DEFAULTS:
                 raise ValueError(f"unknown setting {key}")
+            if key in SYSTEM_SETTINGS and not admin:
+                raise ValueError(f"{key} is shared by everyone; only an admin can change it")
             if key == "index_notes" and not isinstance(value, bool):
                 raise ValueError("index_notes must be true or false")
             if key == "ask_max_steps" and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 20):
@@ -268,12 +332,12 @@ class HubDB:
                 if not isinstance(value, dict) or not set(value) <= set(HUB_DEFAULTS["review_sources"]) or \
                         not all(isinstance(v, bool) for v in value.values()):
                     raise ValueError("review_sources must map notes, messages, work and code to true or false")
-                changes[key] = {**self.settings()["review_sources"], **value}
+                changes[key] = {**self.settings(user)["review_sources"], **value}
             if key == "display":
                 ok = {"time": ("12h", "12h_pad", "24h"), "date": ("short", "medium", "us", "eu", "iso")}
                 if not isinstance(value, dict) or not all(k in ok and v in ok[k] for k, v in value.items()):
                     raise ValueError("display.time must be 12h, 12h_pad or 24h; display.date short, medium, us, eu or iso")
-                changes[key] = {**self.settings()["display"], **value}
+                changes[key] = {**self.settings(user)["display"], **value}
             if key == "watch_minutes" and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 1440):
                 raise ValueError("watch_minutes must be 1-1440")
             if key == "notify_webhook" and (not isinstance(value, str) or (value and not value.startswith("https://"))):
@@ -284,48 +348,52 @@ class HubDB:
         with self.lock:
             for key, value in changes.items():
                 if key == "index_connectors":
-                    value = {**self.settings()["index_connectors"], **value}
-                self.conn.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = "
-                                  "excluded.value", (key, json.dumps(value)))
+                    value = {**self.settings(user)["index_connectors"], **value}
+                self.conn.execute("INSERT INTO settings VALUES (?, ?, ?) ON CONFLICT (user_id, key) DO UPDATE SET "
+                                  "value = excluded.value",
+                                  (SYSTEM if key in SYSTEM_SETTINGS else user, key, json.dumps(value)))
             self.conn.commit()
             self._changed()
-        return self.settings()
+        return self.settings(user)
 
     # ------------------------------------------------------------ transcript links
 
-    def set_link(self, transcript_id: str, section_id: str, action: str) -> None:
+    def set_link(self, transcript_id: str, section_id: str, action: str, user: int = OWNER) -> None:
         if not transcript_id or not section_id or len(transcript_id) > 300 or len(section_id) > 300:
             raise ValueError("transcript_id and section_id are required")
         if action not in ("confirm", "reject", "clear"):
             raise ValueError("action must be confirm, reject or clear")
         with self.lock:
             if action == "clear":
-                self.conn.execute("DELETE FROM link_overrides WHERE transcript_id = ? AND section_id = ?",
-                                  (transcript_id, section_id))
+                self.conn.execute("DELETE FROM link_overrides WHERE user_id = ? AND transcript_id = ? AND "
+                                  "section_id = ?", (user, transcript_id, section_id))
             else:
                 if action == "confirm":
                     # one confirmed section per transcript: confirming another moves it
-                    self.conn.execute("DELETE FROM link_overrides WHERE transcript_id = ? AND action = 'confirm'",
-                                      (transcript_id,))
-                self.conn.execute("INSERT OR REPLACE INTO link_overrides VALUES (?, ?, ?, ?)",
-                                  (transcript_id, section_id, action, time.time()))
+                    self.conn.execute("DELETE FROM link_overrides WHERE user_id = ? AND transcript_id = ? AND "
+                                      "action = 'confirm'", (user, transcript_id))
+                self.conn.execute("INSERT OR REPLACE INTO link_overrides VALUES (?, ?, ?, ?, ?)",
+                                  (user, transcript_id, section_id, action, time.time()))
             self.conn.commit()
             self._changed()
 
     def link_overrides(self) -> list[tuple]:
+        """Everyone's (user_id, transcript_id, section_id, action), for the published snapshot."""
         with self.lock:
-            return self.conn.execute("SELECT transcript_id, section_id, action FROM link_overrides").fetchall()
+            return self.conn.execute("SELECT user_id, transcript_id, section_id, action FROM link_overrides").fetchall()
 
     # ------------------------------------------------------------ connectors
 
-    def connectors(self) -> list[dict]:
+    def connectors(self, user: int = OWNER) -> list[dict]:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT c.*, s.collector, s.last_run, s.ok, s.message, s.items_sent, s.auth_prompt, "
-                "(SELECT count(*) FROM items i WHERE i.connector = c.name) AS items, "
-                "(SELECT max(received) FROM items i WHERE i.connector = c.name) AS last_received, "
-                "(SELECT requested FROM run_requests q WHERE q.name = c.name) AS run_requested "
-                "FROM connectors c LEFT JOIN connector_status s USING (name) ORDER BY c.name").fetchall()
+                "(SELECT count(*) FROM items i WHERE i.user_id = c.user_id AND i.connector = c.name) AS items, "
+                "(SELECT max(received) FROM items i WHERE i.user_id = c.user_id AND i.connector = c.name) "
+                "AS last_received, "
+                "(SELECT requested FROM run_requests q WHERE q.user_id = c.user_id AND q.name = c.name) AS run_requested "
+                "FROM connectors c LEFT JOIN connector_status s USING (user_id, name) WHERE c.user_id = ? ORDER BY c.name",
+                (user,)).fetchall()
         return [self._connector(r) for r in rows]
 
     @staticmethod
@@ -344,12 +412,11 @@ class HubDB:
             out["auth_prompt"] = json.loads(r["auth_prompt"]) if r["auth_prompt"] else None
         return out
 
-    def save_connector(self, name: str, body: dict) -> dict:
-        import re
+    def save_connector(self, name: str, body: dict, user: int = OWNER) -> dict:
         if not re.fullmatch(r"[a-z0-9][a-z0-9\-]{0,39}", name):
             raise ValueError("name must be 1-40 lowercase letters, digits or '-'")
         with self.lock:
-            row = self.conn.execute("SELECT * FROM connectors WHERE name = ?", (name,)).fetchone()
+            row = self.conn.execute("SELECT * FROM connectors WHERE user_id = ? AND name = ?", (user, name)).fetchone()
         ctype = body.get("type", row["type"] if row else None)
         if ctype not in CONNECTOR_TYPES:
             raise ValueError(f"type must be one of {', '.join(CONNECTOR_TYPES)}")
@@ -385,39 +452,42 @@ class HubDB:
             raise ValueError("interval_minutes must be 1-1440")
         with self.lock:
             self.conn.execute(
-                "INSERT INTO connectors VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET "
+                "INSERT INTO connectors (user_id, name, type, runs_on, enabled, interval_minutes, settings, secrets, "
+                "created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, name) DO UPDATE SET "
                 "runs_on = excluded.runs_on, enabled = excluded.enabled, interval_minutes = excluded.interval_minutes, "
                 "settings = excluded.settings, secrets = excluded.secrets",
-                (name, ctype, runs_on, int(enabled), interval, json.dumps(settings), json.dumps(secrets), time.time()))
+                (user, name, ctype, runs_on, int(enabled), interval, json.dumps(settings), json.dumps(secrets),
+                 time.time()))
             self.conn.commit()
-        return next(c for c in self.connectors() if c["name"] == name)
+        return next(c for c in self.connectors(user) if c["name"] == name)
 
-    def delete_connector(self, name: str, purge: bool) -> int:
+    def delete_connector(self, name: str, purge: bool, user: int = OWNER) -> int:
         with self.lock:
-            n = self.purge(name) if purge else 0
-            self.conn.execute("DELETE FROM connectors WHERE name = ?", (name,))
-            self.conn.execute("DELETE FROM connector_status WHERE name = ?", (name,))
+            n = self.purge(name, user) if purge else 0
+            self.conn.execute("DELETE FROM connectors WHERE user_id = ? AND name = ?", (user, name))
+            self.conn.execute("DELETE FROM connector_status WHERE user_id = ? AND name = ?", (user, name))
             self.conn.commit()
         return n
 
-    def purge(self, name: str) -> int:
+    def purge(self, name: str, user: int = OWNER) -> int:
         with self.lock:
-            n = self.conn.execute("DELETE FROM items WHERE connector = ?", (name,)).rowcount
+            n = self.conn.execute("DELETE FROM items WHERE user_id = ? AND connector = ?", (user, name)).rowcount
             self.conn.commit()
             self._changed()
         return n
 
-    def connectors_with_secrets(self) -> list[dict]:
+    def connectors_with_secrets(self, user: int = OWNER) -> list[dict]:
         with self.lock:
-            rows = self.conn.execute("SELECT * FROM connectors WHERE enabled = 1 ORDER BY name").fetchall()
+            rows = self.conn.execute("SELECT * FROM connectors WHERE user_id = ? AND enabled = 1 ORDER BY name",
+                                     (user,)).fetchall()
         return [self._connector(r, with_secrets=True) for r in rows]
 
-    def config_for(self, collector: str) -> list[dict]:
+    def config_for(self, collector: str, user: int = OWNER) -> list[dict]:
         """Connectors a collector runs, with their secrets (the collector needs them to sign in)."""
         with self.lock:
-            rows = self.conn.execute("SELECT * FROM connectors WHERE runs_on = ? AND enabled = 1",
-                                     (collector,)).fetchall()
-            requested = {r[0] for r in self.conn.execute("SELECT name FROM run_requests")}
+            rows = self.conn.execute("SELECT * FROM connectors WHERE user_id = ? AND runs_on = ? AND enabled = 1",
+                                     (user, collector)).fetchall()
+            requested = {r[0] for r in self.conn.execute("SELECT name FROM run_requests WHERE user_id = ?", (user,))}
         out = []
         for r in rows:
             if CONNECTOR_TYPES[r["type"]].get("push"):
@@ -427,68 +497,70 @@ class HubDB:
             out[-1]["run_now"] = r["name"] in requested
         return out
 
-    def seen_collector(self, name: str, version: str, platform: str) -> None:
+    def seen_collector(self, name: str, version: str, platform: str, user: int = OWNER) -> None:
         with self.lock:
-            self.conn.execute("INSERT INTO collectors VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET "
+            self.conn.execute("INSERT INTO collectors VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id, name) DO UPDATE SET "
                               "last_seen = excluded.last_seen, version = excluded.version, platform = excluded.platform",
-                              (name, time.time(), version[:40], platform[:80]))
+                              (user, name, time.time(), version[:40], platform[:80]))
             self.conn.commit()
 
-    def collectors(self) -> list[dict]:
+    def collectors(self, user: int = OWNER) -> list[dict]:
         with self.lock:
-            return [dict(r) for r in self.conn.execute("SELECT * FROM collectors ORDER BY name")]
+            return [{k: r[k] for k in r.keys() if k != "user_id"}
+                    for r in self.conn.execute("SELECT * FROM collectors WHERE user_id = ? ORDER BY name", (user,))]
 
     def set_status(self, name: str, collector: str, ok: bool | None, message: str, items_sent: int,
-                   auth_prompt: dict | None) -> None:
+                   auth_prompt: dict | None, user: int = OWNER) -> None:
         with self.lock:
             self.conn.execute(
-                "INSERT INTO connector_status VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET "
-                "collector = excluded.collector, last_run = excluded.last_run, ok = excluded.ok, "
+                "INSERT INTO connector_status VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, name) DO UPDATE "
+                "SET collector = excluded.collector, last_run = excluded.last_run, ok = excluded.ok, "
                 "message = excluded.message, items_sent = connector_status.items_sent + excluded.items_sent, "
                 "auth_prompt = excluded.auth_prompt, updated = excluded.updated",
-                (name, collector, time.time(), None if ok is None else int(ok), message[:1000], items_sent,
+                (user, name, collector, time.time(), None if ok is None else int(ok), message[:1000], items_sent,
                  json.dumps(auth_prompt) if auth_prompt else "", time.time()))
-            self.conn.execute("DELETE FROM run_requests WHERE name = ?", (name,))  # it ran
+            self.conn.execute("DELETE FROM run_requests WHERE user_id = ? AND name = ?", (user, name))  # it ran
             self.conn.commit()
 
-    def request_run(self, name: str) -> None:
+    def request_run(self, name: str, user: int = OWNER) -> None:
         """"Run now": the connector's collector runs it at its next check-in."""
         with self.lock:
-            row = self.conn.execute("SELECT type, enabled FROM connectors WHERE name = ?", (name,)).fetchone()
+            row = self.conn.execute("SELECT type, enabled FROM connectors WHERE user_id = ? AND name = ?",
+                                    (user, name)).fetchone()
             if not row:
                 raise KeyError(name)
             if CONNECTOR_TYPES[row["type"]].get("push"):
                 raise ValueError("a push connector has nothing to run: its agent or script sends items itself")
             if not row["enabled"]:
                 raise ValueError("this connector is off; turn it on first")
-            self.conn.execute("INSERT INTO run_requests VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET "
-                              "requested = excluded.requested", (name, time.time()))
+            self.conn.execute("INSERT INTO run_requests VALUES (?, ?, ?) ON CONFLICT (user_id, name) DO UPDATE SET "
+                              "requested = excluded.requested", (user, name, time.time()))
             self.conn.commit()
 
-    def connector_type(self, name: str) -> str | None:
+    def connector_type(self, name: str, user: int = OWNER) -> str | None:
         with self.lock:
-            row = self.conn.execute("SELECT type FROM connectors WHERE name = ?", (name,)).fetchone()
+            row = self.conn.execute("SELECT type FROM connectors WHERE user_id = ? AND name = ?", (user, name)).fetchone()
         return row[0] if row else None
 
     # ------------------------------------------------------------ items
 
-    def upsert(self, connector: str, items: list[dict]) -> dict:
+    def upsert(self, connector: str, items: list[dict], user: int = OWNER) -> dict:
         added = updated = unchanged = 0
         now = time.time()
         with self.lock:
             for it in items:
-                iid = item_id(connector, it["external_id"])
+                iid = item_id(connector, it["external_id"], user)
                 row = self.conn.execute("SELECT hash FROM items WHERE item_id = ?", (iid,)).fetchone()
                 if row and row[0] == it["hash"]:
                     unchanged += 1
                     continue
                 self.conn.execute(
-                    "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id) DO "
+                    "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id) DO "
                     "UPDATE SET kind = excluded.kind, title = excluded.title, body = excluded.body, "
                     "format = excluded.format, url = excluded.url, container = excluded.container, "
                     "people = excluded.people, occurred = excluded.occurred, modified = excluded.modified, "
                     "metadata = excluded.metadata, hash = excluded.hash, received = excluded.received",
-                    (iid, connector, it["kind"], it["external_id"], it["title"], it["body"], it["format"], it["url"],
+                    (iid, user, connector, it["kind"], it["external_id"], it["title"], it["body"], it["format"], it["url"],
                      it["container"], json.dumps(it["people"]), it["occurred"], it["modified"],
                      json.dumps(it["metadata"]), it["hash"], now))
                 if row:
@@ -500,30 +572,30 @@ class HubDB:
                 self._changed()
         return {"added": added, "updated": updated, "unchanged": unchanged}
 
-    def delete_items(self, connector: str, external_ids: list[str]) -> int:
+    def delete_items(self, connector: str, external_ids: list[str], user: int = OWNER) -> int:
         with self.lock:
-            n = sum(self.conn.execute("DELETE FROM items WHERE item_id = ?", (item_id(connector, e),)).rowcount
-                    for e in external_ids)
+            n = sum(self.conn.execute("DELETE FROM items WHERE user_id = ? AND item_id = ?",
+                                      (user, item_id(connector, e, user))).rowcount for e in external_ids)
             self.conn.commit()
             if n:
                 self._changed()
         return n
 
-    def recent_items(self, connector: str | None, limit: int) -> list[dict]:
+    def recent_items(self, connector: str | None, limit: int, user: int = OWNER) -> list[dict]:
         q = ("SELECT item_id, connector, kind, title, url, container, people, occurred, length(body) AS chars "
-             "FROM items")
-        args = []
+             "FROM items WHERE user_id = ?")
+        args = [user]
         if connector:
-            q += " WHERE connector = ?"
+            q += " AND connector = ?"
             args.append(connector)
         q += " ORDER BY occurred DESC LIMIT ?"
         with self.lock:
             rows = self.conn.execute(q, (*args, limit)).fetchall()
         return [{**dict(r), "people": json.loads(r["people"])} for r in rows]
 
-    def items_for_snapshot(self, connectors: set[str]):
+    def items_for_snapshot(self, connectors: set[str], user: int = OWNER):
         if not connectors:
             return []
         with self.lock:
-            q = f"SELECT * FROM items WHERE connector IN ({','.join('?' * len(connectors))})"
-            return self.conn.execute(q, list(connectors)).fetchall()
+            q = f"SELECT * FROM items WHERE user_id = ? AND connector IN ({','.join('?' * len(connectors))})"
+            return self.conn.execute(q, [user, *connectors]).fetchall()

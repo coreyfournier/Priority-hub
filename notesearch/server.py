@@ -11,11 +11,11 @@ import json
 import logging
 import os
 
-from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from . import codesearch, core
+from . import codesearch, core, users
 from .core import QueryError, cfg, reader
 
 log = logging.getLogger("notesearch.server")
@@ -44,6 +44,18 @@ server = MCPServer(
 )
 
 
+def _user(ctx: Context | None) -> int:
+    """The person a tool call is for: whoever the HTTP request's auth decided (see Auth); over stdio, the owner,
+    who runs the server on their own computer."""
+    try:
+        request = ctx.request_context.request if ctx is not None else None
+    except (AttributeError, LookupError, ValueError):
+        request = None
+    if request is None:
+        return users.OWNER
+    return users.from_scope(request.scope)
+
+
 def _call(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
@@ -56,7 +68,7 @@ def _call(fn, *args, **kwargs):
 @server.tool()
 def search_notes(query: str = "", person: str | None = None, on: str | None = None, after: str | None = None,
                  before: str | None = None, notebook: str | None = None, kind: str | None = None,
-                 limit: int = 10, offset: int = 0) -> str:
+                 limit: int = 10, offset: int = 0, ctx: Context = None) -> str:
     """Search note sections by words and/or filters. Returns sections with their note, date, people and a snippet.
 
     Args:
@@ -73,7 +85,7 @@ def search_notes(query: str = "", person: str | None = None, on: str | None = No
         limit: Maximum number of results (1-50).
         offset: Number of results to skip, for paging.
     """
-    r = _call(core.search, query, person, on, after, before, notebook, kind, limit, offset)
+    r = _call(core.search, query, person, on, after, before, notebook, kind, limit, offset, user=_user(ctx))
     if not r["results"]:
         return "No sections matched." + (" Try fewer or different words, or only filters." if query.strip() else "")
     lines = [f"{len(r['results'])} result(s) shown (offset {r['offset']}; {r['total']} exact section match(es)):"]
@@ -95,14 +107,14 @@ def search_notes(query: str = "", person: str | None = None, on: str | None = No
 
 
 @server.tool()
-def get_note(note_id: str, section_id: str | None = None) -> str:
+def get_note(note_id: str, section_id: str | None = None, ctx: Context = None) -> str:
     """Read a note, or one section of it, by id (from search_notes, notes_on_date or recent_notes).
 
     Args:
         note_id: The note's id.
         section_id: Optional section id, to read only that section.
     """
-    n = _call(core.note, note_id)
+    n = _call(core.note, note_id, user=_user(ctx))
     header = [f"# {n['title'] or '(untitled)'}",
               f"Notebook: {n['notebook'] or 'none'} | Date: {n['date']} | Created: {n['created']}"
               f" | Modified: {n['modified']} | Kind: {n['kind']}"
@@ -172,13 +184,13 @@ def _enrichment_lines(rows, with_heading: bool = False) -> list[str]:
 
 
 @server.tool()
-def notes_on_date(on: str) -> str:
+def notes_on_date(on: str, ctx: Context = None) -> str:
     """List every note and section from one day, with headings and people.
 
     Args:
         on: The date (YYYY-MM-DD).
     """
-    r = _call(core.notes_on, on)
+    r = _call(core.notes_on, on, user=_user(ctx))
     if not r["notes"]:
         return f"No notes on {r['date']}."
     lines = [f"Notes on {r['date']}:"]
@@ -194,7 +206,7 @@ def notes_on_date(on: str) -> str:
 @server.tool()
 def open_action_items(days: int | None = None, person: str | None = None, after: str | None = None,
                       before: str | None = None, notebook: str | None = None, include_carried_over: bool = False,
-                      limit: int = 50) -> str:
+                      limit: int = 50, ctx: Context = None) -> str:
     """The user's to-do list: unchecked checkboxes in notes, plus open Note Station to-dos, newest first.
 
     An item counts as done when its checkbox is ticked in that note, or when the same item (copied forward) is ticked
@@ -209,7 +221,7 @@ def open_action_items(days: int | None = None, person: str | None = None, after:
         include_carried_over: Also list open items that were later ticked in another note (default false).
         limit: Maximum number of checklist items (1-200).
     """
-    r = _call(core.open_items, days, person, after, before, notebook, include_carried_over, limit)
+    r = _call(core.open_items, days, person, after, before, notebook, include_carried_over, limit, user=_user(ctx))
     span = f" from the last {days} day(s) (since {r['since']})" if days else ""
     lines = []
     if r["items"]:
@@ -232,7 +244,7 @@ def open_action_items(days: int | None = None, person: str | None = None, after:
         lines.append(f"{len(r['todos'])} open Note Station to-do(s){span}:")
         lines += [f"- {t['title']} | created {t['created']}{' | due ' + t['due'] if t['due'] else ''}"
                   f" | note_id: {t['note_id']}" for t in r["todos"]]
-    steps = _my_next_steps(days)
+    steps = _my_next_steps(days, _user(ctx))
     if steps:
         lines.append(f"{len(steps)} next step(s) assigned to the user in meetings{span}:")
         lines += [f"- {i['text']} | from {i['meeting']} ({i['date']})" + (f" | due {i['due']}" if i.get("due") else "")
@@ -240,7 +252,7 @@ def open_action_items(days: int | None = None, person: str | None = None, after:
     return "\n".join(lines) or f"No open action items found{span}."
 
 
-def _my_next_steps(days) -> list[dict]:
+def _my_next_steps(days, user: int) -> list[dict]:
     """The user's open next steps from meetings (owner matched to their names; done state from Focus)."""
     import httpx
 
@@ -249,7 +261,7 @@ def _my_next_steps(days) -> list[dict]:
         return []
     try:
         r = httpx.get(f"{url.rstrip('/')}/next-steps", params={"mine": "1", "days": days or 30},
-                      headers={"Authorization": f"Bearer {token}"}, timeout=30, trust_env=False)
+                      headers=users.headers(user, token), timeout=30, trust_env=False)
         r.raise_for_status()
         return [i for i in r.json()["items"] if not i["done"]]
     except (httpx.HTTPError, ValueError, KeyError):
@@ -257,23 +269,23 @@ def _my_next_steps(days) -> list[dict]:
 
 
 @server.tool()
-def list_people(limit: int = 100) -> str:
+def list_people(limit: int = 100, ctx: Context = None) -> str:
     """List the people the index knows about, with how many sections involve each."""
-    rows = _call(core.people, limit)
+    rows = _call(core.people, limit, user=_user(ctx))
     return "\n".join(f"- {r['name']} ({r['sections']} sections)" for r in rows) or "No people found yet."
 
 
 @server.tool()
-def list_notebooks() -> str:
+def list_notebooks(ctx: Context = None) -> str:
     """List notebooks with how many notes each holds."""
-    rows = _call(core.notebooks)
+    rows = _call(core.notebooks, user=_user(ctx))
     return "\n".join(f"- {r['name']} ({r['notes']} notes)" for r in rows) or "No notebooks found."
 
 
 @server.tool()
-def recent_notes(limit: int = 10, offset: int = 0) -> str:
+def recent_notes(limit: int = 10, offset: int = 0, ctx: Context = None) -> str:
     """List the most recently modified notes and to-dos."""
-    rows = _call(core.recent, limit, offset)
+    rows = _call(core.recent, limit, offset, user=_user(ctx))
     if not rows:
         return "No notes found."
     return "\n".join(
@@ -282,7 +294,7 @@ def recent_notes(limit: int = 10, offset: int = 0) -> str:
 
 
 @server.tool(structured_output=False)
-def get_image(note_id: str, attachment_id: str, full_size: bool = False) -> Image:
+def get_image(note_id: str, attachment_id: str, full_size: bool = False, ctx: Context = None) -> Image:
     """View an image attached to a note. Use the attachment_id shown by get_note.
 
     Args:
@@ -290,12 +302,12 @@ def get_image(note_id: str, attachment_id: str, full_size: bool = False) -> Imag
         attachment_id: The image's attachment_id from get_note.
         full_size: Return the original image instead of a reduced-size version (uses more context).
     """
-    data, ext = _call(core.image, note_id, attachment_id, full_size)
+    data, ext = _call(core.image, note_id, attachment_id, full_size, user=_user(ctx))
     return Image(data=data, format=ext)
 
 
 @server.tool()
-def meeting_next_steps(days: int = 14, owner: str | None = None) -> str:
+def meeting_next_steps(days: int = 14, owner: str | None = None, ctx: Context = None) -> str:
     """Next steps agreed in meetings (extracted from Zoom and Teams transcripts and meeting summaries), with who owns
     each and any due date, newest meetings first.
 
@@ -303,7 +315,7 @@ def meeting_next_steps(days: int = 14, owner: str | None = None) -> str:
         days: Meetings from the last this many days.
         owner: Only steps owned by this person (e.g. "Jordan" for the user's own).
     """
-    r = _call(core.action_items, days, owner)
+    r = _call(core.action_items, days, owner, user=_user(ctx))
     if not r["items"]:
         return "No next steps found in meetings for that period."
     out, current = [], None
@@ -317,7 +329,7 @@ def meeting_next_steps(days: int = 14, owner: str | None = None) -> str:
 
 
 @server.tool()
-def whats_next(limit: int = 15) -> str:
+def whats_next(limit: int = 15, ctx: Context = None) -> str:
     """The user's Focus list: what is waiting on them, ranked by priority (P1-P4). It combines open to-dos from
     notes, Note Station to-dos, replies on their PR reviews, and emails and chats that look like requests to them.
     Ranking uses due dates (including dates written in the text), urgent wording, important people, who is waiting,
@@ -332,7 +344,7 @@ def whats_next(limit: int = 15) -> str:
     if not url or not token:
         raise ToolError("Focus is not configured on this server.")
     try:
-        r = httpx.get(f"{url.rstrip('/')}/priorities", headers={"Authorization": f"Bearer {token}"}, timeout=60,
+        r = httpx.get(f"{url.rstrip('/')}/priorities", headers=users.headers(_user(ctx), token), timeout=60,
                       trust_env=False)
         r.raise_for_status()
     except httpx.HTTPError as e:
@@ -350,11 +362,11 @@ def whats_next(limit: int = 15) -> str:
 
 
 @server.tool()
-def list_repos() -> str:
+def list_repos(ctx: Context = None) -> str:
     """List the user's searchable code repositories: name, aliases (earlier or informal names), project, version
     (e.g. v1 vs v2), status (active, legacy, deprecated, archived), duplicates across GitHub and Azure DevOps, the
     indexed branch and the user's description. Use it to pick the right repository before search_code."""
-    rows = _call(codesearch.repos)
+    rows = _call(codesearch.repos, user=_user(ctx))
     if not rows:
         return "No repositories are searchable yet."
     lines = []
@@ -380,7 +392,7 @@ def list_repos() -> str:
 
 @server.tool()
 def search_code(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
-                limit: int = 10) -> str:
+                limit: int = 10, ctx: Context = None) -> str:
     """Search the indexed code of the user's repositories for files containing all the given terms (exact
     substrings, case-insensitive; each term needs 3+ characters; "quote phrases"). Good for identifiers, config keys,
     error messages and SQL. Returns files with matching lines and links.
@@ -392,7 +404,7 @@ def search_code(query: str, repo: str | None = None, path: str | None = None, la
         language: Optional language, e.g. C#, TypeScript, Python, SQL.
         limit: Maximum number of files (1-50).
     """
-    r = _call(codesearch.search, query, repo, path, language, limit)
+    r = _call(codesearch.search, query, repo, path, language, limit, user=_user(ctx))
     if not r["results"]:
         return "No files matched. Try fewer terms, a different spelling of the identifier, or no repository filter."
     out = []
@@ -408,7 +420,8 @@ def search_code(query: str, repo: str | None = None, path: str | None = None, la
 
 
 @server.tool()
-def read_code_file(repo: str, path: str, start_line: int | None = None, end_line: int | None = None) -> str:
+def read_code_file(repo: str, path: str, start_line: int | None = None, end_line: int | None = None,
+                   ctx: Context = None) -> str:
     """Read a file (or a range of lines) from an indexed repository, e.g. after search_code.
 
     Args:
@@ -417,7 +430,7 @@ def read_code_file(repo: str, path: str, start_line: int | None = None, end_line
         start_line: Optional first line.
         end_line: Optional last line.
     """
-    f = _call(codesearch.read_file, repo, path, start_line, end_line)
+    f = _call(codesearch.read_file, repo, path, start_line, end_line, user=_user(ctx))
     numbered = "\n".join(f"{f['start'] + i:>5}  {t}" for i, t in enumerate(f["text"].split("\n")))
     return (f"{f['repo_label']}: {f['path']} (lines {f['start']}-{f['end']} of {f['lines']}) | {f['url']}\n"
             f"```{(f['language'] or '').lower()}\n{numbered}\n```")
@@ -426,12 +439,21 @@ def read_code_file(repo: str, path: str, start_line: int | None = None, end_line
 # ---------------------------------------------------------------- HTTP transport
 
 class Auth:
-    """ASGI middleware. /health is open. /mcp always needs 'Authorization: Bearer <MCP_TOKEN>'. The web UI and
-    /api/v1 need it too unless web_open is set (for use on a private network or VPN only)."""
+    """ASGI middleware: who is asking, and may they. /health is open.
 
-    def __init__(self, app, token: str, web_open: bool):
+    - /mcp always needs 'Authorization: Bearer <MCP_TOKEN>'. The MCP token is the owner's (user 1).
+    - The web UI and /api/v1 need it too unless web_open is set (for use on a private network or VPN only); then an
+      open request is the owner's.
+    - Internal services (the hub) call /api/v1 with ADMIN_TOKEN and X-User-Id, on behalf of that person. The header
+      counts only with that token.
+
+    The user goes into the request's scope (users.SCOPE_KEY) for the routes and MCP tools.
+    """
+
+    def __init__(self, app, token: str, web_open: bool, admin_token: str = ""):
         self.app = app
         self.expected = f"Bearer {token}".encode()
+        self.admin_expected = f"Bearer {admin_token}".encode() if len(admin_token) >= 32 else None
         self.web_open = web_open
 
     async def __call__(self, scope, receive, send):
@@ -441,10 +463,19 @@ class Auth:
                 snap = reader.current()
                 return await self._respond(send, 200, {"status": "ok", "snapshot": snap.id if snap else None})
             is_mcp = path == "/mcp" or path.startswith("/mcp/")
-            if is_mcp or not self.web_open:
-                auth = dict(scope["headers"]).get(b"authorization", b"")
-                if not hmac.compare_digest(auth, self.expected):
-                    return await self._respond(send, 401, {"error": "unauthorized"})
+            headers = dict(scope["headers"])
+            auth = headers.get(b"authorization", b"")
+            if not is_mcp and self.admin_expected and hmac.compare_digest(auth, self.admin_expected):
+                user = users.parse(headers.get(users.HEADER.encode(), b"").decode("latin-1"))
+                if user is None:
+                    return await self._respond(send, 400, {"error": "X-User-Id is required with this token"})
+            elif hmac.compare_digest(auth, self.expected):
+                user = users.OWNER
+            elif not is_mcp and self.web_open:
+                user = users.OWNER
+            else:
+                return await self._respond(send, 401, {"error": "unauthorized"})
+            scope[users.SCOPE_KEY] = user
         await self.app(scope, receive, send)
 
     @staticmethod
@@ -491,7 +522,8 @@ def run_http():
     web_open = os.environ.get("WEB_OPEN", "").lower() in ("1", "true", "yes")
     if web_open:
         log.info("web UI and REST API are open without a token (WEB_OPEN); /mcp still needs the token")
-    uvicorn.run(Auth(Compress(build_http_app()), cfg.mcp_token, web_open), host="0.0.0.0", port=cfg.mcp_port)
+    uvicorn.run(Auth(Compress(build_http_app()), cfg.mcp_token, web_open, os.environ.get("ADMIN_TOKEN", "")),
+                host="0.0.0.0", port=cfg.mcp_port)
 
 
 def main():

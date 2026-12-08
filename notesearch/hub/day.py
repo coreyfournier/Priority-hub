@@ -23,6 +23,9 @@ from pathlib import Path
 
 import httpx
 
+from .. import migrate, users
+from ..users import OWNER
+
 from .notes import NoteError, _front, _parse
 
 log = logging.getLogger("notesearch.hub")
@@ -53,25 +56,28 @@ def _iso(value, tz) -> datetime | None:
 
 LINKS = """
 CREATE TABLE IF NOT EXISTS day_links (
-    item_id TEXT PRIMARY KEY,   -- an imported item (a recording's summary or transcript, a chat day, an email, a PR ...)
+    user_id INTEGER NOT NULL,
+    item_id TEXT NOT NULL,   -- an imported item (a recording's summary or transcript, a chat day, an email, a PR ...)
     day     TEXT NOT NULL,
     target  TEXT NOT NULL,      -- the meeting's key, or "section:<heading>" for your own timed note, or "none"
-    created REAL NOT NULL
+    created REAL NOT NULL,
+    PRIMARY KEY (user_id, item_id)
 );
 """
 
 
 class Day:
-    def __init__(self, db, notes, priorities, tz, search_url: str = "", search_token: str = ""):
-        self.db, self.notes, self.priorities, self.tz = db, notes, priorities, tz
+    def __init__(self, db, notes, priorities, tz, search_url: str = "", search_token: str = "", user: int = OWNER):
+        self.db, self.notes, self.priorities, self.tz, self.user = db, notes, priorities, tz, user
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         with db.lock:
-            db.conn.executescript(LINKS)
+            migrate.add_users(db.conn, LINKS, ("day_links",))
             db.conn.commit()
 
     def links(self, day: str) -> dict[str, str]:
         with self.db.lock:
-            return dict(self.db.conn.execute("SELECT item_id, target FROM day_links WHERE day = ?", (day,)).fetchall())
+            return dict(self.db.conn.execute("SELECT item_id, target FROM day_links WHERE user_id = ? AND day = ?",
+                                             (self.user, day)).fetchall())
 
     def link(self, day: str, item_id: str, target: str) -> None:
         """Put an item with a meeting (target = its key), on its own ("none"), or back to automatic ("")."""
@@ -79,14 +85,16 @@ class Day:
         if not item_id or len(item_id) > 300 or len(target or "") > 300:
             raise NoteError("an item id and a target are needed")
         with self.db.lock:
-            if not self.db.conn.execute("SELECT 1 FROM items WHERE item_id = ?", (item_id,)).fetchone():
+            if not self.db.conn.execute("SELECT 1 FROM items WHERE user_id = ? AND item_id = ?",
+                                        (self.user, item_id)).fetchone():
                 raise NoteError("no such item", 404)
             if target:
-                self.db.conn.execute("INSERT INTO day_links (item_id, day, target, created) VALUES (?, ?, ?, ?) ON CONFLICT"
-                                     "(item_id) DO UPDATE SET day = excluded.day, target = excluded.target, created = excluded.created",
-                                     (item_id, day, target, time.time()))
+                self.db.conn.execute("INSERT INTO day_links (user_id, item_id, day, target, created) VALUES (?, ?, ?, ?, ?) "
+                                     "ON CONFLICT (user_id, item_id) DO UPDATE SET day = excluded.day, "
+                                     "target = excluded.target, created = excluded.created",
+                                     (self.user, item_id, day, target, time.time()))
             else:
-                self.db.conn.execute("DELETE FROM day_links WHERE item_id = ?", (item_id,))
+                self.db.conn.execute("DELETE FROM day_links WHERE user_id = ? AND item_id = ?", (self.user, item_id))
             self.db.conn.commit()
 
     # ------------------------------------------------------------ the timeline
@@ -95,13 +103,14 @@ class Day:
         with self.db.lock:
             rows = self.db.conn.execute(
                 "SELECT item_id, connector, kind, title, body, format, url, container, people, occurred, metadata "
-                "FROM items WHERE occurred >= ? AND occurred < ? ORDER BY occurred", (start, end)).fetchall()
+                "FROM items WHERE user_id = ? AND occurred >= ? AND occurred < ? ORDER BY occurred",
+                (self.user, start, end)).fetchall()
         return [dict(r) for r in rows]
 
     def _chat_days(self, day: str) -> list[dict]:
         with self.db.lock:
-            rows = self.db.conn.execute("SELECT item_id, title, body, url, people FROM items WHERE kind = 'chat' AND title LIKE ?",
-                                        (f"% ({day})",)).fetchall()
+            rows = self.db.conn.execute("SELECT item_id, title, body, url, people FROM items WHERE user_id = ? AND "
+                                        "kind = 'chat' AND title LIKE ?", (self.user, f"% ({day})")).fetchall()
         return [dict(r) for r in rows]
 
     def build(self, day: str) -> dict:
@@ -201,10 +210,10 @@ class Day:
         # Focus: items done and action notes written that day
         if self.priorities:
             with self.db.lock:
-                done = self.db.conn.execute("SELECT key, title, done_at FROM priority_state WHERE done = 1 AND done_at >= ? "
-                                            "AND done_at < ?", (t0, t1)).fetchall()
-                acts = self.db.conn.execute("SELECT id, key, title, text, created FROM priority_notes WHERE created >= ? "
-                                            "AND created < ?", (t0, t1)).fetchall()
+                done = self.db.conn.execute("SELECT key, title, done_at FROM priority_state WHERE user_id = ? AND done = 1 "
+                                            "AND done_at >= ? AND done_at < ?", (self.user, t0, t1)).fetchall()
+                acts = self.db.conn.execute("SELECT id, key, title, text, created FROM priority_notes WHERE user_id = ? "
+                                            "AND created >= ? AND created < ?", (self.user, t0, t1)).fetchall()
             entries += [{"type": "done", "time": datetime.fromtimestamp(r["done_at"], self.tz).strftime("%H:%M"),
                          "title": r["title"] or r["key"], "key": r["key"]} for r in done]
             entries += [{"type": "action", "time": datetime.fromtimestamp(r["created"], self.tz).strftime("%H:%M"),
@@ -235,10 +244,11 @@ class Day:
         if self.search_url:
             try:
                 r = httpx.get(f"{self.search_url}/api/v1/dates/{day}", timeout=20, trust_env=False,
-                              headers={"Authorization": f"Bearer {self.search_token}"} if self.search_token else {})
+                              headers=users.headers(self.user, self.search_token) if self.search_token else {})
                 for n in r.json().get("notes", []):
                     nid = n.get("note_id") or ""
-                    if ":" in nid and not nid.startswith("hub:"):
+                    local = nid.split(".", 1)[1] if users.owner_of(nid) != users.OWNER else nid
+                    if ":" in local and not local.startswith("hub:"):
                         continue  # ingested items, shown above
                     written.append({"type": "note", "title": n.get("title") or "(untitled)", "note_id": nid,
                                     "detail": n.get("notebook") or "",

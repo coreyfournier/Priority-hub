@@ -49,8 +49,11 @@ def load_overrides(hub_dir: Path, snap_id: str) -> list[dict]:
     path = hub_dir / "snapshots" / snap_id / "sources.db"
     conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
     try:
-        return [{"transcript_id": r[0], "section_id": r[1], "action": r[2]}
-                for r in conn.execute("SELECT transcript_id, section_id, action FROM link_overrides")]
+        try:
+            rows = conn.execute("SELECT user_id, transcript_id, section_id, action FROM link_overrides").fetchall()
+        except sqlite3.OperationalError:  # a snapshot from before users: they're the owner's
+            rows = conn.execute("SELECT 1, transcript_id, section_id, action FROM link_overrides").fetchall()
+        return [{"user_id": r[0], "transcript_id": r[1], "section_id": r[2], "action": r[3]} for r in rows]
     except sqlite3.Error:
         return []  # a snapshot from before link decisions existed
     finally:
@@ -196,7 +199,8 @@ def document(row, tz, owner_names: list[str]) -> tuple[dict, list[dict]]:
             "links": textproc.section_links(s), "checklist": textproc.checklist_items(s.text),
         })
     doc = {
-        "doc_id": row["doc_id"], "source": row["source"], "category": kind, "title": title, "notebook_id": None,
+        "doc_id": row["doc_id"], "user_id": row["user_id"] if "user_id" in row.keys() else 1,
+        "source": row["source"], "category": kind, "title": title, "notebook_id": None,
         "notebook": container, "tags": [], "created": int(row["occurred"] or 0), "modified": row["modified"],
         "meeting_date": mdate, "encrypted": 0, "text": full, "attachments": {}, "todo": {}, "url": row["url"],
     }

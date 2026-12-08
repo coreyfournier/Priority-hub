@@ -67,7 +67,7 @@ chat = chr(10).join([
 db.upsert("teams", [clean_item({"id": "c1|2026-12-05", "kind": "chat", "title": "Payments chat (2026-12-05)", "body": chat,
                                 "occurred": time.time() - 3600})])
 reviews = rv.Reviews(db, None, db.settings, lambda: conns, "", "", "", "")
-db.conn.execute("INSERT INTO reviews (id, pr_url, status, created) VALUES ('aaaaaaaaaaaa', 'https://github.com/o/r/pull/7', 'done', 1)"); db.conn.commit()
+db.conn.execute("INSERT INTO reviews (id, user_id, pr_url, status, created) VALUES ('aaaaaaaaaaaa', 1, 'https://github.com/o/r/pull/7', 'done', 1)"); db.conn.commit()
 out = reviews.review_requests()
 assert out["problems"] == [], out["problems"]
 got = {(x["host"], x["number"]): x for x in out["prs"]}

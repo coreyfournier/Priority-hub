@@ -15,6 +15,7 @@ from pathlib import Path
 from . import config, linker, sources, store, textproc
 from .notestation import DEFAULT_NOTEBOOK_NAME, ROOT_SUFFIX, Item, NoteStationFiles
 from .searchindex import INDEX_VERSION, IndexBuilder, publish
+from .users import OWNER
 
 log = logging.getLogger("notesearch.indexer")
 
@@ -50,6 +51,10 @@ class Indexer:
                 Path(f"{self.db_path}{suffix}").unlink(missing_ok=True)
             shutil.rmtree(self.index_dir, ignore_errors=True)
 
+    def _names(self, user: int) -> frozenset[str]:
+        """The names that mean the user themself (left out of people): OWNER_NAMES, for the owner only."""
+        return self.cfg.owner_names if user == OWNER else frozenset()
+
     # ------------------------------------------------------------ sync
 
     def sync(self) -> bool:
@@ -80,11 +85,15 @@ class Indexer:
         for it in items.values():
             if it.category == "notebook":
                 name = it.title or (DEFAULT_NOTEBOOK_NAME if it.preset else "(untitled notebook)")
+                user = self.cfg.note_station_user(it.id)
+                if user is None:
+                    store.set_item(self.conn, it.id, "notebook", current[it.id], "no_user")
+                    continue
                 old = self.conn.execute("SELECT name FROM notebooks WHERE notebook_id = ?", (it.id,)).fetchone()
                 if not old or old[0] != name:
                     renamed.add(it.id)
-                self.conn.execute("INSERT INTO notebooks VALUES (?, ?) ON CONFLICT (notebook_id) DO UPDATE SET name = "
-                                  "excluded.name", (it.id, name))
+                self.conn.execute("INSERT INTO notebooks VALUES (?, ?, ?) ON CONFLICT (notebook_id) DO UPDATE SET "
+                                  "name = excluded.name, user_id = excluded.user_id", (it.id, user, name))
                 store.set_item(self.conn, it.id, "notebook", current[it.id], "notebook")
         if renamed:
             q = f"SELECT doc_id FROM documents WHERE notebook_id IN ({','.join('?' * len(renamed))})"
@@ -98,7 +107,10 @@ class Indexer:
             if it.category == "notebook":
                 continue
             touched |= store.attached_ids(self.conn, it.id)  # attached transcripts are re-created with the note
-            if it.recycled:
+            if self.cfg.note_station_user(it.id) is None:  # an account no user was given (NOTE_STATION_USERS)
+                store.delete_document(self.conn, it.id)
+                store.set_item(self.conn, it.id, it.category, current.get(it.id), "no_user")
+            elif it.recycled:
                 store.delete_document(self.conn, it.id)
                 store.set_item(self.conn, it.id, it.category, current.get(it.id), "trashed")
             else:
@@ -151,7 +163,8 @@ class Indexer:
             sig = row["signature"] + (f"|html{textproc.HTML_TEXT_VERSION}" if row["format"] == "html" else "")
             if known.get(doc_id) == sig:
                 continue
-            doc, rows = sources.document(row, self.cfg.tz, self.cfg.owner_names)
+            user = row["user_id"] if "user_id" in row.keys() else OWNER
+            doc, rows = sources.document(row, self.cfg.tz, self._names(user))
             store.put_document(self.conn, doc, rows)
             store.set_item(self.conn, doc_id, "hub", sig, "indexed")
             touched.add(doc_id)
@@ -160,6 +173,8 @@ class Indexer:
         return touched, removed
 
     def _put(self, it: Item, notebooks: dict[str, str]) -> None:
+        user = self.cfg.note_station_user(it.id)
+        owner_names = self._names(user)
         notebook_id = it.parent_id if it.parent_id and not it.parent_id.endswith(ROOT_SUFFIX) else None
         notebook = notebooks.get(notebook_id, "") if notebook_id else ""
         mdate = textproc.meeting_date(it.title, it.ctime, self.cfg.tz).isoformat()
@@ -178,7 +193,7 @@ class Indexer:
         textproc.find_people(sections, it.title, notebook, it.tags)
         rows = []
         for s in sections:
-            signal = textproc.without_owner(s.people, self.cfg.owner_names)
+            signal = textproc.without_owner(s.people, owner_names)
             kind = "todo" if it.category == "todo" else ("one_on_one" if s.one_on_one else "note")
             rows.append({
                 "section_id": s.section_id, "seq": s.seq, "heading": s.heading, "kind": kind, "meeting_date": mdate,
@@ -186,18 +201,18 @@ class Indexer:
                 "links": textproc.section_links(s), "checklist": textproc.checklist_items(s.text),
             })
         doc = {
-            "doc_id": it.id, "source": "notestation", "category": it.category, "title": it.title,
+            "doc_id": it.id, "user_id": user, "source": "notestation", "category": it.category, "title": it.title,
             "notebook_id": notebook_id, "notebook": notebook, "tags": it.tags, "created": it.ctime,
             "modified": it.mtime, "meeting_date": mdate, "encrypted": int(it.encrypted), "text": full_text,
             "attachments": it.attachments, "todo": it.todo,
         }
         store.put_document(self.conn, doc, rows)
         if not it.encrypted:
-            self._put_attached_transcripts(it, notebook, mdate)
+            self._put_attached_transcripts(it, notebook, mdate, user)
 
     TRANSCRIPT_SUFFIXES = (".txt", ".vtt", ".srt", ".docx", ".md")
 
-    def _put_attached_transcripts(self, it: Item, notebook: str, mdate: str) -> None:
+    def _put_attached_transcripts(self, it: Item, notebook: str, mdate: str, user: int) -> None:
         """Transcript files attached to a note (.txt/.vtt/.srt/.docx in a timed-cue or "Speaker: text" format) become
         transcript documents of their own: searchable, with speakers, next steps, and linked to the note."""
         from datetime import datetime as _dt
@@ -221,51 +236,62 @@ class Indexer:
             if not sources.looks_like_transcript(text):
                 continue
             noon = _dt.fromisoformat(mdate).replace(hour=12, tzinfo=self.cfg.tz).timestamp()
-            row = {"doc_id": f"{it.id}{store.ATTACHED}{att_id}", "source": "notestation", "kind": "transcript",
+            row = {"doc_id": f"{it.id}{store.ATTACHED}{att_id}", "user_id": user, "source": "notestation",
+                   "kind": "transcript",
                    "title": re.sub(r"\.[A-Za-z0-9]+$", "", name).strip(), "body": text, "format": "vtt", "url": "",
                    "container": notebook or "Note Station", "people": "[]", "occurred": noon, "modified": it.mtime}
-            tdoc, trows = sources.document(row, self.cfg.tz, self.cfg.owner_names)
+            tdoc, trows = sources.document(row, self.cfg.tz, self._names(user))
             tdoc["meeting_date"] = mdate
             for r in trows:
                 r["meeting_date"] = mdate
             store.put_document(self.conn, tdoc, trows)
 
     def _update_people(self, touched: set[str]) -> set[str]:
-        """Pass 2: tag sections that mention known people. Returns documents whose people changed."""
-        known = set()
-        for (signal,) in self.conn.execute("SELECT signal_people FROM sections"):
-            known.update(json.loads(signal))
-        known = textproc.without_owner(known, self.cfg.owner_names)
-        known_key = json.dumps(sorted(known))
-        everything = store.get_meta(self.conn, "known_people") != known_key
-        pattern = textproc.mention_pattern(known)
-        if everything:
-            rows = self.conn.execute("SELECT section_id, doc_id, heading, text, signal_people, people FROM sections")
-        else:
-            marks = ",".join("?" * len(touched)) or "''"
-            rows = self.conn.execute(f"SELECT section_id, doc_id, heading, text, signal_people, people FROM sections "
-                                     f"WHERE doc_id IN ({marks})", list(touched))
+        """Pass 2: tag sections that mention known people, each person's from their own names only. Returns documents
+        whose people changed."""
+        changed_docs = set()
         # text read from images in the section (e.g. a chat screenshot) can name people too; generated text
         # (summaries, entities) is left out, since a model can get names wrong
         ocr = {}
         for sid, text in self.conn.execute("SELECT section_id, text FROM section_enrichment WHERE enricher = 'ocr'"):
             ocr[sid] = ocr.get(sid, "") + "\n" + text
+        self.conn.execute("DELETE FROM people")
+        for (user,) in self.conn.execute("SELECT DISTINCT user_id FROM sections").fetchall():
+            changed_docs |= self._update_people_of(user, touched, ocr)
+        return changed_docs
+
+    def _update_people_of(self, user: int, touched: set[str], ocr: dict) -> set[str]:
+        names = self._names(user)
+        known = set()
+        for (signal,) in self.conn.execute("SELECT signal_people FROM sections WHERE user_id = ?", (user,)):
+            known.update(json.loads(signal))
+        known = textproc.without_owner(known, names)
+        known_key = json.dumps(sorted(known))
+        meta_key = "known_people" if user == OWNER else f"known_people:{user}"
+        everything = store.get_meta(self.conn, meta_key) != known_key
+        pattern = textproc.mention_pattern(known)
+        if everything:
+            rows = self.conn.execute("SELECT section_id, doc_id, heading, text, signal_people, people FROM sections "
+                                     "WHERE user_id = ?", (user,))
+        else:
+            marks = ",".join("?" * len(touched)) or "''"
+            rows = self.conn.execute(f"SELECT section_id, doc_id, heading, text, signal_people, people FROM sections "
+                                     f"WHERE user_id = ? AND doc_id IN ({marks})", [user, *touched])
         changed_docs = set()
         for r in rows.fetchall():
             people = set(json.loads(r["signal_people"]))
             people |= textproc.mentioned_people(f"{r['heading']}\n{r['text']}{ocr.get(r['section_id'], '')}", pattern)
-            people = textproc.without_owner(people, self.cfg.owner_names)
+            people = textproc.without_owner(people, names)
             new = json.dumps(sorted(people))
             if new != r["people"]:
                 self.conn.execute("UPDATE sections SET people = ? WHERE section_id = ?", (new, r["section_id"]))
                 changed_docs.add(r["doc_id"])
-        store.set_meta(self.conn, "known_people", known_key)
-        self.conn.execute("DELETE FROM people")
+        store.set_meta(self.conn, meta_key, known_key)
         counts = {}
-        for (people,) in self.conn.execute("SELECT people FROM sections"):
+        for (people,) in self.conn.execute("SELECT people FROM sections WHERE user_id = ?", (user,)):
             for name in json.loads(people):
                 counts[name] = counts.get(name, 0) + 1
-        self.conn.executemany("INSERT INTO people VALUES (?, ?)", counts.items())
+        self.conn.executemany("INSERT INTO people VALUES (?, ?, ?)", [(user, n, c) for n, c in counts.items()])
         return changed_docs
 
     # ------------------------------------------------------------ enrichment

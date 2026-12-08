@@ -19,7 +19,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .. import users
 from .db import DEFAULTS, EnrichDB
+from .ollama import as_user
 from .worker import Worker
 
 
@@ -256,8 +258,10 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
                 raise ValueError("prompt is required")
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
+        user = users.parse(request.headers.get(users.HEADER)) or 0  # whose spending (the hub says)
         try:
             text = await run_in_threadpool(
+                as_user, user,
                 worker.ollama.generate_on, str(b.get("endpoint") or "cloud"), b["prompt"], str(b.get("system") or ""),
                 int(b.get("max_tokens") or 4000), str(b.get("purpose") or "other")[:40], str(b.get("model") or ""),
                 bool(b.get("json")))

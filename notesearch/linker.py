@@ -27,6 +27,7 @@ from collections import Counter
 from datetime import date, timedelta
 
 from . import store
+from .users import OWNER
 
 AUTO_SCORE = 0.5
 AUTO_MARGIN = 0.1
@@ -78,24 +79,49 @@ def _vector(conn, section_ids: list[str]):
 
 def link_all(conn, overrides: list[dict], owner_names: list[str]) -> set[str]:
     """Recompute every transcript's links. Returns the ids of documents whose links changed (transcripts and
-    notes), so their search entries can be refreshed."""
+    notes), so their search entries can be refreshed.
+
+    Each person's transcripts are matched only to their own notes. owner_names are the owner's (user 1); overrides
+    carry the user_id of whoever made them."""
+    old = {(r[0], r[1]): (r[2], r[3]) for r in conn.execute(
+        "SELECT transcript_id, section_id, status, round(score, 3) FROM transcript_links")}
+    new: dict[tuple[str, str], tuple] = {}
+    for (user,) in conn.execute("SELECT DISTINCT user_id FROM documents").fetchall():
+        mine = [o for o in overrides if o.get("user_id", OWNER) == user]
+        new.update(_link_user(conn, user, mine, owner_names if user == OWNER else []))
+    conn.execute("DELETE FROM transcript_links")
+    conn.executemany("INSERT INTO transcript_links VALUES (?, ?, ?, ?, ?, ?)",
+                     [(k[0], k[1], round(v[0], 3), v[1], v[2], json.dumps({x: (round(y, 2) if isinstance(y, float) else y) for x, y in v[3].items()}))
+                      for k, v in new.items()])
+    changed = set()
+    for k in set(old) | set(new):
+        if old.get(k) != ((new[k][2], round(new[k][0], 3)) if k in new else None):
+            changed.add(k[0])
+            row = conn.execute("SELECT doc_id FROM sections WHERE section_id = ?", (k[1],)).fetchone()
+            if row:
+                changed.add(row[0])
+    return changed
+
+
+def _link_user(conn, user: int, overrides: list[dict], owner_names: list[str]) -> dict[tuple[str, str], tuple]:
+    """One person's transcript links: (transcript_id, section_id) -> (score, method, status, details)."""
     owners = {o.lower() for o in owner_names} | {_first(o) for o in owner_names}
     rejected = {(o["transcript_id"], o["section_id"]) for o in overrides if o["action"] == "reject"}
     confirmed = {(o["transcript_id"], o["section_id"]) for o in overrides if o["action"] == "confirm"}
     # document frequency of words over note sections, for "distinctive" terms
     df, n_sections = Counter(), 0
-    for (text,) in conn.execute("SELECT s.text FROM sections s JOIN documents d USING (doc_id) WHERE d.category = 'note'"):
+    for (text,) in conn.execute("SELECT s.text FROM sections s JOIN documents d USING (doc_id) WHERE d.user_id = ? AND "
+                                "d.category = 'note'", (user,)):
         df.update(set(_words(text)))
         n_sections += 1
     # names are not topics: they label every transcript line and appear in unrelated sections
     name_words = set()
-    for (people,) in conn.execute("SELECT people FROM sections"):
+    for (people,) in conn.execute("SELECT people FROM sections WHERE user_id = ?", (user,)):
         for n in json.loads(people or "[]"):
             name_words |= {w.lower() for w in re.findall(r"[A-Za-z]+", n)}
     name_words |= {w.lower() for o in owner_names for w in re.findall(r"[A-Za-z]+", o)}
-    transcripts = conn.execute("SELECT doc_id, title, meeting_date FROM documents WHERE category = 'transcript'").fetchall()
-    old = {(r[0], r[1]): (r[2], r[3]) for r in conn.execute(
-        "SELECT transcript_id, section_id, status, round(score, 3) FROM transcript_links")}
+    transcripts = conn.execute("SELECT doc_id, title, meeting_date FROM documents WHERE user_id = ? AND "
+                               "category = 'transcript'", (user,)).fetchall()
     new: dict[tuple[str, str], tuple] = {}
     for t in transcripts:
         tid, title, tdate = t[0], t[1] or "", t[2]
@@ -114,15 +140,15 @@ def link_all(conn, overrides: list[dict], owner_names: list[str]) -> set[str]:
         parent = tid.split(store.ATTACHED, 1)[0] if store.ATTACHED in tid else None
         if parent:
             cands = conn.execute("SELECT s.section_id, s.heading, s.text, s.people, s.meeting_date, s.kind FROM sections s "
-                                 "WHERE s.doc_id = ? ORDER BY s.seq", (parent,)).fetchall()
+                                 "WHERE s.user_id = ? AND s.doc_id = ? ORDER BY s.seq", (user, parent)).fetchall()
         else:
             d = date.fromisoformat(tdate) if tdate else None
             if not d:
                 continue
             cands = conn.execute(
                 "SELECT s.section_id, s.heading, s.text, s.people, s.meeting_date, s.kind FROM sections s JOIN documents "
-                "doc USING (doc_id) WHERE doc.category = 'note' AND s.meeting_date BETWEEN ? AND ?",
-                ((d - timedelta(days=1)).isoformat(), (d + timedelta(days=1)).isoformat())).fetchall()
+                "doc USING (doc_id) WHERE doc.user_id = ? AND doc.category = 'note' AND s.meeting_date BETWEEN ? AND ?",
+                (user, (d - timedelta(days=1)).isoformat(), (d + timedelta(days=1)).isoformat())).fetchall()
         scored = []
         for c in cands:
             sid, heading, stext, speople, sdate, _kind = c
@@ -179,18 +205,8 @@ def link_all(conn, overrides: list[dict], owner_names: list[str]) -> set[str]:
                 # the user's choice replaces the automatic ones for this transcript
                 for k in [k for k in new if k[0] == tid]:
                     del new[k]
-                exists = conn.execute("SELECT 1 FROM sections WHERE section_id = ?", (csid,)).fetchone()
+                exists = conn.execute("SELECT 1 FROM sections WHERE user_id = ? AND section_id = ?",
+                                      (user, csid)).fetchone()
                 if exists:
                     new[(tid, csid)] = (1.0, "user", "confirmed", {})
-    conn.execute("DELETE FROM transcript_links")
-    conn.executemany("INSERT INTO transcript_links VALUES (?, ?, ?, ?, ?, ?)",
-                     [(k[0], k[1], round(v[0], 3), v[1], v[2], json.dumps({x: (round(y, 2) if isinstance(y, float) else y) for x, y in v[3].items()}))
-                      for k, v in new.items()])
-    changed = set()
-    for k in set(old) | set(new):
-        if old.get(k) != ((new[k][2], round(new[k][0], 3)) if k in new else None):
-            changed.add(k[0])
-            row = conn.execute("SELECT doc_id FROM sections WHERE section_id = ?", (k[1],)).fetchone()
-            if row:
-                changed.add(row[0])
-    return changed
+    return new

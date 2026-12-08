@@ -18,7 +18,7 @@ rows = [("a1", "", "Who handles Issue 3?", "Sam Rivera handles it [S1].", "msg:i
         ("a3", "", "What first today?", "The ledger transfers.", "focus"),
         ("a4", "", "Bursting transfers?", "Repeated transfers within 2 seconds.", "")]
 for i, (id_, parent, q, ans, scope) in enumerate(rows):
-    db.conn.execute("INSERT INTO asks (id, parent_id, question, status, answer, created, scope) VALUES (?, ?, ?, 'done', ?, ?, ?)",
+    db.conn.execute("INSERT INTO asks (id, user_id, parent_id, question, status, answer, created, scope) VALUES (?, 1, ?, ?, 'done', ?, ?, ?)",
                     (id_, parent, q, ans, 1000 + i, scope))
 db.conn.commit()
 r = c.get("/ask", headers=A).json()

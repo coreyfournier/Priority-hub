@@ -18,6 +18,8 @@ GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher ad
 GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
 
 Errors are {"error": message} with status 400 (bad input), 404 (not found) or 503 (index not ready).
+
+Every call is for one person (decided by notesearch.server.Auth, see notesearch/users.py) and sees only their data.
 """
 import os
 import re
@@ -28,7 +30,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import codesearch, core
+from . import codesearch, core, users
 from .core import QueryError
 
 UI_DIR = Path(__file__).parent / "ui"
@@ -59,11 +61,18 @@ def _json(fn):
     return handler
 
 
+def _u(request) -> int:
+    """The person this request is for."""
+    return users.from_scope(request.scope)
+
+
 def _index(request):
     return {"endpoints": [line.strip() for line in __doc__.splitlines() if line.strip().startswith("GET ")]}
 
 
 def _storage(request):
+    if _u(request) != users.OWNER:
+        raise QueryError("Only the admin can see storage.", 403)
     from . import storage
     from .config import load
     roots = {"Search snapshot (notes, sections, search index)": load().published_dir}
@@ -74,12 +83,16 @@ def _storage(request):
 
 def _status(request):
     snap = core.snapshot()
+    user = _u(request)
     with snap.db() as db:
-        count = lambda sql: db.execute(sql).fetchone()[0]
-        return {"snapshot": snap.id, "notes": count("SELECT count(*) FROM documents"),
-                "sections": count("SELECT count(*) FROM sections"),
-                "with_meaning_search": count("SELECT count(*) FROM vectors"),
-                "enrichment": dict(db.execute("SELECT enricher, count(*) FROM section_enrichment GROUP BY enricher")
+        count = lambda sql: db.execute(sql, (user,)).fetchone()[0]
+        return {"snapshot": snap.id, "user": user,
+                "notes": count("SELECT count(*) FROM documents WHERE user_id = ?"),
+                "sections": count("SELECT count(*) FROM sections WHERE user_id = ?"),
+                "with_meaning_search": count("SELECT count(*) FROM vectors JOIN sections USING (section_id) "
+                                             "WHERE user_id = ?"),
+                "enrichment": dict(db.execute("SELECT e.enricher, count(*) FROM section_enrichment e JOIN sections s "
+                                              "USING (section_id) WHERE s.user_id = ? GROUP BY e.enricher", (user,))
                                    .fetchall())}
 
 
@@ -87,61 +100,62 @@ def _search(request):
     p = request.query_params
     return core.search(p.get("q", ""), p.get("person") or None, p.get("on") or None, p.get("after") or None,
                        p.get("before") or None, p.get("notebook") or None, p.get("kind") or None,
-                       _int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0))
+                       _int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0), user=_u(request))
 
 
 def _recent(request):
     p = request.query_params
-    return {"notes": core.recent(_int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0))}
+    return {"notes": core.recent(_int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0),
+                                 user=_u(request))}
 
 
 def _note(request):
-    return core.note(request.path_params["note_id"])
+    return core.note(request.path_params["note_id"], user=_u(request))
 
 
 def _date(request):
-    return core.notes_on(request.path_params["day"])
+    return core.notes_on(request.path_params["day"], user=_u(request))
 
 
 def _todos(request):
     p = request.query_params
     return core.open_items(_int(p.get("days"), "days", None), p.get("person") or None, p.get("after") or None,
                            p.get("before") or None, p.get("notebook") or None, _flag(p.get("include_carried_over")),
-                           _int(p.get("limit"), "limit", 200))
+                           _int(p.get("limit"), "limit", 200), user=_u(request))
 
 
 def _people(request):
-    return {"people": core.people(_int(request.query_params.get("limit"), "limit", 500))}
+    return {"people": core.people(_int(request.query_params.get("limit"), "limit", 500), user=_u(request))}
 
 
 def _notebooks(request):
-    return {"notebooks": core.notebooks()}
+    return {"notebooks": core.notebooks(user=_u(request))}
 
 
 def _action_items(request):
     p = request.query_params
     return core.action_items(_int(p.get("days"), "days", 30) if p.get("days") != "all" else None,
-                             p.get("owner") or None, p.get("note_id") or None)
+                             p.get("owner") or None, p.get("note_id") or None, user=_u(request))
 
 
 def _link_candidates(request):
-    return {"candidates": core.link_candidates(request.path_params["doc_id"])}
+    return {"candidates": core.link_candidates(request.path_params["doc_id"], user=_u(request))}
 
 
 def _code_search(request):
     p = request.query_params
     return codesearch.search(p.get("q", ""), p.get("repo") or None, p.get("path") or None, p.get("language") or None,
-                             _int(p.get("limit"), "limit", 20))
+                             _int(p.get("limit"), "limit", 20), user=_u(request))
 
 
 def _code_file(request):
     p = request.query_params
     return codesearch.read_file(p.get("repo", ""), p.get("path", ""), _int(p.get("start"), "start", None),
-                                _int(p.get("end"), "end", None))
+                                _int(p.get("end"), "end", None), user=_u(request))
 
 
 def _repos(request):
-    return {"repos": codesearch.repos()}
+    return {"repos": codesearch.repos(user=_u(request))}
 
 
 def _collector_zip(request: Request):
@@ -183,7 +197,7 @@ def _collector_zip(request: Request):
 def _image(request: Request):
     try:
         data, ext = core.image(request.path_params["note_id"], request.path_params["attachment_id"],
-                               _flag(request.query_params.get("full")))
+                               _flag(request.query_params.get("full")), user=_u(request))
     except QueryError as e:
         return JSONResponse({"error": str(e)}, e.status)
     return Response(data, media_type=IMAGE_TYPES.get(ext, "application/octet-stream"),
@@ -233,6 +247,7 @@ HUB_ALLOWED = [
     ("POST", re.compile(r"priorities/notes")),
     ("DELETE", re.compile(r"priorities/notes/\d+")),
     ("GET", re.compile(r"me")),
+    ("PATCH", re.compile(r"me")),
     ("GET", re.compile(r"day/\d{4}-\d\d-\d\d")),
     ("PUT", re.compile(r"day/\d{4}-\d\d-\d\d/(section|link)")),
     ("GET", re.compile(r"next-steps")),
@@ -264,7 +279,7 @@ async def _forward(request: Request, url_env: str, allowed: list, what: str):
     path = request.path_params["path"]
     if not any(m == request.method and rx.fullmatch(path) for m, rx in allowed):
         return JSONResponse({"error": f"{request.method} {path} is not available here"}, 404)
-    headers = {"Authorization": f"Bearer {token}",
+    headers = {**users.headers(_u(request), token),  # the service trusts X-User-Id only with this token
                "Content-Type": request.headers.get("content-type", "application/json")}
     try:
         async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
@@ -279,6 +294,10 @@ async def _forward(request: Request, url_env: str, allowed: list, what: str):
 
 
 async def _admin(request: Request):
+    # the enricher's settings (models, endpoints, spending limits) are everyone's: the admin's to change. The owner
+    # is the only admin until signing in arrives.
+    if _u(request) != users.OWNER:
+        return JSONResponse({"error": "only the admin can change AI models and endpoints"}, 403)
     return await _forward(request, "ENRICHER_URL", ADMIN_ALLOWED, "enricher")
 
 

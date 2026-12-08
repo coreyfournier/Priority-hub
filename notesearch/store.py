@@ -3,7 +3,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = "7"  # 7: transcripts attached to notes, and links between transcripts and note sections
+SCHEMA_VERSION = "8"  # 8: every document belongs to a user (user_id); 7: transcripts attached to notes
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -18,11 +18,13 @@ CREATE TABLE IF NOT EXISTS items (
 
 CREATE TABLE IF NOT EXISTS notebooks (
     notebook_id TEXT PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
     name        TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS documents (
     doc_id       TEXT PRIMARY KEY,
+    user_id      INTEGER NOT NULL,      -- whose it is: every query filters on it
     source       TEXT NOT NULL DEFAULT 'notestation',
     category     TEXT NOT NULL,         -- note, todo, or a hub kind: email, chat, meeting, transcript, page, ...
     title        TEXT NOT NULL DEFAULT '',
@@ -38,12 +40,13 @@ CREATE TABLE IF NOT EXISTS documents (
     todo         TEXT NOT NULL DEFAULT '{}',
     url          TEXT NOT NULL DEFAULT ''  -- link to the original (email, chat, page) for hub documents
 );
-CREATE INDEX IF NOT EXISTS documents_modified ON documents (modified);
-CREATE INDEX IF NOT EXISTS documents_date ON documents (meeting_date);
+CREATE INDEX IF NOT EXISTS documents_modified ON documents (user_id, modified);
+CREATE INDEX IF NOT EXISTS documents_date ON documents (user_id, meeting_date);
 
 CREATE TABLE IF NOT EXISTS sections (
     section_id    TEXT PRIMARY KEY,
     doc_id        TEXT NOT NULL REFERENCES documents (doc_id) ON DELETE CASCADE,
+    user_id       INTEGER NOT NULL,     -- the document's
     seq           INTEGER NOT NULL,
     heading       TEXT NOT NULL DEFAULT '',
     kind          TEXT NOT NULL,        -- note, one_on_one, todo
@@ -55,7 +58,7 @@ CREATE TABLE IF NOT EXISTS sections (
     enrichment_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS sections_doc ON sections (doc_id);
-CREATE INDEX IF NOT EXISTS sections_date ON sections (meeting_date);
+CREATE INDEX IF NOT EXISTS sections_date ON sections (user_id, meeting_date);
 
 CREATE TABLE IF NOT EXISTS links (
     section_id TEXT NOT NULL REFERENCES sections (section_id) ON DELETE CASCADE,
@@ -114,8 +117,10 @@ CREATE TABLE IF NOT EXISTS transcript_links (
 CREATE INDEX IF NOT EXISTS transcript_links_section ON transcript_links (section_id);
 
 CREATE TABLE IF NOT EXISTS people (
-    name     TEXT PRIMARY KEY,
-    sections INTEGER NOT NULL
+    user_id  INTEGER NOT NULL,
+    name     TEXT NOT NULL,
+    sections INTEGER NOT NULL,
+    PRIMARY KEY (user_id, name)
 );
 """
 
@@ -180,17 +185,17 @@ def put_document(conn, doc: dict, sections: list[dict]):
     """Replace a document and all its sections, links and checklist items."""
     delete_document(conn, doc["doc_id"])
     conn.execute(
-        "INSERT INTO documents (doc_id, source, category, title, notebook_id, notebook, tags, created, modified, "
-        "meeting_date, encrypted, text, attachments, todo, url) VALUES (:doc_id, :source, :category, :title, "
-        ":notebook_id, :notebook, :tags, :created, :modified, :meeting_date, :encrypted, :text, :attachments, :todo, "
-        ":url)",
+        "INSERT INTO documents (doc_id, user_id, source, category, title, notebook_id, notebook, tags, created, "
+        "modified, meeting_date, encrypted, text, attachments, todo, url) VALUES (:doc_id, :user_id, :source, "
+        ":category, :title, :notebook_id, :notebook, :tags, :created, :modified, :meeting_date, :encrypted, :text, "
+        ":attachments, :todo, :url)",
         {"url": "", **doc, "tags": json.dumps(doc["tags"]), "attachments": json.dumps(doc["attachments"]),
          "todo": json.dumps(doc["todo"])})
     for s in sections:
         conn.execute(
-            "INSERT INTO sections (section_id, doc_id, seq, heading, kind, meeting_date, signal_people, people, text, "
-            "fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (s["section_id"], doc["doc_id"], s["seq"], s["heading"], s["kind"], s["meeting_date"],
+            "INSERT INTO sections (section_id, doc_id, user_id, seq, heading, kind, meeting_date, signal_people, people, "
+            "text, fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (s["section_id"], doc["doc_id"], doc["user_id"], s["seq"], s["heading"], s["kind"], s["meeting_date"],
              json.dumps(sorted(s["signal_people"])), json.dumps(sorted(s["people"])), s["text"], s["fingerprint"]))
         conn.executemany("INSERT OR IGNORE INTO links VALUES (?, ?, ?)",
                          [(s["section_id"], url, label) for url, label in s["links"]])

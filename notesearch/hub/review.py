@@ -25,6 +25,9 @@ import uuid
 
 import httpx
 
+from .. import migrate, users
+from ..users import OWNER
+
 log = logging.getLogger("notesearch.hub")
 
 MAX_FILES = 80
@@ -46,6 +49,7 @@ SEVERITIES = ("blocker", "major", "minor", "nit", "question")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_rules (
     id      TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
     name    TEXT NOT NULL,
     text    TEXT NOT NULL,
     scope   TEXT NOT NULL DEFAULT 'all',   -- all, project:<name>, repo:<key>
@@ -54,6 +58,7 @@ CREATE TABLE IF NOT EXISTS review_rules (
 );
 CREATE TABLE IF NOT EXISTS reviews (
     id        TEXT PRIMARY KEY,
+    user_id   INTEGER NOT NULL,
     pr_url    TEXT NOT NULL,
     host      TEXT NOT NULL DEFAULT '',
     repo_key  TEXT NOT NULL DEFAULT '',
@@ -1022,21 +1027,15 @@ def _json(text: str) -> dict:
 
 class Reviews:
     def __init__(self, db, code, settings_fn, connectors_fn, search_url: str, search_token: str, enricher_url: str,
-                 admin_token: str):
-        self.db, self.code = db, code
+                 admin_token: str, user: int = OWNER):
+        self.db, self.code, self.user = db, code, user
         self.settings_fn, self.connectors_fn = settings_fn, connectors_fn
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
         with db.lock:
-            db.conn.executescript(SCHEMA)
-            have = {r[1] for r in db.conn.execute("PRAGMA table_info(reviews)")}
-            for col, decl in REVIEW_COLUMNS.items():
-                if col not in have:
-                    db.conn.execute(f"ALTER TABLE reviews ADD COLUMN {col} {decl}")
-            have = {r[1] for r in db.conn.execute("PRAGMA table_info(review_rules)")}
-            for col, decl in RULE_COLUMNS.items():
-                if col not in have:
-                    db.conn.execute(f"ALTER TABLE review_rules ADD COLUMN {col} {decl}")
+            # review_events and review_threads belong to their review: they're only reached through one the user owns
+            migrate.add_users(db.conn, SCHEMA, ("review_rules", "reviews"),
+                              extra_columns={"reviews": REVIEW_COLUMNS, "review_rules": RULE_COLUMNS})
             db.conn.commit()
         self.wake = threading.Event()
 
@@ -1045,7 +1044,8 @@ class Reviews:
     def rules(self) -> list[dict]:
         with self.db.lock:
             return [dict(r) | {"enabled": bool(r["enabled"])}
-                    for r in self.db.conn.execute("SELECT * FROM review_rules ORDER BY created")]
+                    for r in self.db.conn.execute("SELECT * FROM review_rules WHERE user_id = ? ORDER BY created",
+                                                  (self.user,))]
 
     def rules_public(self) -> list[dict]:
         """The rules for the page: a reference's size and file names instead of its text."""
@@ -1123,22 +1123,25 @@ class Reviews:
         reference, source = body.get("reference"), body.get("source")
         if reference is not None and (not isinstance(reference, str) or len(reference) > MAX_REFERENCE_CHARS):
             raise ReviewError(f"a rule's reference is text of at most {MAX_REFERENCE_CHARS // 1000} KB")
-        rule_id = rule_id or uuid.uuid4().hex[:12]
         with self.db.lock:
+            if rule_id and not self.db.conn.execute("SELECT 1 FROM review_rules WHERE id = ? AND user_id = ?",
+                                                    (rule_id, self.user)).fetchone():
+                raise ReviewError("no such rule")
+            rule_id = rule_id or uuid.uuid4().hex[:12]
             self.db.conn.execute(
-                "INSERT INTO review_rules (id, name, text, scope, enabled, created) VALUES (?, ?, ?, ?, ?, ?) "
+                "INSERT INTO review_rules (id, user_id, name, text, scope, enabled, created) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (id) DO UPDATE SET name = excluded.name, text = excluded.text, scope = excluded.scope, "
                 "enabled = excluded.enabled",
-                (rule_id, name.strip()[:200], text.strip()[:MAX_RULE_CHARS], scope, int(enabled), time.time()))
+                (rule_id, self.user, name.strip()[:200], text.strip()[:MAX_RULE_CHARS], scope, int(enabled), time.time()))
             if reference is not None:  # left out: the rule keeps the reference it has
-                self.db.conn.execute("UPDATE review_rules SET reference = ?, source = ? WHERE id = ?",
-                                     (reference, str(source or "")[:200], rule_id))
+                self.db.conn.execute("UPDATE review_rules SET reference = ?, source = ? WHERE id = ? AND user_id = ?",
+                                     (reference, str(source or "")[:200], rule_id, self.user))
             self.db.conn.commit()
         return next(r for r in self.rules() if r["id"] == rule_id)
 
     def delete_rule(self, rule_id: str) -> None:
         with self.db.lock:
-            self.db.conn.execute("DELETE FROM review_rules WHERE id = ?", (rule_id,))
+            self.db.conn.execute("DELETE FROM review_rules WHERE id = ? AND user_id = ?", (rule_id, self.user))
             self.db.conn.commit()
 
     def rules_for(self, repo: dict | None) -> list[dict]:
@@ -1257,7 +1260,8 @@ class Reviews:
                     prs.append(dict(pr, connector="", reason="tagged", tagged=tag))
         reviewed = {}
         with self.db.lock:
-            for row in self.db.conn.execute("SELECT id, pr_url FROM reviews ORDER BY created"):
+            for row in self.db.conn.execute("SELECT id, pr_url FROM reviews WHERE user_id = ? ORDER BY created",
+                                            (self.user,)):
                 reviewed[row[1].rstrip("/").lower()] = row[0]
         for x in prs:
             x["review_id"] = reviewed.get(x["url"].rstrip("/").lower(), "")
@@ -1279,8 +1283,8 @@ class Reviews:
             return {}
         named = re.compile(r"(?<![\w])(" + "|".join(re.escape(n) for n in names) + r")(?![\w])", re.I)
         with self.db.lock:
-            rows = self.db.conn.execute("SELECT title, body FROM items WHERE kind = 'chat' AND occurred >= ?",
-                                        (time.time() - TAG_DAYS * 86400,)).fetchall()
+            rows = self.db.conn.execute("SELECT title, body FROM items WHERE user_id = ? AND kind = 'chat' AND "
+                                        "occurred >= ?", (self.user, time.time() - TAG_DAYS * 86400)).fetchall()
         found = {}
         for title, body in rows:
             msgs = []
@@ -1305,15 +1309,15 @@ class Reviews:
             rows = self.db.conn.execute(
                 "SELECT id, pr_url, host, repo_key, title, status, step, error, created, finished, watch, pr_state, "
                 "(SELECT count(*) FROM review_events e WHERE e.review_id = reviews.id AND e.seen = 0) AS unread "
-                "FROM reviews ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
+                "FROM reviews WHERE user_id = ? ORDER BY created DESC LIMIT ?", (self.user, limit)).fetchall()
         return [dict(r) for r in rows]
 
     def unread(self) -> dict:
         with self.db.lock:
             rows = self.db.conn.execute(
                 "SELECT e.review_id, e.kind, e.author, substr(e.body, 1, 200) AS body, e.created, r.title FROM "
-                "review_events e JOIN reviews r ON r.id = e.review_id WHERE e.seen = 0 AND e.kind != 'my_reply' "
-                "ORDER BY e.created DESC LIMIT 20").fetchall()
+                "review_events e JOIN reviews r ON r.id = e.review_id WHERE r.user_id = ? AND e.seen = 0 AND "
+                "e.kind != 'my_reply' ORDER BY e.created DESC LIMIT 20", (self.user,)).fetchall()
         return {"count": len(rows), "latest": [dict(r) for r in rows]}
 
     def events(self, review_id: str) -> list[dict]:
@@ -1323,16 +1327,26 @@ class Reviews:
         return [dict(r) | {"data": json.loads(r["data"] or "{}"), "seen": bool(r["seen"])} for r in rows]
 
     def mark_seen(self, review_id: str) -> None:
+        self._own(review_id)
         with self.db.lock:
             self.db.conn.execute("UPDATE review_events SET seen = 1 WHERE review_id = ?", (review_id,))
             self.db.conn.commit()
 
+    def _own(self, review_id: str) -> None:
+        """Every call with a review id starts here or in get(): someone else's review is "no such review"."""
+        with self.db.lock:
+            if not self.db.conn.execute("SELECT 1 FROM reviews WHERE id = ? AND user_id = ?",
+                                        (review_id, self.user)).fetchone():
+                raise ReviewError("no such review")
+
     def get(self, review_id: str) -> dict:
         with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+            r = self.db.conn.execute("SELECT * FROM reviews WHERE id = ? AND user_id = ?",
+                                     (review_id, self.user)).fetchone()
         if not r:
             raise ReviewError("no such review")
         d = dict(r)
+        d.pop("user_id", None)
         for k in ("pr", "context", "result", "posted", "models", "me"):
             d[k] = json.loads(d[k] or "null")
         d.pop("context_text", None)
@@ -1343,7 +1357,8 @@ class Reviews:
 
     def _context_text(self, review_id: str) -> list[dict]:
         with self.db.lock:
-            row = self.db.conn.execute("SELECT context_text FROM reviews WHERE id = ?", (review_id,)).fetchone()
+            row = self.db.conn.execute("SELECT context_text FROM reviews WHERE id = ? AND user_id = ?",
+                                       (review_id, self.user)).fetchone()
         return json.loads(row[0] or "[]") if row else []
 
     def _update(self, review_id: str, **fields) -> None:
@@ -1351,8 +1366,8 @@ class Reviews:
             if k in fields:
                 fields[k] = json.dumps(fields[k])
         with self.db.lock:
-            self.db.conn.execute(f"UPDATE reviews SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
-                                 (*fields.values(), review_id))
+            self.db.conn.execute(f"UPDATE reviews SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ? AND "
+                                 f"user_id = ?", (*fields.values(), review_id, self.user))
             self.db.conn.commit()
 
     def sources_for(self, chosen: dict | None) -> dict:
@@ -1369,9 +1384,9 @@ class Reviews:
         sources = self.sources_for(sources)
         review_id = uuid.uuid4().hex[:12]
         with self.db.lock:
-            self.db.conn.execute("INSERT INTO reviews (id, pr_url, host, repo_key, status, step, focus, created) "
-                                 "VALUES (?, ?, ?, ?, 'running', 'starting', ?, ?)",
-                                 (review_id, pr_url.strip(), ref["host"], ref["key"], (focus or "")[:2000], time.time()))
+            self.db.conn.execute("INSERT INTO reviews (id, user_id, pr_url, host, repo_key, status, step, focus, "
+                                 "created) VALUES (?, ?, ?, ?, ?, 'running', 'starting', ?, ?)",
+                                 (review_id, self.user, pr_url.strip(), ref["host"], ref["key"], (focus or "")[:2000], time.time()))
             self.db.conn.commit()
         threading.Thread(target=self._run, args=(review_id, ref, focus or "", sources), name=f"review-{review_id}",
                          daemon=True).start()
@@ -1392,7 +1407,7 @@ class Reviews:
     def _llm(self, client, prompt: str, system: str, model: str, max_tokens: int, purpose: str) -> str:
         s = self.settings_fn()
         for attempt in range(4):
-            r = client.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
+            r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
                             json={"endpoint": s.get("review_endpoint", "cloud"), "model": model, "prompt": prompt,
                                   "system": system, "max_tokens": max_tokens, "purpose": purpose, "json": True},
                             timeout=360)
@@ -1406,7 +1421,7 @@ class Reviews:
             raise ReviewError(f"the AI model is not available: {error[:300]}")
 
     def _search(self, client, path: str, **params) -> dict:
-        headers = {"Authorization": f"Bearer {self.search_token}"} if self.search_token else {}
+        headers = users.headers(self.user, self.search_token) if self.search_token else {}
         r = client.get(f"{self.search_url}/api/v1/{path}", params=params, headers=headers, timeout=60)
         if r.status_code >= 400:
             return {}
@@ -1420,7 +1435,7 @@ class Reviews:
                 host = self._host(ref)
                 self._update(review_id, step="reading the pull request")
                 pr = host.fetch(client, ref)
-                repo = self.code.repo(ref["key"]) if self.code else None
+                repo = self.code.repo(ref["key"], self.user) if self.code else None
                 pr_view = {k: pr[k] for k in ("title", "description", "author", "url", "source_branch",
                                               "target_branch", "state", "work_items")}
                 pr_view["files"] = [{"path": f["path"], "status": f["status"]} for f in pr["files"]]
@@ -1697,7 +1712,7 @@ class Reviews:
                                 "date": "", "people": [], "url": f["url"], "repo": f["repo"], "path": f["path"],
                                 "query": q, "text": text})
         if repo and self.code and sources.get("code"):
-            related = [r for r in self.code.repos() if r["searchable"] and r["key"] != repo["key"] and repo["project"]
+            related = [r for r in self.code.repos(self.user) if r["searchable"] and r["key"] != repo["key"] and repo["project"]
                        and r["project"].lower() == repo["project"].lower()]
             for r in related[:5]:
                 context.append({"label": f"S{len(context) + 1}", "kind": "repository", "title": r["label"],
@@ -1800,6 +1815,7 @@ class Reviews:
         return f
 
     def set_watch(self, review_id: str, watch: bool) -> None:
+        self._own(review_id)
         self._update(review_id, watch=int(bool(watch)))
         self.wake.set()
 
@@ -1817,7 +1833,8 @@ class Reviews:
 
     def check_all(self) -> int:
         with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE watch = 1 AND status = 'done'")]
+            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE user_id = ? AND watch = 1 AND "
+                                                      "status = 'done'", (self.user,))]
         new = 0
         for review_id in ids:
             try:
@@ -2079,7 +2096,8 @@ class Reviews:
         """One JSON line per finding: the inputs, the model's output, what the reviewer did with it, and what
         happened next on the PR. For evaluating and improving the review process later."""
         with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE status = 'done' ORDER BY created")]
+            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE user_id = ? AND status = 'done' "
+                                                      "ORDER BY created", (self.user,))]
         for review_id in ids:
             r = self.get(review_id)
             ctx = self._context_text(review_id)

@@ -7,6 +7,8 @@ import threading
 import time
 from pathlib import Path
 
+from .. import migrate
+
 # Defaults for every enricher. Settings other than "enabled" are part of each result's fingerprint, so changing them
 # makes the enricher redo its work.
 DEFAULTS = {
@@ -64,6 +66,7 @@ CREATE TABLE IF NOT EXISTS results (
 );
 CREATE INDEX IF NOT EXISTS results_status ON results (enricher, status);
 CREATE TABLE IF NOT EXISTS usage (
+    user_id       INTEGER NOT NULL,     -- who asked (X-User-Id from the hub); 0: the enricher's own work, for everyone
     day           TEXT NOT NULL,        -- YYYY-MM-DD, local time
     endpoint      TEXT NOT NULL,
     model         TEXT NOT NULL,
@@ -72,7 +75,7 @@ CREATE TABLE IF NOT EXISTS usage (
     input_tokens  INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd      REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, endpoint, model, operation)
+    PRIMARY KEY (day, endpoint, model, operation, user_id)
 );
 """
 
@@ -89,7 +92,7 @@ class EnrichDB:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
-        self.conn.executescript(SCHEMA)
+        migrate.add_users(self.conn, SCHEMA, ("usage",), owner_value=0)  # earlier spending: not attributed
         self.lock = threading.RLock()  # the worker and the admin API share the connection
         self.config_version = 0
 
@@ -191,15 +194,16 @@ class EnrichDB:
         return self.cloud_settings()["prices"].get(model, FALLBACK_PRICE)
 
     def record_usage(self, day: str, endpoint: str, model: str, operation: str, input_tokens: int,
-                     output_tokens: int) -> float:
+                     output_tokens: int, user: int = 0) -> float:
         price_in, price_out = self.price(model)
         cost = (input_tokens * price_in + output_tokens * price_out) / 1_000_000
         with self.lock:
             self.conn.execute(
-                "INSERT INTO usage VALUES (?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT (day, endpoint, model, operation) DO "
+                "INSERT INTO usage (user_id, day, endpoint, model, operation, requests, input_tokens, output_tokens, "
+                "cost_usd) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT (day, endpoint, model, operation, user_id) DO "
                 "UPDATE SET requests = requests + 1, input_tokens = input_tokens + excluded.input_tokens, "
                 "output_tokens = output_tokens + excluded.output_tokens, cost_usd = cost_usd + excluded.cost_usd",
-                (day, endpoint, model, operation or "other", input_tokens, output_tokens, cost))
+                (user, day, endpoint, model, operation or "other", input_tokens, output_tokens, cost))
             self.conn.commit()
         return cost
 

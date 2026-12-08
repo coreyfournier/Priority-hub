@@ -3,8 +3,9 @@
 Run: python -m notesearch.hub
 
 Auth:
-- /ingest/v1/*  'Authorization: Bearer <INGEST_TOKEN>' (collectors)
-- everything else except /health: 'Authorization: Bearer <ADMIN_TOKEN>' (the main server adds it for the web UI)
+- /ingest/v1/*  'Authorization: Bearer <INGEST_TOKEN>' (collectors). The token is the owner's (user 1).
+- everything else except /health: 'Authorization: Bearer <ADMIN_TOKEN>' (the main server adds it for the web UI),
+  with X-User-Id: the person the call is for (see notesearch/users.py). Without it, the owner.
 """
 import hashlib
 import hmac
@@ -27,13 +28,16 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from .. import config
+from types import SimpleNamespace
+
+from .. import config, users
+from ..users import OWNER, scoped_id
 from .code import CodeStore
 from .notes import NoteError, NoteStore
 from .ask import Ask
 from .priority import Priorities
 from .review import ReviewError, Reviews
-from .store import CONNECTOR_TYPES, HubDB, clean_item
+from .store import CONNECTOR_TYPES, SYSTEM_SETTINGS, HubDB, clean_item
 
 log = logging.getLogger("notesearch.hub")
 PUBLISH_EVERY = 5          # seconds between checks for changes to publish
@@ -44,7 +48,8 @@ COLLECTOR_VERSION = "1"
 
 SNAPSHOT_SCHEMA = """
 CREATE TABLE docs (
-    doc_id    TEXT PRIMARY KEY,
+    doc_id    TEXT PRIMARY KEY,  -- unique across people (users.scoped_id)
+    user_id   INTEGER NOT NULL,
     source    TEXT NOT NULL,    -- connector name, or "notes" for the hub's own notes
     source_type TEXT NOT NULL,  -- connector type, or "notes"
     kind      TEXT NOT NULL,
@@ -58,15 +63,16 @@ CREATE TABLE docs (
     modified  REAL NOT NULL,
     signature TEXT NOT NULL
 );
-CREATE TABLE link_overrides (transcript_id TEXT, section_id TEXT, action TEXT);
+CREATE TABLE link_overrides (user_id INTEGER, transcript_id TEXT, section_id TEXT, action TEXT);
 """
 
 
 class Publisher:
     """Writes a snapshot of everything that should be searched whenever something changed."""
 
-    def __init__(self, db: HubDB, notes: NoteStore, out: Path, code: CodeStore | None = None):
+    def __init__(self, db: HubDB, notes: NoteStore, out: Path, code: CodeStore | None = None, notes_for=None):
         self.db, self.notes, self.out, self.code = db, notes, out, code
+        self.notes_for = notes_for  # user -> their NoteStore; without it only the owner has notes (self.notes)
         self.notes_version = 0
         self.published = None
         self.code_published = None
@@ -119,7 +125,12 @@ class Publisher:
         except Exception:
             log.exception("publishing the code snapshot failed")
 
-    def _repo_note(self, metadata: str, cache: dict):
+    def _notes_of(self, user: int):
+        if self.notes_for:
+            return self.notes_for(user)
+        return self.notes if user == OWNER else None
+
+    def _repo_note(self, metadata: str, cache: dict, user: int = OWNER):
         """(skip, annotation text, container) for an ingested item that belongs to a repository."""
         try:
             key = json.loads(metadata or "{}").get("repo")
@@ -127,9 +138,9 @@ class Publisher:
             key = None
         if not key or not self.code:
             return False, "", None
-        if key not in cache:
-            cache[key] = self.code.annotation(key)
-        a = cache[key]
+        if (user, key) not in cache:
+            cache[(user, key)] = self.code.annotation(key, user)
+        a = cache[(user, key)]
         if not a or not a["searchable"]:
             return True, "", None  # allow-list: only repositories marked searchable
         bits = [f"Repository: {a['label']} ({a['full_name']})"]
@@ -146,9 +157,6 @@ class Publisher:
         return False, " · ".join(bits), a["label"]
 
     def publish(self) -> str:
-        settings = self.db.settings()
-        connectors = {c["name"]: c["type"] for c in self.db.connectors()}
-        indexed = {n for n in connectors if settings["index_connectors"].get(n, True)}
         snaps = self.out / "snapshots"
         snaps.mkdir(parents=True, exist_ok=True)
         snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -157,24 +165,32 @@ class Publisher:
         conn = sqlite3.connect(tmp / "sources.db")
         conn.executescript(SNAPSHOT_SCHEMA)
         repo_cache = {}
-        for r in self.db.items_for_snapshot(indexed):
-            skip, note, label = self._repo_note(r["metadata"], repo_cache)
-            if skip:
-                continue  # its repository is not allowed for search
-            body = r["body"]
-            if note:
-                body += (f"<p>{html.escape(note)}</p>" if r["format"] == "html" else f"\n\n{note}")
-            conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                         (r["item_id"], r["connector"], connectors.get(r["connector"], ""), r["kind"], r["title"],
-                          body, r["format"], r["url"], label or r["container"], r["people"], r["occurred"],
-                          r["modified"], r["hash"] + (f"|{hashlib.sha1(note.encode()).hexdigest()[:10]}" if note else "")))
-        if settings["index_notes"]:
-            for n in self.notes.for_snapshot():
-                sig = f"{n['modified']:.3f}"
-                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                             (f"hub:{n['id']}", "notes", "notes", "note", n["title"], n["body"], "markdown", "",
-                              n["notebook"], json.dumps([]), float(n["created"] or 0), float(n["modified"] or 0), sig))
-        conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?)", self.db.link_overrides())
+        for u in self.db.users():
+            user = u["id"]
+            settings = self.db.settings(user)
+            connectors = {c["name"]: c["type"] for c in self.db.connectors(user)}
+            indexed = {n for n in connectors if settings["index_connectors"].get(n, True)}
+            for r in self.db.items_for_snapshot(indexed, user):
+                skip, note, label = self._repo_note(r["metadata"], repo_cache, user)
+                if skip:
+                    continue  # its repository is not allowed for search
+                body = r["body"]
+                if note:
+                    body += (f"<p>{html.escape(note)}</p>" if r["format"] == "html" else f"\n\n{note}")
+                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (r["item_id"], user, r["connector"], connectors.get(r["connector"], ""), r["kind"],
+                              r["title"], body, r["format"], r["url"], label or r["container"], r["people"],
+                              r["occurred"], r["modified"],
+                              r["hash"] + (f"|{hashlib.sha1(note.encode()).hexdigest()[:10]}" if note else "")))
+            store = self._notes_of(user)
+            if settings["index_notes"] and store:
+                for n in store.for_snapshot():
+                    sig = f"{n['modified']:.3f}"
+                    conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                 (scoped_id(user, f"hub:{n['id']}"), user, "notes", "notes", "note", n["title"],
+                                  n["body"], "markdown", "", n["notebook"], json.dumps([]), float(n["created"] or 0),
+                                  float(n["modified"] or 0), sig))
+        conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?, ?)", self.db.link_overrides())
         conn.commit()
         conn.close()
         os.chmod(tmp / "sources.db", 0o644)
@@ -209,8 +225,20 @@ def send_notification(url: str, title: str, text: str, click: str = "") -> None:
         r.raise_for_status()
 
 
-def focus_watch(priorities, settings_fn, every: int = 300) -> None:
-    """Every few minutes: note new Focus items, and announce the ones in the chosen bands."""
+def focus_watch(each, every: int = 300) -> None:
+    """Every few minutes, for each person (each() gives (priorities, settings_fn) pairs): note new Focus items, and
+    announce the ones in the chosen bands."""
+    time.sleep(90)  # after start-up
+    while True:
+        for priorities, settings_fn in each():
+            try:
+                _focus_check(priorities, settings_fn)
+            except Exception:
+                log.exception("checking Focus for new items failed")
+        time.sleep(every)
+
+
+def _focus_check(priorities, settings_fn) -> None:
     def notify(items):
         url = settings_fn().get("notify_webhook", "")
         if not url:
@@ -221,21 +249,32 @@ def focus_watch(priorities, settings_fn, every: int = 300) -> None:
         app_url = (settings_fn().get("agent_hub_url") or "").replace(":8767", ":8765")
         send_notification(url, f"{len(items)} new in Focus" if len(items) > 1 else f"New in Focus ({items[0]['band']})",
                           "\n".join(lines) + more, (app_url.rstrip("/") + "/#/focus") if app_url else "")
-    time.sleep(90)  # after start-up
-    while True:
-        try:
-            priorities.check_new(notify)
-        except Exception:
-            log.exception("checking Focus for new items failed")
-        time.sleep(every)
+    priorities.check_new(notify)
 
 
 def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: str, ingest_token: str,
               code: CodeStore | None = None, reviews: Reviews | None = None,
-              priorities: Priorities | None = None, ask: Ask | None = None, day=None) -> Starlette:
+              priorities: Priorities | None = None, ask: Ask | None = None, day=None, for_user=None) -> Starlette:
+    """for_user(user) gives a person's services (notes, reviews, priorities, ask, day). Without it, the services
+    passed in are the owner's and no one else has any (tests)."""
     code = code or publisher.code
     admin_expected = f"Bearer {admin_token}".encode()
     ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
+    owner = SimpleNamespace(notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day)
+    nobody = SimpleNamespace(notes=None, reviews=None, priorities=None, ask=None, day=None)
+
+    def U(request) -> int:
+        """The person this request is for (set by auth below)."""
+        return users.from_scope(request.scope)
+
+    def S(request) -> SimpleNamespace:
+        """That person's services."""
+        if for_user:
+            return for_user(U(request))
+        return owner if U(request) == OWNER else nobody
+
+    def is_admin(request) -> bool:
+        return bool((db.user(U(request)) or {}).get("admin"))
 
     def err(message, status=400):
         return JSONResponse({"error": message}, status)
@@ -252,13 +291,15 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         collector = request.query_params.get("collector", "")
         if not collector:
             return err("collector is required")
-        db.seen_collector(collector, request.query_params.get("version", ""), request.query_params.get("platform", ""))
-        connectors = db.config_for(collector)
+        user = U(request)
+        db.seen_collector(collector, request.query_params.get("version", ""), request.query_params.get("platform", ""),
+                          user)
+        connectors = db.config_for(collector, user)
         if code:
             for c in connectors:
                 if c["type"] in ("github", "azure_devops"):
-                    c["code_repos"] = code.code_repos(c["name"])
-                    c["selected_repos"] = code.selected_repos(c["name"])
+                    c["code_repos"] = code.code_repos(c["name"], user)
+                    c["selected_repos"] = code.selected_repos(c["name"], user)
         return JSONResponse({"collector": collector, "connectors": connectors})
 
     # ------------------------------------------------------------ repositories and code (collectors)
@@ -267,20 +308,21 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         try:
             body = await body_json(request)
             connector = body.get("connector") or ""
-            if db.connector_type(connector) not in ("github", "azure_devops"):
+            if db.connector_type(connector, U(request)) not in ("github", "azure_devops"):
                 return err("repositories come from github or azure_devops connectors", 404)
             repos = body.get("repos")
             if not isinstance(repos, list):
                 return err("repos must be a list")
         except ValueError as e:
             return err(str(e))
-        n = await run_in_threadpool(code.discovered, connector, repos)
+        n = await run_in_threadpool(code.discovered, connector, repos, U(request))
         return JSONResponse({"repos": n})
 
     async def code_begin(request: Request):
         try:
             body = await body_json(request)
-            sync = code.begin(body.get("connector") or "", body.get("key") or "", str(body.get("commit") or ""))
+            sync = code.begin(body.get("connector") or "", body.get("key") or "", str(body.get("commit") or ""),
+                              U(request))
         except ValueError as e:
             return err(str(e))
         publisher.code_changed_at = time.time()
@@ -292,7 +334,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             files = body.get("files")
             if not isinstance(files, list) or len(files) > 2000:
                 return err("files must be a list of at most 2000")
-            n = await run_in_threadpool(code.add_files, str(body.get("sync") or ""), files)
+            n = await run_in_threadpool(code.add_files, str(body.get("sync") or ""), files, U(request))
         except ValueError as e:
             return err(str(e))
         publisher.code_changed_at = time.time()
@@ -301,7 +343,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     async def code_end(request: Request):
         try:
             body = await body_json(request)
-            r = await run_in_threadpool(code.end, str(body.get("sync") or ""), str(body.get("message") or ""))
+            r = await run_in_threadpool(code.end, str(body.get("sync") or ""), str(body.get("message") or ""),
+                                        U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
@@ -312,16 +355,16 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             body = await body_json(request)
         except ValueError as e:
             return err(str(e))
-        code.code_problem(str(body.get("key") or ""), str(body.get("message") or ""))
+        code.code_problem(str(body.get("key") or ""), str(body.get("message") or ""), U(request))
         return JSONResponse({"ok": True})
 
     async def admin_repos(request: Request):
-        return JSONResponse({"repos": await run_in_threadpool(code.repos)})
+        return JSONResponse({"repos": await run_in_threadpool(code.repos, U(request))})
 
     async def admin_update_repos(request: Request):
         try:
             body = await body_json(request)
-            repos = await run_in_threadpool(code.update, body.get("keys") or [], body.get("changes") or {})
+            repos = await run_in_threadpool(code.update, body.get("keys") or [], body.get("changes") or {}, U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
@@ -331,7 +374,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         try:
             body = await body_json(request)
             connector = body.get("connector")
-            if not db.connector_type(connector or ""):
+            if not db.connector_type(connector or "", U(request)):
                 return err(f"unknown connector {connector!r}; create it on the Admin page first", 422)
             raw = body.get("items")
             if not isinstance(raw, list) or len(raw) > MAX_ITEMS_PER_POST:
@@ -344,7 +387,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                     rejected.append({"index": i, "error": str(e)})
         except ValueError as e:
             return err(str(e))
-        result = await run_in_threadpool(db.upsert, connector, items)
+        result = await run_in_threadpool(db.upsert, connector, items, U(request))
         if result["added"] or result["updated"]:
             publisher.wake.set()
         return JSONResponse({**result, "rejected": rejected})
@@ -355,9 +398,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         except ValueError as e:
             return err(str(e))
         ids = body.get("ids") or []
-        if not db.connector_type(body.get("connector") or "") or not isinstance(ids, list):
+        if not db.connector_type(body.get("connector") or "", U(request)) or not isinstance(ids, list):
             return err("connector and ids are required")
-        n = db.delete_items(body["connector"], [str(i) for i in ids])
+        n = db.delete_items(body["connector"], [str(i) for i in ids], U(request))
         publisher.wake.set()
         return JSONResponse({"deleted": n})
 
@@ -367,11 +410,11 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         except ValueError as e:
             return err(str(e))
         name = body.get("connector") or ""
-        if not db.connector_type(name):
+        if not db.connector_type(name, U(request)):
             return err("unknown connector", 404)
         prompt = body.get("auth_prompt")
         db.set_status(name, str(body.get("collector") or "")[:40], body.get("ok"), str(body.get("message") or ""),
-                      int(body.get("items_sent") or 0), prompt if isinstance(prompt, dict) else None)
+                      int(body.get("items_sent") or 0), prompt if isinstance(prompt, dict) else None, U(request))
         return JSONResponse({"ok": True})
 
     # ------------------------------------------------------------ admin
@@ -385,14 +428,14 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         for a in found:
             for k in ("intro", "setup", "running", "checking", "prompt"):
                 a[k] = a[k].replace("{TIME_ZONE}", tz)
-        conns = {c["name"]: c for c in db.connectors()}
+        conns = {c["name"]: c for c in db.connectors(U(request))}
         for a in found:
             c = conns.get(a["connector"] or "")
             a["connector_state"] = "missing" if not c else "ready" if c["type"] == "push" else "other type"
             a["items"], a["last_received"] = (c.get("items"), c.get("last_received")) if c else (0, None)
         # {HUB_URL} stays in the text: the page fills it with the saved address, or the one you're browsing on
         return JSONResponse({"agents": found, "combined": agent_docs.combined(found),
-                             "hub_url": db.settings().get("agent_hub_url") or ""})
+                             "hub_url": db.settings(U(request)).get("agent_hub_url") or ""})
 
     async def admin_agent_connector(request: Request):
         """Make an agent's push connector (nothing to set: it only labels what the agent sends)."""
@@ -400,20 +443,20 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         a = next((x for x in agent_docs.load() if x["id"] == request.path_params["agent"]), None)
         if not a or not a["connector"]:
             return err("no such agent", 404)
-        existing = {c["name"]: c for c in db.connectors()}.get(a["connector"])
+        existing = {c["name"]: c for c in db.connectors(U(request))}.get(a["connector"])
         if existing:
             if existing["type"] != "push":
                 return err(f"a connector named {a['connector']} already exists with type {existing['type']}", 409)
             return JSONResponse({"connector": a["connector"], "created": False})
         try:
-            db.save_connector(a["connector"], {"type": "push"})
+            db.save_connector(a["connector"], {"type": "push"}, U(request))
         except ValueError as e:
             return err(str(e))
         return JSONResponse({"connector": a["connector"], "created": True})
 
     async def admin_run_connector(request: Request):
         try:
-            db.request_run(request.path_params["name"])
+            db.request_run(request.path_params["name"], U(request))
         except KeyError:
             return err("no such connector", 404)
         except ValueError as e:
@@ -421,6 +464,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse({"ok": True})
 
     async def admin_storage(request: Request):
+        if not is_admin(request):
+            return err("only an admin can see storage", 403)
         from .. import storage
         roots = {"Hub data (hub.db, code.db, new notes)": Path(os.environ.get("HUB_DATA_DIR", "/data")),
                  "Hub published (snapshots for the search server)": Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))}
@@ -429,20 +474,22 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse(storage.last(roots) or {})
 
     async def admin_overview(request: Request):
-        connectors = db.connectors()
-        counts = code.repo_counts() if code else {}
+        user = U(request)
+        connectors = db.connectors(user)
+        counts = code.repo_counts(user) if code else {}
         for c in connectors:
             if c["type"] in ("github", "azure_devops"):
                 c["repos"] = counts.get(c["name"], {"found": 0, "chosen": 0})
-        return JSONResponse({"settings": db.settings(), "connectors": connectors, "collectors": db.collectors(),
+        return JSONResponse({"settings": db.settings(user), "connectors": connectors, "collectors": db.collectors(user),
                              "types": {k: {"label": v["label"], "settings": v["settings"], "secrets": v["secrets"], "push": bool(v.get("push"))}
                                        for k, v in CONNECTOR_TYPES.items()},
-                             "notes": len(notes.list()), "snapshot": publisher.published is not None,
-                             "ingest_enabled": bool(ingest_token)})
+                             "notes": len(S(request).notes.list()), "snapshot": publisher.published is not None,
+                             "ingest_enabled": bool(ingest_token) and user == OWNER,
+                             "user": db.user(user), "system_settings": sorted(SYSTEM_SETTINGS)})
 
     async def admin_settings(request: Request):
         try:
-            settings = db.update_settings(await body_json(request))
+            settings = db.update_settings(await body_json(request), U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
@@ -450,7 +497,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def admin_save_connector(request: Request):
         try:
-            c = db.save_connector(request.path_params["name"], await body_json(request))
+            c = db.save_connector(request.path_params["name"], await body_json(request), U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
@@ -458,22 +505,25 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def admin_delete_connector(request: Request):
         name = request.path_params["name"]
-        if not db.connector_type(name):
+        if not db.connector_type(name, U(request)):
             return err("unknown connector", 404)
-        n = db.delete_connector(name, request.query_params.get("purge") == "1")
+        n = db.delete_connector(name, request.query_params.get("purge") == "1", U(request))
         publisher.wake.set()
         return JSONResponse({"deleted": name, "items_removed": n})
 
     async def admin_purge(request: Request):
         name = request.path_params["name"]
-        if not db.connector_type(name):
+        if not db.connector_type(name, U(request)):
             return err("unknown connector", 404)
-        n = db.purge(name)
+        n = db.purge(name, U(request))
         publisher.wake.set()
         return JSONResponse({"items_removed": n})
 
     async def admin_ingest_token(request: Request):
-        """The collectors' token, for setting up a collector on another computer (admin only)."""
+        """The collectors' token, for setting up a collector on another computer. It's the owner's: other people's
+        collectors need tokens of their own, which come with signing in."""
+        if U(request) != OWNER:
+            return err("collectors for other people aren't available yet", 403)
         return JSONResponse({"token": ingest_token})
 
     async def admin_items(request: Request):
@@ -481,7 +531,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             limit = min(int(request.query_params.get("limit", 30)), 200)
         except ValueError:
             return err("limit must be a number")
-        return JSONResponse({"items": db.recent_items(request.query_params.get("connector"), limit)})
+        return JSONResponse({"items": db.recent_items(request.query_params.get("connector"), limit, U(request))})
 
     # ------------------------------------------------------------ notes
 
@@ -496,60 +546,60 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return handler
 
     async def notes_list(request):
-        return JSONResponse({"notes": await run_in_threadpool(notes.list), "indexed": db.settings()["index_notes"]})
+        return JSONResponse({"notes": await run_in_threadpool(S(request).notes.list), "indexed": db.settings(U(request))["index_notes"]})
 
     async def notes_create(request):
-        return JSONResponse(await run_in_threadpool(notes.create, await body_json(request)), 201)
+        return JSONResponse(await run_in_threadpool(S(request).notes.create, await body_json(request)), 201)
 
     async def notes_get(request):
-        return JSONResponse(await run_in_threadpool(notes.get, request.path_params["note_id"]))
+        return JSONResponse(await run_in_threadpool(S(request).notes.get, request.path_params["note_id"]))
 
     async def notes_update(request):
-        return JSONResponse(await run_in_threadpool(notes.update, request.path_params["note_id"],
+        return JSONResponse(await run_in_threadpool(S(request).notes.update, request.path_params["note_id"],
                                                     await body_json(request)))
 
     async def notes_delete(request):
-        await run_in_threadpool(notes.delete, request.path_params["note_id"])
+        await run_in_threadpool(S(request).notes.delete, request.path_params["note_id"])
         return JSONResponse({"deleted": request.path_params["note_id"]})
 
     async def notes_history(request):
-        return JSONResponse({"versions": notes.history(request.path_params["note_id"])})
+        return JSONResponse({"versions": S(request).notes.history(request.path_params["note_id"])})
 
     async def notes_version(request):
-        return JSONResponse(notes.version(request.path_params["note_id"], request.path_params["version"]))
+        return JSONResponse(S(request).notes.version(request.path_params["note_id"], request.path_params["version"]))
 
     async def notes_upload(request):
         data = await request.body()
-        name = await run_in_threadpool(notes.save_file, request.path_params["note_id"],
+        name = await run_in_threadpool(S(request).notes.save_file, request.path_params["note_id"],
                                        request.query_params.get("name", ""), data)
         return JSONResponse({"name": name}, 201)
 
     # the Note Station import's dry run (data/hub/import-preview), read only
-    def preview_store():
-        folder = notes.root.parent / "import-preview"
+    def preview_store(request):
+        folder = S(request).notes.root.parent / "import-preview"
         if not (folder / "import-report.json").exists():
             raise NoteError("no import preview yet: run the importer's dry run first", 404)
-        return NoteStore(folder, notes.tz)
+        return NoteStore(folder, S(request).notes.tz)
 
     async def preview_list(request):
         try:
-            store = preview_store()
+            store = preview_store(request)
         except NoteError:
             return JSONResponse({"notes": [], "report": None})
         report = json.loads((store.root / "import-report.json").read_text(encoding="utf-8"))
         return JSONResponse({"notes": await run_in_threadpool(store.list), "report": report})
 
     async def preview_get(request):
-        return JSONResponse(await run_in_threadpool(preview_store().get, request.path_params["note_id"]))
+        return JSONResponse(await run_in_threadpool(preview_store(request).get, request.path_params["note_id"]))
 
     async def preview_file(request):
-        path = preview_store().file_path(request.path_params["note_id"], request.path_params["name"])
+        path = preview_store(request).file_path(request.path_params["note_id"], request.path_params["name"])
         return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
                                            "Content-Security-Policy": "default-src 'none'; img-src 'self'",
                                            "X-Content-Type-Options": "nosniff"})
 
     async def notes_file(request):
-        path = notes.file_path(request.path_params["note_id"], request.path_params["name"])
+        path = S(request).notes.file_path(request.path_params["note_id"], request.path_params["name"])
         return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
                                            "Content-Security-Policy": "default-src 'none'; img-src 'self'",
                                            "X-Content-Type-Options": "nosniff"})
@@ -558,7 +608,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     def review_call(fn):
         async def handler(request: Request):
-            if reviews is None:
+            if S(request).reviews is None:
                 return err("PR reviews are not configured", 503)
             try:
                 return await fn(request)
@@ -571,65 +621,65 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             limit = max(1, min(500, int(request.query_params.get("limit") or 50)))
         except ValueError:
             limit = 50
-        return JSONResponse({"reviews": reviews.list(limit), "settings": {k: db.settings()[k] for k in (
+        return JSONResponse({"reviews": S(request).reviews.list(limit), "settings": {k: db.settings(U(request))[k] for k in (
             "review_endpoint", "review_model", "planner_model", "watch_minutes", "notify_webhook",
             "review_sources")}})
 
     async def reviews_mine(request):
-        return JSONResponse(await run_in_threadpool(reviews.my_prs, request.query_params.get("refresh") == "1"))
+        return JSONResponse(await run_in_threadpool(S(request).reviews.my_prs, request.query_params.get("refresh") == "1"))
 
     async def reviews_unread(request):
-        return JSONResponse(reviews.unread())
+        return JSONResponse(S(request).reviews.unread())
 
     async def reviews_export(request):
-        data = await run_in_threadpool(lambda: "".join(reviews.export()))
+        data = await run_in_threadpool(lambda: "".join(S(request).reviews.export()))
         return Response(data, media_type="application/x-ndjson",
-                        headers={"Content-Disposition": "attachment; filename=pr-reviews.jsonl"})
+                        headers={"Content-Disposition": "attachment; filename=pr-S(request).reviews.jsonl"})
 
     async def reviews_patch(request):
         b = await body_json(request)
         if not isinstance(b.get("watch"), bool):
             raise ReviewError("watch must be true or false")
-        reviews.set_watch(request.path_params["review_id"], b["watch"])
-        return JSONResponse(reviews.get(request.path_params["review_id"]))
+        S(request).reviews.set_watch(request.path_params["review_id"], b["watch"])
+        return JSONResponse(S(request).reviews.get(request.path_params["review_id"]))
 
     async def reviews_seen(request):
-        reviews.mark_seen(request.path_params["review_id"])
+        S(request).reviews.mark_seen(request.path_params["review_id"])
         return JSONResponse({"ok": True})
 
     async def reviews_check(request):
-        n = await run_in_threadpool(reviews.check, request.path_params["review_id"])
+        n = await run_in_threadpool(S(request).reviews.check, request.path_params["review_id"])
         return JSONResponse({"new": n})
 
     async def reviews_verify(request):
-        await run_in_threadpool(reviews.verify_again, request.path_params["review_id"])
+        await run_in_threadpool(S(request).reviews.verify_again, request.path_params["review_id"])
         return JSONResponse({"ok": True})
 
     async def reviews_restore(request):
         b = await body_json(request)
-        return JSONResponse(await run_in_threadpool(reviews.restore, request.path_params["review_id"],
+        return JSONResponse(await run_in_threadpool(S(request).reviews.restore, request.path_params["review_id"],
                                                     str(b.get("finding_id") or "")))
 
     async def reviews_delete(request):
-        await run_in_threadpool(reviews.delete, request.path_params["review_id"])
+        await run_in_threadpool(S(request).reviews.delete, request.path_params["review_id"])
         return JSONResponse({"ok": True})
 
     async def reviews_requests(request):
-        return JSONResponse(await run_in_threadpool(reviews.review_requests, request.query_params.get("refresh") == "1"))
+        return JSONResponse(await run_in_threadpool(S(request).reviews.review_requests, request.query_params.get("refresh") == "1"))
 
     async def reviews_rate(request):
         b = await body_json(request)
-        return JSONResponse(reviews.rate(request.path_params["review_id"], str(b.get("finding_id") or ""),
+        return JSONResponse(S(request).reviews.rate(request.path_params["review_id"], str(b.get("finding_id") or ""),
                                          b.get("rating"), str(b.get("note") or "")))
 
     async def reviews_draft(request):
         b = await body_json(request)
-        return JSONResponse(await run_in_threadpool(reviews.draft_reply, request.path_params["review_id"],
+        return JSONResponse(await run_in_threadpool(S(request).reviews.draft_reply, request.path_params["review_id"],
                                                     str(b.get("event_id") or "")))
 
     async def reviews_reply(request):
         b = await body_json(request)
-        return JSONResponse(await run_in_threadpool(reviews.reply, request.path_params["review_id"],
+        return JSONResponse(await run_in_threadpool(S(request).reviews.reply, request.path_params["review_id"],
                                                     str(b.get("event_id") or ""), b.get("text"),
                                                     str(b.get("drafted") or "")))
 
@@ -638,22 +688,22 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         sources = b.get("sources")
         if sources is not None and not isinstance(sources, dict):
             raise ValueError("sources must be an object")
-        return JSONResponse(await run_in_threadpool(reviews.start, str(b.get("pr_url") or ""),
+        return JSONResponse(await run_in_threadpool(S(request).reviews.start, str(b.get("pr_url") or ""),
                                                     str(b.get("focus") or ""), sources), 201)
 
     async def reviews_get(request):
-        return JSONResponse(reviews.get(request.path_params["review_id"]))
+        return JSONResponse(S(request).reviews.get(request.path_params["review_id"]))
 
     async def reviews_post(request):
         b = await body_json(request)
         sel = b.get("selections") or []
         if not isinstance(sel, list):
             raise ReviewError("selections must be a list")
-        return JSONResponse(await run_in_threadpool(reviews.post, request.path_params["review_id"], sel,
+        return JSONResponse(await run_in_threadpool(S(request).reviews.post, request.path_params["review_id"], sel,
                                                     str(b.get("overall") or "")))
 
     async def rules_list(request):
-        return JSONResponse({"rules": reviews.rules_public()})
+        return JSONResponse({"rules": S(request).reviews.rules_public()})
 
     async def rules_import(request):
         import base64
@@ -663,23 +713,23 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             data = base64.b64decode(str(b.get("data") or ""), validate=True)
         except (binascii.Error, ValueError):
             raise ValueError("data must be the file in base64")
-        return JSONResponse(await run_in_threadpool(reviews.import_skill, str(b.get("filename") or ""), data,
+        return JSONResponse(await run_in_threadpool(S(request).reviews.import_skill, str(b.get("filename") or ""), data,
                                                     str(b.get("scope") or "")), 201)
 
     async def rules_create(request):
-        return JSONResponse(reviews.save_rule(None, await body_json(request)), 201)
+        return JSONResponse(S(request).reviews.save_rule(None, await body_json(request)), 201)
 
     async def rules_update(request):
-        return JSONResponse(reviews.save_rule(request.path_params["rule_id"], await body_json(request)))
+        return JSONResponse(S(request).reviews.save_rule(request.path_params["rule_id"], await body_json(request)))
 
     async def rules_delete(request):
-        reviews.delete_rule(request.path_params["rule_id"])
+        S(request).reviews.delete_rule(request.path_params["rule_id"])
         return JSONResponse({"deleted": request.path_params["rule_id"]})
 
     # ------------------------------------------------------------ Focus (priorities)
 
     async def prio_list(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         show = request.query_params.get("show", "open")
         if show not in ("open", "snoozed", "done", "all"):
@@ -692,19 +742,19 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             limit = int(q["limit"]) if q.get("limit") else None
         except ValueError:
             return err("days and limit must be numbers")
-        data = await run_in_threadpool(priorities.list, show, bands, days, kinds, limit)
-        data["settings"] = {k: db.settings()[k] for k in ("priority_days", "priority_request_days", "vip_people",
+        data = await run_in_threadpool(S(request).priorities.list, show, bands, days, kinds, limit)
+        data["settings"] = {k: db.settings(U(request))[k] for k in ("priority_days", "priority_request_days", "vip_people",
                                                           "urgent_words", "priority_ai", "my_names", "report_watch",
                                                           "report_day_pct", "report_week_pct", "focus_notify")}
-        data["settings"]["notify_webhook_set"] = bool(db.settings().get("notify_webhook"))
-        data["settings"]["my_names_effective"] = priorities.my_names()
+        data["settings"]["notify_webhook_set"] = bool(db.settings(U(request)).get("notify_webhook"))
+        data["settings"]["my_names_effective"] = S(request).priorities.my_names()
         return JSONResponse(data)
 
     # ------------------------------------------------------------ Ask
 
     def ask_call(fn):
         async def handler(request: Request):
-            if ask is None:
+            if S(request).ask is None:
                 return err("Ask is not configured", 503)
             try:
                 return await fn(request)
@@ -714,7 +764,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def ask_start(request):
         b = await body_json(request)
-        return JSONResponse(await run_in_threadpool(ask.start, str(b.get("question") or ""),
+        return JSONResponse(await run_in_threadpool(S(request).ask.start, str(b.get("question") or ""),
                                                     str(b.get("parent_id") or ""), str(b.get("review_id") or ""),
                                                     str(b.get("scope") or "")), 201)
 
@@ -724,80 +774,81 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             limit, offset = min(int(q.get("limit") or 40), 100), max(int(q.get("offset") or 0), 0)
         except ValueError:
             return err("limit and offset must be numbers")
-        rows, total = ask.history(limit=limit, review_id=q.get("review_id", ""), scope=q.get("scope", ""),
+        rows, total = S(request).ask.history(limit=limit, review_id=q.get("review_id", ""), scope=q.get("scope", ""),
                                   q=q.get("q", ""), offset=offset, with_total=True)
         return JSONResponse({"asks": rows, "total": total,
-                             "settings": {k: db.settings()[k] for k in
+                             "settings": {k: db.settings(U(request))[k] for k in
                                                                ("ask_model", "ask_max_steps")}})
 
     async def ask_thread(request):
-        return JSONResponse({"thread": ask.thread(request.path_params["ask_id"])})
+        return JSONResponse({"thread": S(request).ask.thread(request.path_params["ask_id"])})
 
     async def ask_rate(request):
         b = await body_json(request)
-        ask.rate(request.path_params["ask_id"], b.get("rating"), str(b.get("note") or ""))
+        S(request).ask.rate(request.path_params["ask_id"], b.get("rating"), str(b.get("note") or ""))
         return JSONResponse({"ok": True})
 
     async def ask_export(request):
-        data = await run_in_threadpool(lambda: "".join(ask.export()))
+        data = await run_in_threadpool(lambda: "".join(S(request).ask.export()))
         return Response(data, media_type="application/x-ndjson",
                         headers={"Content-Disposition": "attachment; filename=ask-history.jsonl"})
 
     async def set_link(request):
         try:
             b = await body_json(request)
-            db.set_link(str(b.get("transcript_id") or ""), str(b.get("section_id") or ""), str(b.get("action") or ""))
+            db.set_link(str(b.get("transcript_id") or ""), str(b.get("section_id") or ""), str(b.get("action") or ""),
+                        U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
         return JSONResponse({"ok": True})
 
     async def next_steps(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         q = request.query_params
         days = None if q.get("days") == "all" else int(q.get("days") or 30) if (q.get("days") or "30").isdigit() else 30
-        return JSONResponse(await run_in_threadpool(priorities.next_steps, days, q.get("mine") == "1"))
+        return JSONResponse(await run_in_threadpool(S(request).priorities.next_steps, days, q.get("mine") == "1"))
 
     async def prio_state(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         try:
             b = await body_json(request)
             changes = b.get("changes") or {}
             if not isinstance(changes, dict):
                 raise ValueError("changes must be an object")
-            await run_in_threadpool(priorities.set_state, str(b.get("key") or ""), changes, str(b.get("title") or ""))
+            await run_in_threadpool(S(request).priorities.set_state, str(b.get("key") or ""), changes, str(b.get("title") or ""))
         except ValueError as e:
             return err(str(e))
         return JSONResponse({"ok": True})
 
     async def prio_notes(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         q = request.query_params
         try:
             limit, offset = int(q.get("limit") or 100), int(q.get("offset") or 0)
         except ValueError:
             return err("limit and offset must be numbers")
-        return JSONResponse(await run_in_threadpool(priorities.notes, q.get("key", ""), q.get("q", ""), limit, offset))
+        return JSONResponse(await run_in_threadpool(S(request).priorities.notes, q.get("key", ""), q.get("q", ""), limit, offset))
 
     async def prio_note_add(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         try:
             b = await body_json(request)
-            note = await run_in_threadpool(priorities.add_note, str(b.get("key") or ""), str(b.get("text") or ""),
+            note = await run_in_threadpool(S(request).priorities.add_note, str(b.get("key") or ""), str(b.get("text") or ""),
                                            str(b.get("title") or ""))
         except ValueError as e:
             return err(str(e))
         return JSONResponse(note)
 
     async def prio_note_delete(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         try:
-            await run_in_threadpool(priorities.delete_note, int(request.path_params["note_id"]))
+            await run_in_threadpool(S(request).priorities.delete_note, int(request.path_params["note_id"]))
         except (KeyError, ValueError):
             return err("no such note", 404)
         return JSONResponse({"ok": True})
@@ -805,21 +856,21 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     # ------------------------------------------------------------ the Day page
 
     async def day_get(request):
-        if day is None:
+        if S(request).day is None:
             return err("the Day page is not configured", 503)
         try:
-            return JSONResponse(await run_in_threadpool(day.build, request.path_params["day"]))
+            return JSONResponse(await run_in_threadpool(S(request).day.build, request.path_params["day"]))
         except ValueError:
             return err("day must be YYYY-MM-DD")
 
     async def day_section(request):
-        if day is None:
+        if S(request).day is None:
             return err("the Day page is not configured", 503)
         from .day import _Conflict
         try:
             b = await body_json(request)
             base = b.get("base_text")
-            res = await run_in_threadpool(day.save_section, request.path_params["day"], str(b.get("key") or ""),
+            res = await run_in_threadpool(S(request).day.save_section, request.path_params["day"], str(b.get("key") or ""),
                                           str(b.get("heading") or ""), str(b.get("text") or ""),
                                           None if base is None else str(base))
         except _Conflict as e:
@@ -831,11 +882,11 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse(res)
 
     async def day_link(request):
-        if day is None:
+        if S(request).day is None:
             return err("the Day page is not configured", 503)
         try:
             b = await body_json(request)
-            await run_in_threadpool(day.link, request.path_params["day"], str(b.get("item_id") or ""), str(b.get("target") or ""))
+            await run_in_threadpool(S(request).day.link, request.path_params["day"], str(b.get("item_id") or ""), str(b.get("target") or ""))
         except NoteError as e:
             return err(str(e), e.status)
         except ValueError:
@@ -843,16 +894,16 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse({"ok": True})
 
     async def prio_new(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         try:
             since = float(request.query_params.get("since") or 0)
         except ValueError:
             return err("since must be a time (seconds)")
-        return JSONResponse({"items": await run_in_threadpool(priorities.new_since, since), "now": time.time()})
+        return JSONResponse({"items": await run_in_threadpool(S(request).priorities.new_since, since), "now": time.time()})
 
     async def prio_notify_test(request):
-        url = db.settings().get("notify_webhook", "")
+        url = db.settings(U(request)).get("notify_webhook", "")
         if not url:
             return err("set the notification address first")
         try:
@@ -862,22 +913,32 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse({"ok": True})
 
     async def me(request):
-        return JSONResponse({"names": priorities.my_names() if priorities else [], "display": db.settings()["display"]})
+        return JSONResponse({"names": S(request).priorities.my_names() if S(request).priorities else [],
+                             "display": db.settings(U(request))["display"], "user": db.user(U(request))})
+
+    async def me_update(request):
+        try:
+            b = await body_json(request)
+            if set(b) - {"name"}:
+                raise ValueError("only name can change here")
+            return JSONResponse({"user": db.rename_user(U(request), b.get("name", ""))})
+        except ValueError as e:
+            return err(str(e))
 
     async def prio_context(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         try:
-            return JSONResponse(await run_in_threadpool(priorities.context, request.query_params.get("key", "")))
+            return JSONResponse(await run_in_threadpool(S(request).priorities.context, request.query_params.get("key", "")))
         except KeyError:
             return err("no such chat or email", 404)
 
     async def prio_summary(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         try:
             b = await body_json(request)
-            return JSONResponse(await run_in_threadpool(priorities.summarize, str(b.get("key") or "")))
+            return JSONResponse(await run_in_threadpool(S(request).priorities.summarize, str(b.get("key") or "")))
         except KeyError:
             return err("no such chat or email", 404)
         except ValueError as e:
@@ -886,11 +947,11 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err(str(e), 503)
 
     async def prio_reorder(request):
-        if priorities is None:
+        if S(request).priorities is None:
             return err("Focus is not configured", 503)
         try:
             b = await body_json(request)
-            score = await run_in_threadpool(priorities.reorder, str(b.get("key") or ""), b.get("above"), b.get("below"))
+            score = await run_in_threadpool(S(request).priorities.reorder, str(b.get("key") or ""), b.get("above"), b.get("below"))
         except ValueError as e:
             return err(str(e))
         return JSONResponse({"score": score})
@@ -954,6 +1015,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/priorities/reorder", prio_reorder, methods=["POST"]),
         Route("/priorities/context", prio_context, methods=["GET"]),
         Route("/me", me, methods=["GET"]),
+        Route("/me", me_update, methods=["PATCH"]),
         Route("/day/{day}", day_get, methods=["GET"]),
         Route("/day/{day}/section", day_section, methods=["PUT"]),
         Route("/day/{day}/link", day_link, methods=["PUT"]),
@@ -981,13 +1043,20 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def auth(scope, receive, send):
         if scope["type"] == "http" and scope["path"] != "/health":
-            given = dict(scope["headers"]).get(b"authorization", b"")
+            headers = dict(scope["headers"])
+            given = headers.get(b"authorization", b"")
             if scope["path"].startswith("/ingest/"):
                 ok = ingest_expected is not None and hmac.compare_digest(given, ingest_expected)
+                user = OWNER  # the collectors' token is the owner's
             else:
                 ok = hmac.compare_digest(given, admin_expected)
+                raw = headers.get(users.HEADER.encode())
+                user = users.parse(raw.decode("latin-1")) if raw is not None else OWNER
             if not ok:
                 return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+            if user is None or db.user(user) is None:
+                return await JSONResponse({"error": "no such user"}, 403)(scope, receive, send)
+            scope[users.SCOPE_KEY] = user
         await app(scope, receive, send)
 
     return auth
@@ -1008,32 +1077,75 @@ def main() -> None:
     out = Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))
     db = HubDB(data / "hub.db")
     code = CodeStore(data / "code.db")
-    publisher = Publisher(db, None, out, code)
-    notes = NoteStore(data / "notes", cfg.tz, on_change=publisher.notes_changed)
-    publisher.notes = notes
+    people = People(db, code, data, cfg, admin_token)
+    publisher = Publisher(db, None, out, code, notes_for=lambda user: people.get(user).notes)
+    people.publisher = publisher
+    publisher.notes = people.get(OWNER).notes
     threading.Thread(target=publisher.run, name="publisher", daemon=True).start()
     from .. import backup  # nightly consistent copies into <data>/backups (7 of hub.db; the latest of the big code.db)
     backup.schedule({data / "hub.db": int(os.environ.get("BACKUP_KEEP", "7")), data / "code.db": 1}, data / "backups")
-    log.info("hub started; ingestion %s; new notes are %s", "on" if ingest_token else "off (no INGEST_TOKEN)",
-             "searched" if db.settings()["index_notes"] else "not searched (index_notes is off)")
-    reviews = Reviews(db, code, db.settings, db.connectors_with_secrets,
-                      search_url=os.environ.get("SEARCH_URL", "http://notesearch-mcp:8765"),
-                      search_token=os.environ.get("SEARCH_TOKEN", ""),
-                      enricher_url=os.environ.get("ENRICHER_URL", "http://notesearch-enricher:8766"),
-                      admin_token=admin_token)
-    threading.Thread(target=reviews.watch_loop, name="review-watcher", daemon=True).start()
-    priorities = Priorities(db, db.settings, reviews.search_url, reviews.search_token, reviews.enricher_url, admin_token,
-                            cfg.owner_names, reviews, today=lambda: datetime.now(cfg.tz).date())
-    from .reports import Reports
-    priorities.reports = Reports(db, db.settings, reviews.enricher_url, admin_token,
-                                 today=lambda: datetime.now(cfg.tz).date())
-    ask = Ask(db, db.settings, reviews.search_url, reviews.search_token, reviews.enricher_url, admin_token,
-              priorities, today=lambda: datetime.now(cfg.tz).date(), owner_names=cfg.owner_names)
-    ask.reviews = reviews  # questions about a PR review
-    priorities.tz = cfg.tz
-    threading.Thread(target=focus_watch, args=(priorities, db.settings), name="focus-watch", daemon=True).start()
-    from .day import Day
-    day = Day(db, notes, priorities, cfg.tz, reviews.search_url, reviews.search_token)
-    uvicorn.run(build_app(db, notes, publisher, admin_token, ingest_token, code, reviews, priorities, ask, day),
+    log.info("hub started for %d user(s); ingestion %s", len(db.users()),
+             "on" if ingest_token else "off (no INGEST_TOKEN)")
+    for u in db.users():
+        people.get(u["id"])  # starts each person's background work (watching PRs, reading reports)
+    threading.Thread(target=focus_watch, args=(people.focus_pairs,), name="focus-watch", daemon=True).start()
+    o = people.get(OWNER)
+    uvicorn.run(build_app(db, o.notes, publisher, admin_token, ingest_token, code, o.reviews, o.priorities, o.ask, o.day,
+                          for_user=people.get),
                 host="0.0.0.0",
                 port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning")
+
+
+class People:
+    """Each person's services (notes, PR reviews, Focus, Ask, the Day page), made the first time they're needed.
+
+    The owner's new notes stay in <data>/notes, where they were before there were users; everyone else's go in
+    <data>/users/<id>/notes. OWNER_NAMES (the names meetings use for the owner) is the owner's alone; everyone sets
+    theirs in Settings (my_names).
+    """
+
+    def __init__(self, db: HubDB, code: CodeStore, data: Path, cfg, admin_token: str):
+        self.db, self.code, self.data, self.cfg, self.admin_token = db, code, data, cfg, admin_token
+        self.search_url = os.environ.get("SEARCH_URL", "http://notesearch-mcp:8765")
+        self.enricher_url = os.environ.get("ENRICHER_URL", "http://notesearch-enricher:8766")
+        self.publisher = None
+        self._made: dict[int, SimpleNamespace] = {}
+        self._lock = threading.Lock()
+
+    def _notes_changed(self):
+        if self.publisher:
+            self.publisher.notes_changed()
+
+    def get(self, user: int) -> SimpleNamespace:
+        with self._lock:
+            if user not in self._made:
+                self._made[user] = self._make(user)
+            return self._made[user]
+
+    def focus_pairs(self):
+        return [(p.priorities, p.settings) for p in (self.get(u["id"]) for u in self.db.users())]
+
+    def _make(self, user: int) -> SimpleNamespace:
+        from .day import Day
+        from .reports import Reports
+        db, cfg, tz = self.db, self.cfg, self.cfg.tz
+        today = lambda: datetime.now(tz).date()
+        settings = lambda: db.settings(user)
+        folder = self.data / "notes" if user == OWNER else self.data / "users" / str(user) / "notes"
+        notes = NoteStore(folder, tz, on_change=self._notes_changed)
+        names = cfg.owner_names if user == OWNER else []
+        # calls to the search server and the enricher carry ADMIN_TOKEN and the person (X-User-Id)
+        reviews = Reviews(db, self.code, settings, lambda: db.connectors_with_secrets(user), search_url=self.search_url,
+                          search_token=self.admin_token, enricher_url=self.enricher_url, admin_token=self.admin_token,
+                          user=user)
+        threading.Thread(target=reviews.watch_loop, name=f"review-watcher-{user}", daemon=True).start()
+        priorities = Priorities(db, settings, self.search_url, self.admin_token, self.enricher_url, self.admin_token,
+                                names, reviews, today=today, user=user)
+        priorities.reports = Reports(db, settings, self.enricher_url, self.admin_token, today=today, user=user)
+        priorities.tz = tz
+        ask = Ask(db, settings, self.search_url, self.admin_token, self.enricher_url, self.admin_token, priorities,
+                  today=today, owner_names=names, user=user)
+        ask.reviews = reviews  # questions about a PR review
+        day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
+        return SimpleNamespace(user=user, notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
+                               settings=settings)

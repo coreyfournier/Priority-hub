@@ -20,7 +20,7 @@ from . import store
 
 log = logging.getLogger(__name__)
 
-INDEX_VERSION = "2"
+INDEX_VERSION = "3"  # 3: user_id on every section
 TEXT_FIELDS = ["title", "heading", "body", "people", "notebook", "tags", "enrichment"]
 FIELD_BOOSTS = {"title": 2.0, "heading": 2.0, "people": 2.0, "tags": 1.5, "notebook": 0.5, "enrichment": 0.7}
 KEEP_SNAPSHOTS = 3
@@ -30,6 +30,7 @@ MIN_SNAPSHOT_AGE_TO_DELETE = 600  # seconds; a reader may still be copying an ol
 def build_schema() -> tantivy.Schema:
     sb = tantivy.SchemaBuilder()
     sb.add_text_field("section_id", stored=True, tokenizer_name="raw")
+    sb.add_unsigned_field("user_id", stored=True, indexed=True, fast=True)  # whose: every search filters on it
     sb.add_text_field("doc_id", stored=True, tokenizer_name="raw")
     sb.add_text_field("kind", stored=True, tokenizer_name="raw")
     sb.add_text_field("title", stored=True, tokenizer_name="en_stem")
@@ -56,12 +57,14 @@ def day(d: str | date) -> datetime:
 
 def section_document(doc: sqlite3.Row, section: sqlite3.Row, people: list[str], enrichment: str = "") -> tantivy.Document:
     import json
-    return tantivy.Document(
+    d = tantivy.Document(
         section_id=section["section_id"], doc_id=doc["doc_id"], kind=section["kind"],
         title=doc["title"] or "", heading=section["heading"] or "", body=section["text"] or "",
         people=" | ".join(people), notebook=doc["notebook"] or "", tags=" | ".join(json.loads(doc["tags"])),
         enrichment=enrichment, date=day(section["meeting_date"]),
         modified=datetime.fromtimestamp(doc["modified"] or 0, timezone.utc))
+    d.add_unsigned("user_id", int(doc["user_id"]))
+    return d
 
 
 class IndexBuilder:

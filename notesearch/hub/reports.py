@@ -18,20 +18,25 @@ from datetime import date, datetime, timedelta
 
 import httpx
 
+from .. import migrate, users
+from ..users import OWNER
+
 log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS report_runs (
-    key     TEXT PRIMARY KEY,   -- item:<item_id>#HH:MM (the chat day and the message's time)
+    user_id INTEGER NOT NULL,
+    key     TEXT NOT NULL,      -- item:<item_id>#HH:MM (the chat day and the message's time)
     report  TEXT NOT NULL,      -- the watched text it matched
     day     TEXT NOT NULL,      -- YYYY-MM-DD
     at      REAL NOT NULL,      -- when it was posted
     hash    TEXT NOT NULL,      -- of its text: read again when the text changes (e.g. the card's contents arrive later)
     text    TEXT NOT NULL,
     result  TEXT,               -- JSON from the model; NULL until read
-    created REAL NOT NULL
+    created REAL NOT NULL,
+    PRIMARY KEY (user_id, key)
 );
-CREATE INDEX IF NOT EXISTS report_runs_report ON report_runs (report, day);
+CREATE INDEX IF NOT EXISTS report_runs_report ON report_runs (user_id, report, day);
 """
 CHAT_LINE = re.compile(r"^(\d\d:\d\d) ([^:]{1,80}): (.*)$")
 TITLE_DATE = re.compile(r"\((\d{4}-\d\d-\d\d)\)\s*$")
@@ -59,14 +64,14 @@ def num(v) -> str:
 
 
 class Reports:
-    def __init__(self, db, settings_fn, enricher_url: str, admin_token: str, today=None):
-        self.db, self.settings_fn = db, settings_fn
+    def __init__(self, db, settings_fn, enricher_url: str, admin_token: str, today=None, user: int = OWNER):
+        self.db, self.settings_fn, self.user = db, settings_fn, user
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
         self.today = today or (lambda: date.today())
         self._reading = threading.Lock()
         self._read_last = 0.0
         with db.lock:
-            db.conn.executescript(SCHEMA)
+            migrate.add_users(db.conn, SCHEMA, ("report_runs",))
             db.conn.commit()
 
     # ------------------------------------------------------------ finding report messages
@@ -109,10 +114,10 @@ class Reports:
             return
         since = time.time() - (HISTORY_DAYS + 1) * 86400
         with self.db.lock:
-            rows = self.db.conn.execute("SELECT item_id, title, body, occurred FROM items WHERE kind = 'chat' AND "
-                                        "occurred >= ?", (since,)).fetchall()
-            known = {r[0]: r[1] for r in self.db.conn.execute("SELECT key, hash FROM report_runs WHERE at >= ?",
-                                                              (since - 86400,))}
+            rows = self.db.conn.execute("SELECT item_id, title, body, occurred FROM items WHERE user_id = ? AND "
+                                        "kind = 'chat' AND occurred >= ?", (self.user, since)).fetchall()
+            known = {r[0]: r[1] for r in self.db.conn.execute("SELECT key, hash FROM report_runs WHERE user_id = ? AND "
+                                                              "at >= ?", (self.user, since - 86400))}
         new = []
         for r in rows:
             m = TITLE_DATE.search(r["title"] or "")
@@ -131,9 +136,10 @@ class Reports:
             with self.db.lock:
                 for key, name, day, at, h, text in new:
                     self.db.conn.execute(
-                        "INSERT INTO report_runs (key, report, day, at, hash, text, result, created) VALUES "
-                        "(?, ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(key) DO UPDATE SET report = excluded.report, "
-                        "hash = excluded.hash, text = excluded.text, result = NULL", (key, name, day, at, h, text, time.time()))
+                        "INSERT INTO report_runs (user_id, key, report, day, at, hash, text, result, created) VALUES "
+                        "(?, ?, ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT (user_id, key) DO UPDATE SET report = excluded.report, "
+                        "hash = excluded.hash, text = excluded.text, result = NULL",
+                        (self.user, key, name, day, at, h, text, time.time()))
                 self.db.conn.commit()
 
     # ------------------------------------------------------------ reading a report (planner model, cached)
@@ -145,8 +151,9 @@ class Reports:
 
     def _previous_names(self, report: str, before: float) -> list[str]:
         with self.db.lock:
-            row = self.db.conn.execute("SELECT result FROM report_runs WHERE report = ? AND at < ? AND result IS NOT NULL "
-                                       "ORDER BY at DESC LIMIT 1", (report, before)).fetchone()
+            row = self.db.conn.execute("SELECT result FROM report_runs WHERE user_id = ? AND report = ? AND at < ? AND "
+                                       "result IS NOT NULL "
+                                       "ORDER BY at DESC LIMIT 1", (self.user, report, before)).fetchone()
         if not row:
             return []
         return [m["name"] for m in json.loads(row[0]).get("metrics", []) if m.get("name")]
@@ -166,7 +173,7 @@ class Reports:
                     "<a change the report itself states, in percent, or null>, \"change_period\": \"day | week | "
                     "other | null\"}]}. Include every number the report gives for a measure; leave out dates and IDs.")
         s = self.settings_fn()
-        r = httpx.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
+        r = httpx.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
                        json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("planner_model", ""),
                              "prompt": prompt, "system": SYSTEM, "max_tokens": 3000, "purpose": "priority",
                              "json": True}, timeout=180, trust_env=False)
@@ -202,8 +209,8 @@ class Reports:
         try:
             with self.db.lock:
                 rows = [dict(r) for r in self.db.conn.execute(
-                    "SELECT key, report, day, at, text FROM report_runs WHERE result IS NULL ORDER BY at LIMIT ?",
-                    (READ_BATCH,))]
+                    "SELECT key, report, day, at, text FROM report_runs WHERE user_id = ? AND result IS NULL ORDER BY at "
+                    "LIMIT ?", (self.user, READ_BATCH))]
             for run in rows:  # oldest first, so each one can reuse the names of the run before it
                 try:
                     res = self.read(run)
@@ -211,7 +218,8 @@ class Reports:
                     log.warning("reading report %s failed: %s", run["key"], e)
                     break
                 with self.db.lock:
-                    self.db.conn.execute("UPDATE report_runs SET result = ? WHERE key = ?", (json.dumps(res), run["key"]))
+                    self.db.conn.execute("UPDATE report_runs SET result = ? WHERE user_id = ? AND key = ?",
+                                         (json.dumps(res), self.user, run["key"]))
                     self.db.conn.commit()
         finally:
             self._reading.release()
@@ -220,8 +228,8 @@ class Reports:
 
     def _runs(self, report: str) -> list[dict]:
         with self.db.lock:
-            rows = self.db.conn.execute("SELECT key, day, at, result FROM report_runs WHERE report = ? AND result IS NOT "
-                                        "NULL ORDER BY at", (report,)).fetchall()
+            rows = self.db.conn.execute("SELECT key, day, at, result FROM report_runs WHERE user_id = ? AND report = ? "
+                                        "AND result IS NOT NULL ORDER BY at", (self.user, report)).fetchall()
         return [{"key": r[0], "day": r[1], "at": r[2], **json.loads(r[3])} for r in rows]
 
     @staticmethod
@@ -240,7 +248,8 @@ class Reports:
     def detail(self, key: str) -> dict | None:
         """One run with its changes: each metric with the prior day's and the week-earlier value."""
         with self.db.lock:
-            row = self.db.conn.execute("SELECT report FROM report_runs WHERE key = ?", (key,)).fetchone()
+            row = self.db.conn.execute("SELECT report FROM report_runs WHERE user_id = ? AND key = ?",
+                                       (self.user, key)).fetchone()
         if not row:
             return None
         runs = self._runs(row[0])
@@ -321,8 +330,9 @@ class Reports:
         with self.db.lock:
             rows = self.db.conn.execute(
                 "SELECT r.key, r.report, r.day, r.text, i.title, i.url, i.people FROM report_runs r JOIN items i ON "
-                "i.item_id = substr(r.key, 6, instr(r.key, '#') - 6) WHERE r.day >= ? AND r.at = (SELECT max(at) FROM "
-                "report_runs WHERE report = r.report) ORDER BY r.at DESC", (since,)).fetchall()
+                "i.user_id = r.user_id AND i.item_id = substr(r.key, 6, instr(r.key, '#') - 6) WHERE r.user_id = ? AND "
+                "r.day >= ? AND r.at = (SELECT max(at) FROM report_runs WHERE user_id = r.user_id AND report = r.report) "
+                "ORDER BY r.at DESC", (self.user, since)).fetchall()
         out = []
         for r in rows:
             if r["report"] not in self.watched():

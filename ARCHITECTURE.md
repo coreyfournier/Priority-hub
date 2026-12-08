@@ -48,6 +48,40 @@ Rules that hold across the design:
 - Every store has exactly one writer. Readers only ever open published snapshots.
 - The server never writes and never calls out. Configuration changes go to the enricher's admin API.
 
+## Users
+
+Every person's data is kept apart, so more people can use one hub later without converting anything. For now there
+is one person, the owner (user 1, an admin), and every request is theirs. Signing in comes later.
+
+- **Where a request's user comes from:** the server's auth (`notesearch/server.py`) decides and puts it in the
+  request (`notesearch/users.py`). The MCP token and the open web UI (`WEB_OPEN`) are the owner's. Internal services
+  call each other with `ADMIN_TOKEN` and `X-User-Id`; the header counts only with that token, never from a browser.
+  The collectors' `INGEST_TOKEN` is the owner's.
+- **Storage:** every per-person table has a `user_id` column, and every query filters on it: hub.db (items,
+  connectors and their status, settings, reviews and rules, Focus state and notes, questions, Day links, reports),
+  code.db (repositories and files: two people can have the same repository) and the search index (documents,
+  sections, people, notebooks, and a `user_id` field in Tantivy). A PR review's events and threads, and a section's
+  links, belong to their parent row. The query layer (`core.py`, `codesearch.py`) takes `user=` as a required
+  keyword, so a caller can't leave it out.
+- **Ids:** ids must be unique across people. The owner's are unchanged from before users (so nothing was renamed or
+  reprocessed); everyone else's start with `u<id>.` (an ingested item `u2.github:…`).
+- **Settings:** each person's own, except the ones shared by everyone (`SYSTEM_SETTINGS`: which models and endpoint
+  run, how often PRs are checked, the hub's address), which are stored under user 0 and only an admin changes. The
+  enricher's settings (models, endpoints, spending limits) and storage are the admin's too. The UI marks shared
+  settings "Shared" and hides the admin's sections from everyone else.
+- **Note Station:** one Note Station folder holds every DSM account's items (`<uid>_<id>`). `NOTE_STATION_USERS`
+  (`1026=1,1031=2`) says whose account is whose; empty means every item is the owner's. Items of an account nobody
+  was given are left out of the index.
+- **Per-person work:** the hub makes each person's services (new notes, PR reviews, Focus, Ask, the Day page) when
+  first needed, and runs their background work (watching PRs, reading reports, Focus notifications) for each. The
+  owner's new notes stay in `hub-data/notes`; everyone else's go in `hub-data/users/<id>/notes`. Transcripts are
+  linked only to their owner's notes, and people found in one person's notes never tag another's.
+- **Spending:** the enricher records whose request each metered call was (`usage.user_id`; 0 for its own
+  enrichment work). The limits are shared.
+- **Converting:** on start-up, each table from before users is rebuilt with `user_id` (`notesearch/migrate.py`): its
+  rows become the owner's and shared settings move to user 0, in one transaction per module. The search index is
+  rebuilt from scratch instead (its schema version changed); enrichment results are kept, so nothing is recomputed.
+
 ## Snapshots
 
 Tantivy readers need to create lock files, so they cannot open an index on a read-only mount. Writers therefore

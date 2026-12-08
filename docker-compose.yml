@@ -29,6 +29,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
       OWNER_NAMES: ${OWNER_NAMES:-}
+      NOTE_STATION_USERS: ${NOTE_STATION_USERS:-}  # Note Station account uid = user, e.g. 1026=1; empty: all are user 1
     volumes:
       - /volume1/@SynoDrive/NoteStation:/notes:ro
       - indexer-data:/data
@@ -111,7 +112,6 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
       INGEST_TOKEN: ${INGEST_TOKEN:-}   # collectors' token; empty turns ingestion off
       SEARCH_URL: http://notesearch-mcp:8765          # PR reviews search notes, sources and code here
-      SEARCH_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
       ENRICHER_URL: http://notesearch-enricher:8766   # PR reviews call the AI model through the enricher (metered)
       OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: Focus ignores messages you sent
     volumes:

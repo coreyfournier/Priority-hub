@@ -42,10 +42,11 @@ def _repo_dict(r) -> dict:
     return d
 
 
-def repos(include_hidden: bool = False) -> list[dict]:
-    """The catalog: searchable repositories (all when include_hidden), with what you said about them."""
+def repos(include_hidden: bool = False, *, user: int) -> list[dict]:
+    """The user's catalog: searchable repositories (all when include_hidden), with what they said about them."""
     with _lock:
-        rows = _db().execute("SELECT * FROM repos ORDER BY lower(project), lower(full_name)").fetchall()
+        rows = _db().execute("SELECT * FROM repos WHERE user_id = ? ORDER BY lower(project), lower(full_name)",
+                             (user,)).fetchall()
     out = []
     for r in map(_repo_dict, rows):
         if not include_hidden and not r["searchable"]:
@@ -56,13 +57,13 @@ def repos(include_hidden: bool = False) -> list[dict]:
     return out
 
 
-def _resolve(repo: str | None) -> list[str] | None:
+def _resolve(repo: str | None, user: int) -> list[str] | None:
     """Repository keys matching a name, alias, project or 'project version' (e.g. "transfer service v2")."""
     if not repo:
         return None
     want = repo.strip().lower()
     keys = []
-    for r in repos():
+    for r in repos(user=user):
         names = [r["key"], r["full_name"], r["full_name"].rsplit("/", 1)[-1], r["label"], *r["aliases"]]
         if r["project"]:
             names += [r["project"], f"{r['project']} {r['version']}".strip()]
@@ -93,7 +94,7 @@ def _file_url(r: dict, path: str, line: int | None) -> str:
 
 
 def search(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
-           limit: int = 20, context: int = 2) -> dict:
+           limit: int = 20, context: int = 2, *, user: int) -> dict:
     """Files containing every term (substring match, case-insensitive; terms need 3+ characters), best first,
     with the matching lines."""
     terms = _terms(query)
@@ -101,12 +102,12 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     if not long_terms:
         raise QueryError("Search for at least one word of 3 or more characters (e.g. a function or class name).")
     limit = max(1, min(int(limit), 50))
-    keys = _resolve(repo)
-    catalog = {r["key"]: r for r in repos()}
+    keys = _resolve(repo, user)
+    catalog = {r["key"]: r for r in repos(user=user)}
     match = " AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
     sql = ("SELECT f.id, f.repo, f.path, f.language, f.content, bm25(files_fts, 8.0, 1.0) AS score FROM files_fts "
-           "JOIN files f ON f.id = files_fts.rowid WHERE files_fts MATCH ?")
-    args: list = [match]
+           "JOIN files f ON f.id = files_fts.rowid WHERE files_fts MATCH ? AND f.user_id = ?")
+    args: list = [match, user]
     allowed = [k for k in (keys or catalog) if k in catalog]
     if not allowed:
         return {"results": [], "total": 0}
@@ -156,13 +157,13 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     return {"results": results, "total": len(results)}
 
 
-def read_file(repo: str, path: str, start: int | None = None, end: int | None = None) -> dict:
-    keys = _resolve(repo)
+def read_file(repo: str, path: str, start: int | None = None, end: int | None = None, *, user: int) -> dict:
+    keys = _resolve(repo, user)
     with _lock:
         row = None
         for k in keys:
-            row = _db().execute("SELECT repo, path, language, content FROM files WHERE repo = ? AND path = ?",
-                                (k, path.strip().lstrip("/"))).fetchone()
+            row = _db().execute("SELECT repo, path, language, content FROM files WHERE user_id = ? AND repo = ? AND "
+                                "path = ?", (user, k, path.strip().lstrip("/"))).fetchone()
             if row:
                 break
     if not row:
@@ -170,7 +171,7 @@ def read_file(repo: str, path: str, start: int | None = None, end: int | None = 
     lines = row["content"].splitlines()
     s = max(1, int(start or 1))
     e = min(len(lines), int(end or len(lines)))
-    r = {x["key"]: x for x in repos()}[row["repo"]]
+    r = {x["key"]: x for x in repos(user=user)}[row["repo"]]
     return {"repo": r["key"], "repo_label": r["label"], "path": row["path"], "language": row["language"],
             "lines": len(lines), "start": s, "end": e, "text": "\n".join(lines[s - 1:e]),
             "url": _file_url(r, row["path"], s)}

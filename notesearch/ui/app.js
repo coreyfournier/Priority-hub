@@ -485,6 +485,25 @@ function me() {
   return mePromise;
 }
 async function myNames() { return (await me()).names || []; }
+async function amAdmin() { return !!((await me()).user || {}).admin; }
+
+// Settings shared by everyone who uses Priority Hub (which models and endpoints run, how the hub is reached): only an
+// admin changes them. Everything else in Settings is each person's own. Keep in step with SYSTEM_SETTINGS in hub/store.py.
+const SHARED_SETTINGS = new Set(["review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps",
+                                 "watch_minutes", "agent_hub_url"]);
+const SHARED_HINT = "Shared by everyone who uses Priority Hub; only an admin can change it.";
+function sharedTag() { return h("span", { class: "shared-tag", title: SHARED_HINT }, "Shared"); }
+// a label for a shared setting: its text, the tag, and its input (read-only for someone who isn't an admin)
+function sharedLabel(text, input) {
+  amAdmin().then(ok => { if (!ok) { input.disabled = true; input.title = SHARED_HINT; } });
+  return h("label", null, h("span", null, text, " ", sharedTag()), input);
+}
+// save settings: shared ones are left out for someone who isn't an admin (they can't change them)
+async function saveSettings(changes) {
+  const admin = await amAdmin();
+  const body = Object.fromEntries(Object.entries(changes).filter(([k]) => admin || !SHARED_SETTINGS.has(k)));
+  if (Object.keys(body).length) await send("PATCH", `${HUB}/admin/settings`, body);
+}
 
 // a chat line "HH:MM Sender: text" where someone else names you
 function taggedLine(line, names) {
@@ -830,15 +849,19 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"]];
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"], ["you", "You"]];
+const ADMIN_ONLY = new Set(["ai", "spend", "storage"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
   const section = route().params.get("section") || "sources";
   const root = h("div", { class: "list-inner admin" });
   mount(root);
   loading(root);
-  const nav = h("div", { class: "seg admin-nav" }, ADMIN_SECTIONS.map(([k, label]) =>
+  const admin = await amAdmin();
+  const nav = h("div", { class: "seg admin-nav" }, ADMIN_SECTIONS.filter(([k]) => admin || !ADMIN_ONLY.has(k)).map(([k, label]) =>
     h("button", { type: "button", class: k === section ? "on" : "", onclick: () => go("admin", k === "sources" ? {} : { section: k }) }, label)));
+  if (!admin && ADMIN_ONLY.has(section)) return root.replaceChildren(nav, h("p", { class: "muted" }, "Only an admin can manage this."));
+  if (section === "you") return root.replaceChildren(nav, await youCard());
   if (section === "sources") return root.replaceChildren(nav, await sourcesCard());
   if (section === "display") return root.replaceChildren(nav, displayCard());
   if (section === "storage") return root.replaceChildren(nav, storageCard());
@@ -1014,6 +1037,22 @@ function displayCard() {
   return card("Display", "How times and dates are shown everywhere in Priority Hub, on every device. Times of Teams messages, reviews, questions and saves follow it; transcript timestamps (positions in a recording) don't change.",
     h("div", { class: "row" }, h("label", null, "Time", pick("time", TIME_FORMATS)), h("label", null, "Date", pick("date", DATE_FORMATS)), note),
     sample);
+}
+
+// Settings › You: who you are in Priority Hub. Everything you add (notes, sources, Focus, reviews, questions) is yours
+// alone; the settings marked Shared apply to everyone.
+async function youCard() {
+  const m = await me();
+  const u = m.user || { id: 1, name: "", admin: true };
+  const name = h("input", { value: u.name || "", size: 28, maxlength: 80, placeholder: "Your name" });
+  const note = h("span", { class: "save-note" });
+  return card("You", "Your notes, sources, Focus, PR reviews and questions are yours alone. Settings marked Shared (which AI models and endpoints run, and how the hub is reached) apply to everyone, and only an admin can change them.",
+    h("div", { class: "row" }, h("label", null, "Name", name),
+      h("button", { class: "btn small", onclick: async () => {
+        try { await send("PATCH", `${HUB}/me`, { name: name.value.trim() }); mePromise = null; flash(note, "Saved"); }
+        catch (err) { flash(note, err.message, false); }
+      } }, "Save"), note),
+    h("p", { class: "muted small" }, `User ${u.id}${u.admin ? " · admin" : ""}. Signing in, for more than one person, comes later; for now everyone who opens this page is you.`));
 }
 
 function card(title, sub, ...body) {
@@ -2428,11 +2467,11 @@ function reviewSettings(s) {
     } }, "Save"), srcNote));
   return [sourcesCard, h("section", { class: "admin admin-card" }, h("h2", null, "Review models"),
     h("p", { class: "sub" }, "Reviews run on the named AI endpoint (normally the cloud one; small local models can't review code well) and count toward the spending limits in Admin. Set a price for the review model in Admin › Prices."),
-    h("div", { class: "row" }, h("label", null, "Review model", reviewModel), h("label", null, "Search-planning model", plannerModel), h("label", null, "Endpoint", endpoint)),
-    h("div", { class: "row" }, h("label", null, "Check PRs for replies every (minutes)", minutes),
+    h("div", { class: "row" }, sharedLabel("Review model", reviewModel), sharedLabel("Search-planning model", plannerModel), sharedLabel("Endpoint", endpoint)),
+    h("div", { class: "row" }, sharedLabel("Check PRs for replies every (minutes)", minutes),
       h("label", { class: "grow" }, "Notify webhook (Teams workflow, Slack or ntfy)", webhook),
       h("button", { class: "btn small", onclick: async () => {
-        try { await send("PATCH", `${HUB}/admin/settings`, { review_model: reviewModel.value.trim(), planner_model: plannerModel.value.trim(), review_endpoint: endpoint.value.trim(), watch_minutes: Number(minutes.value), notify_webhook: webhook.value.trim() }); flash(note, "Saved"); }
+        try { await saveSettings({ review_model: reviewModel.value.trim(), planner_model: plannerModel.value.trim(), review_endpoint: endpoint.value.trim(), watch_minutes: Number(minutes.value), notify_webhook: webhook.value.trim() }); flash(note, "Saved"); }
         catch (err) { flash(note, err.message, false); }
       } }, "Save"), note))];
 }
@@ -3384,9 +3423,9 @@ function askSettings(st) {
   const msg = h("span", { class: "save-note" });
   return h("details", { class: "admin admin-card" }, h("summary", null, "Ask settings"),
     h("p", { class: "sub" }, "gemini-3.5-flash-lite is fastest and cheapest; gemini-3.5-flash plans more thoroughly. Spend shows in Admin as \"Ask\"."),
-    h("div", { class: "row" }, h("label", null, "Model", model), h("label", null, "Max steps per question", steps),
+    h("div", { class: "row" }, sharedLabel("Model", model), sharedLabel("Max steps per question", steps),
       h("button", { class: "btn small", onclick: async () => {
-        try { await send("PATCH", `${HUB}/admin/settings`, { ask_model: model.value.trim(), ask_max_steps: Number(steps.value) }); flash(msg, "Saved"); }
+        try { await saveSettings({ ask_model: model.value.trim(), ask_max_steps: Number(steps.value) }); flash(msg, "Saved"); }
         catch (err) { flash(msg, err.message, false); }
       } }, "Save"), msg));
 }
