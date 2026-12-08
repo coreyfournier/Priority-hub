@@ -920,7 +920,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def me(request):
         return JSONResponse({"names": S(request).priorities.my_names() if S(request).priorities else [],
-                             "display": db.settings(U(request))["display"], "user": db.user(U(request))})
+                             "display": db.settings(U(request))["display"], "user": db.user(U(request)),
+                             "chat_gap_minutes": db.settings(U(request))["chat_gap_minutes"]})
 
     async def me_update(request):
         try:

@@ -160,4 +160,18 @@ assert ("chat", "Chat with Dana") in tl and tl[("event", "Risk standup")]["linke
 allowed = lambda m, path: any(mm == m and rx.fullmatch(path) for mm, rx in web.HUB_ALLOWED)
 assert allowed("GET", f"day/{DAY}") and allowed("PUT", f"day/{DAY}/section") and allowed("PUT", f"day/{DAY}/link") and not allowed("DELETE", f"day/{DAY}/section")
 assert c.get("/day/not-a-day", headers=A).status_code == 400
+# a chat busy in the morning and again in the evening: one entry per conversation (a gap of chat_gap_minutes)
+put("teams-agent", id=f"pod|{DAY}", kind="chat", title=f"Ledger Pod ({DAY})", container="Teams chat",
+    body="08:35 Sam Rivera: standup notes\n08:50 Jordan Lee: thanks\n21:10 Priya Shah: deploy is stuck\n21:15 Sam Rivera: looking",
+    people=["Sam Rivera"], occurred=at(8, 35).isoformat())
+day_of = lambda: [e for e in c.get(f"/day/{DAY}", headers=A).json()["timeline"] if e.get("title") == "Ledger Pod"]
+pod = day_of()
+assert [(e["time"], e["until"], e["detail"]) for e in pod] == [("08:35", "08:50", "2 messages, 1 yours"),
+                                                              ("21:10", "21:15", "2 messages")], pod
+assert c.get(f"/day/{DAY}", headers=A).json()["counts"]["chats"] == 2, "chats are counted once, however many conversations"
+assert c.patch("/admin/settings", headers=A, json={"chat_gap_minutes": 1440}).status_code == 200
+assert [(e["time"], e["until"]) for e in day_of()] == [("08:35", "21:15")], "a longer gap: one conversation"
+assert c.patch("/admin/settings", headers=A, json={"chat_gap_minutes": 0}).status_code == 400
+assert c.get("/me", headers=A).json()["chat_gap_minutes"] == 1440
+
 print("ALL DAY CHECKS PASSED")

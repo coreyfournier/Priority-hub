@@ -80,7 +80,8 @@ HUB_DEFAULTS = {
     # what a PR review searches for context, by default (each review can change it)
     "review_sources": {"notes": True, "messages": True, "work": True, "code": True},
     # how the web UI shows times and dates (all devices)
-    "display": {"time": "12h", "date": "short"},        # how often posted reviews are checked for replies
+    "display": {"time": "12h", "date": "short"},
+    "chat_gap_minutes": 30,    # Today: a chat goes quiet this long, and what follows is a new conversation (entry)        # how often posted reviews are checked for replies
     "notify_webhook": "",      # optional: POSTs new review activity (Teams workflow / Slack: {"text"}; ntfy: plain)
     # Focus (priorities)
     "priority_days": 30,           # open to-dos from notes dated within this many days
@@ -338,6 +339,9 @@ class HubDB:
                 if not isinstance(value, dict) or not all(k in ok and v in ok[k] for k, v in value.items()):
                     raise ValueError("display.time must be 12h, 12h_pad or 24h; display.date short, medium, us, eu or iso")
                 changes[key] = {**self.settings(user)["display"], **value}
+            if key == "chat_gap_minutes" and (
+                    not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 1440):
+                raise ValueError("chat_gap_minutes must be 1-1440")
             if key == "watch_minutes" and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 1440):
                 raise ValueError("watch_minutes must be 1-1440")
             if key == "notify_webhook" and (not isinstance(value, str) or (value and not value.startswith("https://"))):

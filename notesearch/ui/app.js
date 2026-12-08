@@ -1036,9 +1036,19 @@ function displayCard() {
     catch (err) { DISPLAY = { ...DISPLAY, [key]: before }; e.target.value = before; showSample(); flash(note, err.message, false); }
   } }, options.map(([v, label]) => h("option", { value: v, selected: DISPLAY[key] === v }, label)));
   showSample();
+  // Today: a chat that goes quiet this long starts a new entry, so a chat busy this morning and tonight shows at both
+  const gap = h("input", { type: "number", min: 1, max: 1440, step: 1, style: "width:6em", onchange: async () => {
+    const v = Number(gap.value);
+    if (!Number.isInteger(v) || v < 1 || v > 1440) return flash(note, "1 to 1440 minutes", false);
+    try { await send("PATCH", `${HUB}/admin/settings`, { chat_gap_minutes: v }); mePromise = null; flash(note, "Saved"); }
+    catch (err) { flash(note, err.message, false); }
+  } });
+  me().then(m => { gap.value = m.chat_gap_minutes || 30; }).catch(() => { gap.value = 30; });
   return card("Display", "How times and dates are shown everywhere in Priority Hub, on every device. Times of Teams messages, reviews, questions and saves follow it; transcript timestamps (positions in a recording) don't change.",
     h("div", { class: "row" }, h("label", null, "Time", pick("time", TIME_FORMATS)), h("label", null, "Date", pick("date", DATE_FORMATS)), note),
-    sample);
+    sample,
+    h("div", { class: "row" }, h("label", null, "Today: a chat quiet for this many minutes starts a new conversation", gap)),
+    h("p", { class: "muted small" }, "Each conversation shows on Today at the time it started, with when it ended, so a chat busy this morning and again tonight shows at both times."));
 }
 
 // Settings › You: who you are in Priority Hub. Everything you add (notes, sources, Focus, reviews, questions) is yours
@@ -3292,7 +3302,9 @@ function dayRow(e, day, targets, linkedTo) {
   return h("div", { class: "day-row" + (clickable ? " clickable" : ""), "data-time": e.time || "", onclick: clickable ? open : null },
     h("span", { class: "day-time" }, clock(e.time || "")),
     h("span", { class: "day-icon", title: DAY_KIND[e.type] || e.type }, DAY_ICON[e.type] || "•"),
-    h("span", { class: "grow day-row-text" }, h("span", null, e.title), e.detail ? h("span", { class: "muted small" }, ` · ${e.detail}`) : null),
+    h("span", { class: "grow day-row-text" }, h("span", null, e.title),
+      e.type === "chat" && e.until && e.until !== e.time ? h("span", { class: "muted small" }, ` · until ${clock(e.until)}`) : null,
+      e.detail ? h("span", { class: "muted small" }, ` · ${e.detail}`) : null),
     e.item_id && day && linkedTo ? h("button", { class: "btn small", type: "button", title: "Unlink from this meeting",
       onclick: ev => { ev.stopPropagation(); linkItem(day, e.item_id, ""); } }, "Unlink") : null,
     e.item_id && day && !linkedTo && (targets || []).length ? linkPicker(day, e.item_id, targets, null, { label: "Link…" }) : null);

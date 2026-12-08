@@ -34,6 +34,19 @@ MATCH_MINUTES = 20
 DAY_NOTES = "Day notes"
 WHEN = re.compile(r"^When:\s*(\S+)\s+to\s+(\S+)", re.M)
 CHAT_LINE = re.compile(r"^(\d\d:\d\d) ([^:]{1,80}): ", re.M)
+
+
+def conversations(lines: list[tuple[str, str]], gap_minutes: int) -> list[list[tuple[str, str]]]:
+    """A day's chat messages ((HH:MM, who), in order) in conversations: a new one after gap_minutes without a message."""
+    out = []
+    last = None
+    for hm, who in lines:
+        m = int(hm[:2]) * 60 + int(hm[3:])
+        if last is None or m - last > gap_minutes:
+            out.append([])
+        out[-1].append((hm, who))
+        last = m
+    return out
 _lock = threading.Lock()
 
 
@@ -196,16 +209,18 @@ class Day:
                                "item_id": rec["summary_id"] or rec["transcript_id"], "recordings": [rec], "people": [],
                                "location": "", "join_url": "", "url": rec["url"], "all_day": False})
 
-        # chats: one entry per chat, at its first message of the day
+        # chats: one entry per conversation, at its first message. A chat that goes quiet for chat_gap_minutes starts
+        # a new conversation, so a chat busy in the morning and again tonight shows at both times.
+        gap = int(self.db.settings(self.user).get("chat_gap_minutes") or 30)
         for c in self._chat_days(day):
             lines = CHAT_LINE.findall(c["body"] or "")
-            if not lines:
-                continue
-            mine = sum(1 for _, who in lines if who.strip().lower() in owners)
-            entries.append({"type": "chat", "time": lines[0][0], "until": lines[-1][0],
-                            "title": re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", c["title"]), "item_id": c["item_id"],
-                            "detail": f"{len(lines)} message{'s' if len(lines) != 1 else ''}" + (f", {mine} yours" if mine else ""),
-                            "url": c["url"]})
+            title = re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", c["title"])
+            for part in conversations(lines, gap):
+                mine = sum(1 for _, who in part if who.strip().lower() in owners)
+                entries.append({"type": "chat", "time": part[0][0], "until": part[-1][0], "title": title,
+                                "item_id": c["item_id"],
+                                "detail": f"{len(part)} message{'s' if len(part) != 1 else ''}" + (f", {mine} yours" if mine else ""),
+                                "url": c["url"]})
 
         # Focus: items done and action notes written that day
         if self.priorities:
@@ -277,7 +292,7 @@ class Day:
                             for e in sorted(events + own, key=lambda e: e.get("time") or "")],
                 "counts": {"events": sum(1 for e in events if e["type"] == "event"),
                            "recordings": sum(len(e["recordings"]) for e in events),
-                           "chats": sum(1 for e in entries if e["type"] == "chat"),
+                           "chats": len({e["item_id"] for e in entries if e["type"] == "chat"}),
                            "emails": sum(1 for e in entries if e["type"] == "email")}}
 
     # ------------------------------------------------------------ the daily note
