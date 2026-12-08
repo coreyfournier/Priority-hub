@@ -256,6 +256,10 @@ HUB_ALLOWED = [
     ("POST", re.compile(r"links")),
     ("GET", re.compile(r"ask(/export|/[0-9a-f]{12})?")),
     ("POST", re.compile(r"ask(/[0-9a-f]{12}/rate)?")),
+    ("GET", re.compile(r"documents(/[0-9a-f]{12}(/download/(md|txt|csv))?)?")),
+    ("PATCH", re.compile(r"documents/[0-9a-f]{12}")),
+    ("DELETE", re.compile(r"documents/[0-9a-f]{12}")),
+    ("POST", re.compile(r"documents/[0-9a-f]{12}/restore")),
     ("POST", re.compile(r"priorities/(state|reorder|summary|notify-test)")),
     ("GET", re.compile(r"admin/repos")),
     ("PATCH", re.compile(r"admin/repos")),
@@ -292,7 +296,8 @@ async def _forward(request: Request, url_env: str, allowed: list, what: str):
     except httpx.HTTPError as e:
         return JSONResponse({"error": f"the {what} is not reachable ({type(e).__name__})"}, 502)
     keep = {k: v for k, v in resp.headers.items()
-            if k.lower() in ("content-type", "cache-control", "content-security-policy", "x-content-type-options")}
+            if k.lower() in ("content-type", "cache-control", "content-security-policy", "x-content-type-options",
+                          "content-disposition")}
     keep.setdefault("cache-control", "no-store")
     return Response(resp.content, resp.status_code, headers=keep)
 

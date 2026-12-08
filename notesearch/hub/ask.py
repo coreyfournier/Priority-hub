@@ -1,7 +1,8 @@
 """Ask: an agent that answers questions from the user's notes, transcripts, work sources, to-dos and code.
 
 A loop on the review model: each step the model returns JSON, either a tool call or the final answer. Tools are
-read-only and go through the server's REST API (plus Focus from the hub). Every item a tool returns gets a source
+read-only and go through the server's REST API (plus Focus from the hub), except the document tools: they write the
+user's Documents (hub/documents.py), cleaned so nothing in them can run. Every item a tool returns gets a source
 label [S#]; the answer must cite them, and the UI turns citations into links to the exact note section or file.
 Conversations: a follow-up carries the earlier questions and answers. Everything is kept, with ratings, for
 improving the process later.
@@ -47,7 +48,8 @@ CREATE TABLE IF NOT EXISTS asks (
 """
 # added after the first version (added on start-up when missing)
 ASK_COLUMNS = {"review_id": "TEXT NOT NULL DEFAULT ''",  # a question about a PR review
-               "scope": "TEXT NOT NULL DEFAULT ''"}      # or about the Focus list ("focus") or to-dos ("todos")
+               "scope": "TEXT NOT NULL DEFAULT ''",      # or about the Focus list ("focus") or to-dos ("todos")
+               "documents": "TEXT NOT NULL DEFAULT '[]'"}  # documents this question wrote or revised
 SCOPES = ("focus", "todos")
 
 TOOLS = {
@@ -80,6 +82,27 @@ REVIEW_TOOLS = {
     "finding": "One finding of the review in full: comment, private reasoning, impact, evidence, the check against "
                "the code and any duplicate. args: n (the finding's number, F1, F2, …)",
 }
+DOC_TOOLS = {
+    "write_document": "Write a new document for the user (a plan, report, brief, list, comparison, draft). It is saved in "
+                      "their Documents, where they can preview it, print it to PDF and download it as Markdown, text "
+                      "or CSV (each table). args: title, content (Markdown: headings, paragraphs, lists, task lists, "
+                      "pipe tables, code blocks, http(s) links; no HTML, no images), summary (2-4 sentences from this "
+                      "conversation: what the document is, what the user asked for and why; this is what search finds)",
+    "revise_document": "Change one of the user's documents (a new version; earlier ones are kept). args: id, and one of: "
+                       "content (the whole new text), edits (a list of {find, replace}; each find must occur exactly "
+                       "once in the current text), append (Markdown to add at the end); note (what changed, a few "
+                       "words); summary (only when what the document is about changed)",
+    "read_document": "Read one of the user's documents in full. args: id",
+    "list_documents": "The user's documents, newest first: id, title, summary. args: query (words in the title or "
+                      "summary; may be empty), limit (<= 20)",
+}
+DOC_GUIDE = """
+Documents: when the user asks you to write, draft or prepare something to keep (a document, plan, report, brief,
+table, checklist), research first, then write it with write_document and answer with a short note of what you wrote
+and where it came from, citing sources as usual (the document itself can cite them too, by their labels). Put the
+substance in the document, not the answer. To change a document written earlier in this conversation (listed below
+the question) or one the user names, use revise_document; prefer edits for small changes. Don't write a document
+unless asked for one."""
 FOCUS_TOOLS = {
     "focus_item": "One item of the Focus list in full: what it is, where it came from, why it's ranked there, and for a "
                   "chat or email the conversation since the user's last reply. args: n (Q1, Q2, …)",
@@ -189,6 +212,7 @@ class Ask:
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
         self.today = today or (lambda: datetime.now().date())
         self.reviews = None  # set by the hub: questions about a PR review use it
+        self.documents = None  # set by the hub: Ask can write and revise the user's documents
         with db.lock:
             migrate.add_users(db.conn, SCHEMA, ("asks",), extra_columns={"asks": ASK_COLUMNS})
             db.conn.commit()
@@ -203,6 +227,7 @@ class Ask:
         d = dict(r)
         d.pop("user_id", None)
         d["steps"], d["sources"] = json.loads(d["steps"]), json.loads(d["sources"])
+        d["documents"] = json.loads(d.get("documents") or "[]")
         return d
 
     def thread(self, ask_id: str) -> list[dict]:
@@ -244,7 +269,7 @@ class Ask:
         return (out, total) if with_total else out
 
     def _update(self, ask_id: str, **fields) -> None:
-        for k in ("steps", "sources"):
+        for k in ("steps", "sources", "documents"):
             if k in fields:
                 fields[k] = json.dumps(fields[k])
         with self.db.lock:
@@ -314,9 +339,10 @@ class Ask:
         s = self.settings_fn()
         extra, guide = {"review": (REVIEW_TOOLS, REVIEW_GUIDE), "focus": (FOCUS_TOOLS, FOCUS_GUIDE),
                         "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE)}.get(kind, ({}, ""))
-        tools = {**TOOLS, **extra}
+        tools = {**TOOLS, **extra, **(DOC_TOOLS if self.documents else {})}
         system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
-                           int(s.get("ask_max_steps", 8))) + (guide % brief if guide else "")
+                           int(s.get("ask_max_steps", 8))) + (DOC_GUIDE if self.documents else "") + \
+            (guide % brief if guide else "")
         for attempt in range(4):
             r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
                             json={"endpoint": s.get("review_endpoint", "cloud"), "model": model or s.get("ask_model", ""),
@@ -352,6 +378,7 @@ class Ask:
             sources.update(prev["sources"])
         steps: list[dict] = []
         observations: list[str] = []
+        written: list[dict] = []  # documents this question wrote or revised
         try:
             snap = self.reviews.snapshot(a["review_id"]) if a.get("review_id") and self.reviews else None
             kind = "review" if snap else ("message" if (a.get("scope") or "").startswith("msg:") else a.get("scope") or "")
@@ -370,7 +397,8 @@ class Ask:
                     brief = ""
                 n, nudges = 0, 0
                 while True:
-                    prompt = self._prompt(a["question"], earlier, steps, observations, final=n >= max_steps)
+                    prompt = self._prompt(a["question"], earlier, steps, observations, final=n >= max_steps,
+                                          documents=self._thread_documents(earlier, written))
                     reply = self._llm(client, prompt, brief, kind)
                     if not reply.get("answer") and not reply.get("tool"):
                         log.warning("ask %s: a reply with no tool call or answer: %r", ask_id, reply.get("raw", "")[:600])
@@ -394,7 +422,9 @@ class Ask:
                     if not isinstance(args, dict):
                         args = {}
                     try:
-                        if snap and tool in REVIEW_TOOLS:
+                        if tool in DOC_TOOLS and self.documents:
+                            obs, summary = self._doc_tool(tool, args, sources, ask_id, written)
+                        elif snap and tool in REVIEW_TOOLS:
                             obs, summary = self._review_tool(snap, tool, args, sources)
                         elif kind == "focus" and tool in FOCUS_TOOLS:
                             obs, summary = self._focus_tool(focus_items, tool, args, sources)
@@ -405,19 +435,22 @@ class Ask:
                     steps.append({"thought": str(reply.get("thought") or "")[:500], "tool": tool, "args": args,
                                   "summary": summary})
                     observations.append(obs[:MAX_OBSERVATION])
-                    self._update(ask_id, steps=steps)
+                    self._update(ask_id, steps=steps, **({"documents": written} if written else {}))
         except Exception as e:
             if not isinstance(e, RuntimeError):
                 log.error("ask %s failed:\n%s", ask_id, traceback.format_exc())
             self._update(ask_id, steps=steps, status="failed", error=str(e)[:1000], finished=time.time())
 
-    def _prompt(self, question, earlier, steps, observations, final) -> str:
+    def _prompt(self, question, earlier, steps, observations, final, documents=None) -> str:
         parts = [f"Today is {self.today():%A, %B %d, %Y}."]
         if earlier:
             parts.append("Earlier in this conversation:")
             for e in earlier[-4:]:
                 parts.append(f"Q: {e['question']}\nA: {e['answer'][:3000]}")
         parts.append(f"Question: {question}")
+        if documents:
+            parts.append("Documents written in this conversation (revise them with revise_document):\n" +
+                         "\n".join(f"- id {d['id']}: {d['title']} (version {d['version']})" for d in documents))
         trail = []
         for st, obs in zip(steps, observations):
             trail.append(f"Step: {st['tool']} {json.dumps(st['args'])}\nResult:\n{obs}")
@@ -429,6 +462,52 @@ class Ask:
         if final:
             parts.append("You have used all your steps: give the final answer now from what you found.")
         return "\n\n".join(parts)
+
+    # ------------------------------------------------------------ documents
+
+    @staticmethod
+    def _thread_documents(earlier: list[dict], written: list[dict]) -> list[dict]:
+        """Documents written or revised in this conversation so far, latest state of each."""
+        out: dict[str, dict] = {}
+        for d in [d for e in earlier for d in e.get("documents") or []] + written:
+            out[d["id"]] = d
+        return list(out.values())
+
+    def _doc_tool(self, tool: str, a: dict, sources: dict, ask_id: str, written: list[dict]) -> tuple[str, str]:
+        docs = self.documents
+
+        def note(d: dict, action: str):
+            for w in written:
+                if w["id"] == d["id"]:
+                    w.update(title=d["title"], version=d["version"], action=w["action"] if w["action"] == "written" else action)
+                    return
+            written.append({"id": d["id"], "title": d["title"], "version": d["version"], "action": action})
+
+        if tool == "write_document":
+            d = docs.create(str(a.get("title") or ""), str(a.get("content") or ""), str(a.get("summary") or ""), ask_id)
+            note(d, "written")
+            return (f"Saved document id {d['id']}: {d['title']} (version 1, {len(d['body'])} characters"
+                    f"{', ' + str(d['tables']) + ' table(s)' if d['tables'] else ''}). Tell the user it's in their "
+                    f"Documents.", f"wrote “{d['title']}”")
+        doc_id = str(a.get("id") or "").strip()
+        if tool == "revise_document":
+            edits = a.get("edits") if isinstance(a.get("edits"), list) else None
+            d = docs.revise(doc_id, body=a.get("content") if isinstance(a.get("content"), str) else None, edits=edits,
+                            append=str(a.get("append") or ""), summary=str(a.get("summary") or ""),
+                            note=str(a.get("note") or ""), ask_id=ask_id)
+            note(d, "revised")
+            return f"Saved version {d['version']} of {d['id']}: {d['title']}.", f"revised “{d['title']}”"
+        if tool == "read_document":
+            d = docs.get(doc_id)
+            lab = self._label(sources, {"type": "document", "doc_id": d["id"], "title": d["title"]})
+            return (f"[{lab}] {d['title']} (id {d['id']}, version {d['version']})\nSummary: {d['summary']}\n\n"
+                    f"{d['body']}"), f"read “{d['title']}”"
+        if tool == "list_documents":
+            r = docs.list(str(a.get("query") or ""), limit=min(int(a.get("limit") or 10), 20))
+            lines = [f"- id {d['id']}: {d['title']} | updated {datetime.fromtimestamp(d['updated']):%Y-%m-%d} | "
+                     f"{d['summary'][:300]}" for d in r["documents"]]
+            return ("\n".join(lines) or "no documents"), f"{len(lines)} document(s)"
+        raise RuntimeError(f"unknown document tool {tool!r}")
 
     # ------------------------------------------------------------ questions about Focus and to-dos
 

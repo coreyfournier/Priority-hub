@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +33,8 @@ from types import SimpleNamespace
 
 from .. import config, users
 from ..users import OWNER, scoped_id
+from .documents import Documents
+from .documents import for_snapshot as documents_for_snapshot
 from .code import CodeStore
 from .events import Events, topic_of
 from .notes import NoteError, NoteStore
@@ -191,6 +194,11 @@ class Publisher:
                                  (scoped_id(user, f"hub:{n['id']}"), user, "notes", "notes", "note", n["title"],
                                   n["body"], "markdown", "", n["notebook"], json.dumps([]), float(n["created"] or 0),
                                   float(n["modified"] or 0), sig))
+            for d in documents_for_snapshot(self.db, user):
+                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (scoped_id(user, f"doc:{d['id']}"), user, "documents", "documents", "ai_document",
+                              d["title"], d["summary"] or d["title"], "markdown", "", "Documents", json.dumps([]),
+                              float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}"))
         conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?, ?)", self.db.link_overrides())
         conn.commit()
         conn.close()
@@ -263,7 +271,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     code = code or publisher.code
     admin_expected = f"Bearer {admin_token}".encode()
     ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
-    owner = SimpleNamespace(notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day)
+    owner = SimpleNamespace(notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
+                            documents=getattr(ask, "documents", None))
     nobody = SimpleNamespace(notes=None, reviews=None, priorities=None, ask=None, day=None)
 
     def U(request) -> int:
@@ -794,6 +803,61 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         S(request).ask.rate(request.path_params["ask_id"], b.get("rating"), str(b.get("note") or ""))
         return JSONResponse({"ok": True})
 
+    # ------------------------------------------------------------ Documents (written by Ask)
+
+    def doc_call(fn):
+        async def handler(request: Request):
+            docs = getattr(S(request), "documents", None)
+            if docs is None:
+                return err("documents are not configured", 503)
+            try:
+                return await fn(request, docs)
+            except ValueError as e:
+                return err(str(e), 404 if "no such" in str(e) else 400)
+        return handler
+
+    async def docs_list(request, docs):
+        q = request.query_params
+        try:
+            limit, offset = min(int(q.get("limit") or 50), 200), max(int(q.get("offset") or 0), 0)
+        except ValueError:
+            return err("limit and offset must be numbers")
+        return JSONResponse(await run_in_threadpool(docs.list, q.get("q", ""), limit, offset))
+
+    async def docs_get(request, docs):
+        v = request.query_params.get("version")
+        if v is not None and not v.isdigit():
+            return err("version must be a number")
+        return JSONResponse(await run_in_threadpool(docs.get, request.path_params["doc_id"], int(v) if v else None))
+
+    async def docs_rename(request, docs):
+        b = await body_json(request)
+        return JSONResponse(await run_in_threadpool(docs.rename, request.path_params["doc_id"], str(b.get("title") or "")))
+
+    async def docs_restore(request, docs):
+        b = await body_json(request)
+        if not str(b.get("version") or "").isdigit():
+            return err("version must be a number")
+        return JSONResponse(await run_in_threadpool(docs.restore, request.path_params["doc_id"], int(b["version"])))
+
+    async def docs_delete(request, docs):
+        await run_in_threadpool(docs.delete, request.path_params["doc_id"])
+        return JSONResponse({"ok": True})
+
+    async def docs_download(request, docs):
+        q = request.query_params
+        table, v = q.get("table") or "1", q.get("version")
+        if not table.isdigit() or (v is not None and not v.isdigit()):
+            return err("table and version must be numbers")
+        data, name, mime = await run_in_threadpool(docs.export, request.path_params["doc_id"],
+                                                   request.path_params["fmt"], int(table), int(v) if v else None)
+        quoted = urllib.parse.quote(name)
+        # an attachment the browser saves and never shows or runs as a page
+        return Response(data, headers={"Content-Type": mime, "Cache-Control": "no-store",
+                                       "Content-Disposition": f"attachment; filename=\"{name}\"; filename*=UTF-8''{quoted}",
+                                       "X-Content-Type-Options": "nosniff",
+                                       "Content-Security-Policy": "default-src 'none'; sandbox"})
+
     async def ask_export(request):
         data = await run_in_threadpool(lambda: "".join(S(request).ask.export()))
         return Response(data, media_type="application/x-ndjson",
@@ -1056,6 +1120,12 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/ask/export", ask_call(ask_export), methods=["GET"]),
         Route("/ask/{ask_id}", ask_call(ask_thread), methods=["GET"]),
         Route("/ask/{ask_id}/rate", ask_call(ask_rate), methods=["POST"]),
+        Route("/documents", doc_call(docs_list), methods=["GET"]),
+        Route("/documents/{doc_id}", doc_call(docs_get), methods=["GET"]),
+        Route("/documents/{doc_id}", doc_call(docs_rename), methods=["PATCH"]),
+        Route("/documents/{doc_id}", doc_call(docs_delete), methods=["DELETE"]),
+        Route("/documents/{doc_id}/restore", doc_call(docs_restore), methods=["POST"]),
+        Route("/documents/{doc_id}/download/{fmt}", doc_call(docs_download), methods=["GET"]),
         Route("/notes-preview", notes_call(preview_list), methods=["GET"]),
         Route("/notes-preview/{note_id}", notes_call(preview_get), methods=["GET"]),
         Route("/notes-preview/{note_id}/files/{name}", notes_call(preview_file), methods=["GET"]),
@@ -1193,9 +1263,12 @@ class People:
         ask = Ask(db, settings, self.search_url, self.admin_token, self.enricher_url, self.admin_token, priorities,
                   today=today, owner_names=names, user=user)
         ask.reviews = reviews  # questions about a PR review
+        documents = Documents(db, user=user)
+        documents.on_change = lambda: self.events.publish(user, "documents")
+        ask.documents = documents  # Ask writes and revises the person's documents
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
         # background changes (a review finishing, new PR comments, new Focus items) reach this person's open pages
         reviews.on_change = priorities.on_change = lambda topic: self.events.publish(user, topic)
         from .metrics import Metrics
         return SimpleNamespace(user=user, notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
-                               settings=settings, metrics=Metrics(db, day, tz, user=user))
+                               settings=settings, metrics=Metrics(db, day, tz, user=user), documents=documents)

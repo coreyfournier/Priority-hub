@@ -109,7 +109,7 @@ function isoDay(dt) {
 function kindLabel(kind) {
   return { note: "note", one_on_one: "1:1", todo: "to-do", email: "email", chat: "Teams chat", meeting: "meeting",
     transcript: "transcript", page: "Confluence", work_item: "work item", pull_request: "pull request",
-    document: "document" }[kind] || kind;
+    document: "document", ai_document: "Ask document" }[kind] || kind;
 }
 
 function terms(query) {
@@ -262,7 +262,7 @@ function render() {
   if (listKey !== lastListKey) {
     lastListKey = listKey;
     if (view !== "notes") window.onbeforeunload = null;
-    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk, metrics: viewMetrics, time: viewMetrics };
+    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk, metrics: viewMetrics, time: viewMetrics, documents: viewDocuments };
     const seq = ++renderSeq, quiet = quietNext;
     if (!quiet) pendingMount = null;
     const keep = { top: listPane.scrollTop, y: window.scrollY };
@@ -426,6 +426,7 @@ async function showNote(noteId, sectionId, query) {
       n.kind !== "note" ? h("span", { class: "badge" }, kindLabel(n.kind)) : null,
       h("span", { title: `Created ${n.created}` }, `Changed ${n.modified}`),
       n.url ? h("a", { href: n.url, target: "_blank", rel: "noopener noreferrer" }, "Open original ↗") : null,
+      n.kind === "ai_document" && /doc:([0-9a-f]{12})$/.test(noteId) ? h("a", { href: `#/documents?id=${noteId.match(/doc:([0-9a-f]{12})$/)[1]}` }, "Open the document ›") : null,
       n.tags.length ? h("span", null, `Tags: ${n.tags.join(", ")}`) : null),
     n.todo ? h("div", { class: "note-meta" }, h("span", { class: "badge " + (n.todo.done ? "" : "warn") }, n.todo.done ? "done" : "open"),
       n.todo.due ? h("span", null, `Due ${fmtDate(n.todo.due)}`) : null,
@@ -2849,7 +2850,7 @@ setInterval(updateReviewBadge, 60000);
 
 const LIVE_VIEWS = {  // what changed -> the pages that show it
   items: ["today", "focus", "metrics"], focus: ["focus"], notes: ["notes", "today", "focus", "todos"],
-  reviews: ["reviews", "focus"], ask: ["ask"], today: ["today", "metrics"], index: ["today", "todos", "browse", "people"],
+  reviews: ["reviews", "focus"], ask: ["ask"], today: ["today", "metrics"], documents: ["documents", "ask"], index: ["today", "todos", "browse", "people"],
 };
 const LIVE_BADGES = { focus: updateFocusBadge, reviews: updateReviewBadge };
 const LIVE_IDLE_MS = 15000;
@@ -3584,7 +3585,8 @@ function focusSettings(s, aiOn) {
 let askPoll = null;
 const TOOL_LABEL = { search_notes: "Searched", read_note: "Read", notes_on_date: "Listed the day", open_todos: "Checked to-dos",
   meeting_next_steps: "Checked meeting next steps", whats_next: "Checked Focus", action_notes: "Read your action notes", search_code: "Searched code",
-  read_code_file: "Read code", list_repos: "Listed repositories", list_people: "Listed people" };
+  read_code_file: "Read code", list_repos: "Listed repositories", list_people: "Listed people",
+  write_document: "Wrote a document", revise_document: "Revised a document", read_document: "Read a document", list_documents: "Listed documents" };
 const EXAMPLES = [
   "What did Dana say about next year's roadmap?",
   "What did Priya and I decide about the queue redesign, and why?",
@@ -3677,6 +3679,9 @@ function askTurn(a) {
     const answer = h("div", { class: "note-body md-preview ask-answer" }, ...renderMarkdown(a.answer, "", null));
     citeLinks(answer, a.sources);
     body.push(answer);
+    if ((a.documents || []).length) body.push(h("div", { class: "ask-docs" }, a.documents.map(d =>
+      h("a", { class: "doc-chip", href: `#/documents?id=${encodeURIComponent(d.id)}` }, "📄 ", h("b", null, d.title),
+        h("span", { class: "muted small" }, ` · ${d.action === "written" ? "new" : "revised"}, version ${d.version}`)))));
     const labels = Object.keys(a.sources).sort((x, y) => +x.slice(1) - +y.slice(1));
     if (labels.length) body.push(h("div", { class: "src-list ask-sources" }, h("b", null, "Sources"),
       labels.map(l => h("div", null, h("span", { class: "cite-n" }, l.slice(1)), " ", sourceAnchor(a.sources[l])))));
@@ -3689,6 +3694,7 @@ function sourceAnchor(src) {
   const label = src.type === "code" ? src.title : `${src.title || "(untitled)"}${src.heading ? " › " + src.heading : ""}${src.date ? " · " + fmtDate(src.date, false) : ""}`;
   if (src.note_id) return h("a", { href: "#", onclick: e => { e.preventDefault(); showNote(src.note_id, src.section_id || null, ""); } }, label);
   if (src.type === "code") return h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(src.repo, src.path, null, []); } }, label);
+  if (src.type === "document") return h("a", { href: `#/documents?id=${encodeURIComponent(src.doc_id)}` }, "📄 ", label);
   if (src.url) return h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, label);
   return h("span", null, label);
 }
@@ -3759,3 +3765,82 @@ window.addEventListener("hashchange", render);
 me().then(r => { DISPLAY = { ...DISPLAY, ...(r.display || {}) }; }).finally(render);
 status();
 setInterval(status, 60000);
+
+// ---------------------------------------------------------------- Documents: what Ask wrote (cleaned when saved)
+
+async function viewDocuments(params) {
+  if (params.get("id")) return viewDocument(params.get("id"), params.get("v"));
+  const root = h("div", { class: "list-inner docs-page" });
+  mount(root);
+  const q = params.get("q") || "";
+  const box = h("input", { type: "search", placeholder: "Search titles and summaries", value: q });
+  let timer;
+  box.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => go("documents", { q: box.value.trim() }, true), 350); });
+  const list = h("div", { class: "docs-list" });
+  root.replaceChildren(h("h2", { class: "page-h" }, "Documents"),
+    h("p", { class: "muted small" }, "Written by Ask when you ask for a document. Open one to read it, print it to PDF or download it."),
+    h("div", { class: "row" }, box), list);
+  loading(list);
+  let r;
+  try { r = await api(`${HUB}/documents`, { q, limit: 200 }); } catch (err) { return failed(list, err); }
+  if (!r.documents.length) return list.replaceChildren(h("div", { class: "empty" }, q ? "No documents match." : "No documents yet. Ask for one, e.g. “Write a one-page brief on …”.", " ", h("a", { href: "#/ask" }, "Open Ask ›")));
+  list.replaceChildren(h("div", { class: "muted small" }, plural(r.total, "document")), ...r.documents.map(d =>
+    h("a", { class: "doc-row", href: `#/documents?id=${d.id}` },
+      h("div", { class: "doc-row-head" }, h("span", { class: "doc-icon" }, "📄"), h("b", { class: "grow" }, d.title),
+        h("span", { class: "muted small" }, fmtDate(new Date(d.updated * 1000).toISOString().slice(0, 10), false))),
+      d.summary ? h("div", { class: "muted small doc-summary" }, d.summary) : null,
+      h("div", { class: "muted small" }, `Version ${d.version} · ${Math.max(1, Math.round(d.size / 1000))} KB`))));
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+}
+
+async function viewDocument(id, version) {
+  const root = h("div", { class: "list-inner docs-page" });
+  mount(root);
+  loading(root);
+  let d;
+  try { d = await api(`${HUB}/documents/${encodeURIComponent(id)}`, version ? { version } : null); } catch (err) { return failed(root, err); }
+  const old = d.shown_version !== d.version;
+  const dl = (fmt, label, extra = "") => h("a", { class: "btn small", href: `${API}${HUB}/documents/${d.id}/download/${fmt}?${old ? `version=${d.shown_version}&` : ""}${extra}`, download: "" }, label);
+  const csv = d.tables === 1 ? [dl("csv", "CSV")] : Array.from({ length: d.tables }, (_, i) => dl("csv", `CSV table ${i + 1}`, `table=${i + 1}`));
+  const rename = async () => {
+    const title = prompt("Title", d.title);
+    if (!title || title.trim() === d.title) return;
+    try { await send("PATCH", `${HUB}/documents/${d.id}`, { title: title.trim() }); refresh(); } catch (err) { alert(err.message); }
+  };
+  const remove = async () => {
+    if (!confirm(`Delete “${d.title}” and all its versions?`)) return;
+    try { await send("DELETE", `${HUB}/documents/${d.id}`); go("documents", {}); } catch (err) { alert(err.message); }
+  };
+  const restore = async () => {
+    if (!confirm(`Make version ${d.shown_version} the current version? (The current one stays in the history.)`)) return;
+    try { await send("POST", `${HUB}/documents/${d.id}/restore`, { version: d.shown_version }); go("documents", { id: d.id }); } catch (err) { alert(err.message); }
+  };
+  const versions = d.versions.length > 1 ? h("select", { title: "Versions", onchange: e => go("documents", { id: d.id, v: e.target.value === String(d.version) ? "" : e.target.value }) },
+    d.versions.map(v => h("option", { value: v.version, selected: v.version === d.shown_version },
+      `Version ${v.version}${v.version === d.version ? " (current)" : ""} · ${fmtDate(new Date(v.created * 1000).toISOString().slice(0, 10), false)}${v.note ? " · " + v.note : ""}`))) : null;
+  const sheet = h("article", { class: "doc-sheet note-body md-preview" }, h("h1", { class: "doc-title" }, d.title), ...renderMarkdown(d.body, "", null));
+  root.replaceChildren(
+    h("div", { class: "row doc-actions" }, h("a", { class: "btn small", href: "#/documents" }, "‹ Documents"), h("span", { class: "grow" }),
+      dl("md", "Markdown"), dl("txt", "Text"), ...csv,
+      h("button", { class: "btn small", type: "button", onclick: () => printDocument() }, "Print / PDF")),
+    h("div", { class: "row doc-actions" }, h("span", { class: "muted small grow" },
+      `Version ${d.shown_version}${old ? ` of ${d.version}` : ""} · changed ${fmtDate(new Date(d.updated * 1000).toISOString().slice(0, 10), false)}`,
+      d.ask_id ? [" · ", h("a", { href: `#/ask?id=${d.ask_id}` }, "the conversation that wrote it")] : null),
+      versions,
+      old ? h("button", { class: "btn small primary", type: "button", onclick: restore }, "Restore this version") : null,
+      h("button", { class: "btn small", type: "button", onclick: rename }, "Rename"),
+      h("button", { class: "btn small", type: "button", onclick: remove }, "Delete")),
+    d.summary ? h("div", { class: "doc-about muted small" }, h("b", null, "About: "), d.summary) : null,
+    old ? h("div", { class: "alert" }, `You're looking at version ${d.shown_version}. `, h("a", { href: `#/documents?id=${d.id}` }, "Show the current version")) : null,
+    sheet);
+}
+
+// Print only the document (the browser's Print can save it as a PDF)
+function printDocument() {
+  document.body.classList.add("print-doc");
+  const done = () => { document.body.classList.remove("print-doc"); window.removeEventListener("afterprint", done); };
+  window.addEventListener("afterprint", done);
+  window.print();
+  setTimeout(done, 1000);
+}

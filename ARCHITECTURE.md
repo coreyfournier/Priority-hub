@@ -114,6 +114,33 @@ sequenceDiagram
   page only when the event concerns it, and waits while you type, edit, select text or have touched the page in the
   last 15 s, or while it is hidden. A burst of events makes one refresh.
 
+## Documents
+
+Ask writes documents when asked for one (`notesearch/hub/documents.py`). Each person's documents are kept in hub.db
+with every version (up to 50), browsed on the Documents page, previewed, printed to PDF by the browser, and downloaded
+as Markdown, plain text or CSV.
+
+```mermaid
+flowchart LR
+    A[Ask agent] -->|write_document / revise_document| C[clean_markdown]
+    C --> D[(documents + document_versions<br/>hub.db, per person)]
+    D --> P[Documents page<br/>DOM-built preview, Print / PDF]
+    D --> X[Downloads<br/>.md .txt .csv as inert attachments]
+    D -->|title + summary only| S[Search snapshot<br/>kind ai_document]
+```
+
+- **Tools:** `write_document` (title, Markdown, a summary of what it is and why, from the conversation),
+  `revise_document` (whole text, find-and-replace edits that must match once, or text to add), `read_document`,
+  `list_documents`. A follow-up in the same conversation is told which documents it wrote, so it can revise them.
+- **Cleaning, on every save:** HTML tags and comments are removed outside code blocks (an unclosed tag is broken up),
+  images become links (an image loads by itself and its address could carry data out), links keep only http(s) and
+  mailto, control and text-direction characters go, and an unclosed code block is closed. The page renders documents
+  with the notes renderer, which builds elements from text and never inserts HTML.
+- **Downloads:** made from the cleaned text, sent with `Content-Disposition: attachment`, `nosniff` and
+  `Content-Security-Policy: default-src 'none'; sandbox`. CSV cells starting with `= + - @` get a leading `'` so a
+  spreadsheet doesn't run them as formulas.
+- **Search:** only the title and summary are published (as `ai_document`); a hit links to the document.
+
 ## Time metrics
 
 Where a person's days and weeks go (the My metrics page: one day and its week), estimated from what the hub already has
