@@ -114,6 +114,37 @@ sequenceDiagram
   page only when the event concerns it, and waits while you type, edit, select text or have touched the page in the
   last 15 s, or while it is hidden. A burst of events makes one refresh.
 
+## Time metrics
+
+Where a person's days and weeks go (the My metrics page: one day and its week), estimated from what the hub already has
+(`notesearch/hub/metrics.py`). Facts are stored, one row per occurrence in `activities`; minutes are worked out when a
+page asks, from the person's Settings › Time, so a changed estimate applies to past weeks too.
+
+```mermaid
+flowchart LR
+    I[items: calendar, recordings, chats, PRs with activity] --> G[Day.gather and the chat conversations]
+    G --> A[(activities: one row per meeting, conversation, PR sitting)]
+    S[Settings › Time: work hours, week start, which meetings count, estimates] --> M
+    A --> M[minutes, overlaps merged, work hours]
+    M --> T[My metrics page: the day and its week]
+```
+
+- **Meetings:** calendar events (with Today's recording matching) and recordings without one. A transcript's last cue
+  gives the real length; otherwise the calendar's times; otherwise `meeting_default_minutes`. Declined and cancelled
+  meetings never count. `meetings_count` `evidence` counts only meetings with a sign you were there: a recording,
+  notes in its section, something linked to it, or a chat of yours during it.
+- **Chats:** Today's conversations (split at `chat_gap_minutes`). All are counted; only ones you wrote in get time
+  (`chat_reply_minutes` per message of yours, at least `chat_min_minutes`).
+- **Pull requests:** the GitHub and Azure DevOps collectors record each PR's activity in `metadata.activity`
+  (`{at, who, me, what}`: opened, comment, vote, push, merged). Your events on one PR within `pr_gap_minutes` are a
+  sitting: a review on someone else's PR, an update on yours. PRs collected before this have no activity and are only
+  counted.
+- **No double counting:** the day's time is the union of its blocks (a meeting's window; each estimate placed from its
+  start). Chats and PRs during meetings are reported separately. Time outside work hours and the longest free stretch
+  within them come from the same blocks.
+- **Kept current:** a day's rows are rebuilt when a fingerprint changes (the person's items, the day's links and daily
+  note, the conversation and sitting gaps, the rules version `RULES`).
+
 ## Snapshots
 
 Tantivy readers need to create lock files, so they cannot open an index on a read-only mount. Writers therefore

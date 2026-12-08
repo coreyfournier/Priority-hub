@@ -62,7 +62,7 @@ def run(ctx) -> None:
                 latest = max(latest, parse_time(item["updated_at"]))
                 if keys is not None and _repo_key(item).lower() not in keys:
                     continue  # not chosen
-                _emit(ctx, api, headers, item, kind, int(s.get("max_comments", 20)), names)
+                _emit(ctx, api, headers, item, kind, int(s.get("max_comments", 20)), names, login)
     ctx.set_cursor("updated", latest)
     code.remember_chosen(ctx, keys)
     if s.get("index_code", True):
@@ -201,7 +201,50 @@ def _repo_key(it: dict) -> str:
     return "github:" + it["repository_url"].split("/repos/", 1)[-1]
 
 
-def _emit(ctx, api, headers, it: dict, kind: str, max_comments: int, name=lambda login: login) -> None:
+MAX_ACTIVITY = 300  # the latest events kept per pull request
+
+
+def _activity(api, headers, repo: str, number: int, it: dict, comments: list, login: str, name) -> list[dict]:
+    """A pull request's events with their times, for the time metrics: opened, comments (on the PR and on its code),
+    review votes, pushed commits, merged. me: whether you did it."""
+    events = []
+
+    def add(at, who_login, what):
+        if at:
+            events.append({"at": at, "who": name(who_login or ""), "me": bool(who_login) and who_login == login,
+                           "what": what})
+
+    add(it.get("created_at"), (it.get("user") or {}).get("login"), "opened")
+    for c in comments:
+        add(c.get("created_at"), (c.get("user") or {}).get("login"), "comment")
+    base = f"{api}/repos/{repo}/pulls/{number}"
+    for path, kind in (("reviews", "review"), ("comments", "comment"), ("commits", "push")):
+        try:
+            rows = http("GET", f"{base}/{path}", headers=headers, params={"per_page": "100"}, retries=1)
+        except CollectError:
+            continue  # this part of the activity isn't readable: the rest still counts
+        for r in rows if isinstance(rows, list) else []:
+            if kind == "review":
+                state = (r.get("state") or "").upper()
+                if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                    add(r.get("submitted_at"), (r.get("user") or {}).get("login"), "vote")
+                elif state == "COMMENTED" and (r.get("body") or "").strip():
+                    add(r.get("submitted_at"), (r.get("user") or {}).get("login"), "comment")
+            elif kind == "push":
+                c = r.get("commit") or {}
+                add((c.get("committer") or c.get("author") or {}).get("date"), (r.get("author") or {}).get("login"),
+                    "push")
+            else:
+                add(r.get("created_at"), (r.get("user") or {}).get("login"), "comment")
+    merged = (it.get("pull_request") or {}).get("merged_at")
+    if merged:
+        add(merged, "", "merged")
+    events.sort(key=lambda e: e["at"])
+    return events[-MAX_ACTIVITY:]
+
+
+def _emit(ctx, api, headers, it: dict, kind: str, max_comments: int, name=lambda login: login,
+          login: str = "") -> None:
     repo = it["repository_url"].split("/repos/", 1)[-1]  # owner/name
     number = it["number"]
     author = name((it.get("user") or {}).get("login", ""))
@@ -215,8 +258,10 @@ def _emit(ctx, api, headers, it: dict, kind: str, max_comments: int, name=lambda
              f"Opened by {author}" + (f" · Assigned to {', '.join(assignees)}" if assignees else ""),
              f"Labels: {', '.join(labels)}" if labels else "", "", it.get("body") or ""]
     people = {author, *assignees}
-    if it.get("comments") and max_comments > 0:
+    comments = []
+    if it.get("comments") and (max_comments > 0 or kind == "pr"):
         comments = http("GET", it["comments_url"], headers=headers, params={"per_page": "100"})
+    if comments and max_comments > 0:
         lines.append("\n## Comments")
         for c in comments[-max_comments:]:
             who = name((c.get("user") or {}).get("login", ""))
@@ -227,5 +272,8 @@ def _emit(ctx, api, headers, it: dict, kind: str, max_comments: int, name=lambda
         "title": f"{'PR' if kind == 'pr' else 'Issue'} {repo}#{number}: {it.get('title', '')}",
         "body": "\n".join(lines)[:100_000], "format": "markdown", "url": it["html_url"], "container": repo,
         "people": sorted(p for p in people if p), "occurred": it.get("updated_at") or it.get("created_at"),
-        "modified": it.get("updated_at"), "metadata": {"state": state, "labels": labels, "repo": f"github:{repo}"},
+        "modified": it.get("updated_at"),
+        "metadata": {"state": state, "labels": labels, "repo": f"github:{repo}",
+                     **({"activity": _activity(api, headers, repo, number, it, comments, login, name)}
+                        if kind == "pr" and login else {})},
     })

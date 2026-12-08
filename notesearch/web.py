@@ -250,6 +250,7 @@ HUB_ALLOWED = [
     ("GET", re.compile(r"me")),
     ("PATCH", re.compile(r"me")),
     ("GET", re.compile(r"day/\d{4}-\d\d-\d\d")),
+    ("GET", re.compile(r"metrics/(day|week)/\d{4}-\d\d-\d\d")),
     ("PUT", re.compile(r"day/\d{4}-\d\d-\d\d/(section|link)")),
     ("GET", re.compile(r"next-steps")),
     ("POST", re.compile(r"links")),

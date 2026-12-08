@@ -45,7 +45,7 @@ class FakePriorities:
 
 tmp = Path(tempfile.mkdtemp())
 db = HubDB(tmp / "hub.db")
-pub = Publisher(db, None, tmp / "pub"); pub.notes = NoteStore(tmp / "notes", ZoneInfo("America/Chicago"), on_change=pub.notes_changed)
+pub = Publisher(db, None, tmp / "pub"); pub.notes = NoteStore(tmp / "notes", ZoneInfo("Europe/London"), on_change=pub.notes_changed)
 ask = Ask(db, db.settings, F, "", F, "a" * 40, FakePriorities(), today=lambda: date(2026, 12, 5))
 c = TestClient(build_app(db, pub.notes, pub, "a" * 40, "i" * 40, ask=ask)); A = {"Authorization": "Bearer " + "a" * 40}
 def wait(i):

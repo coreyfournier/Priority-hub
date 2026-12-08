@@ -869,6 +869,21 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         except ValueError:
             return err("day must be YYYY-MM-DD")
 
+    async def metrics_get(request):
+        m = getattr(S(request), "metrics", None)
+        if m is None:
+            return err("time metrics are not configured", 503)
+        what, day = request.path_params["what"], request.path_params["day"]
+        if what not in ("day", "week"):
+            return err("metrics are by day or week", 404)
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            return err("day must be YYYY-MM-DD")
+        if what == "day":
+            return JSONResponse(await run_in_threadpool(m.day_summary, day) | {"settings": m.settings()})
+        return JSONResponse(await run_in_threadpool(m.week, day))
+
     async def day_section(request):
         if S(request).day is None:
             return err("the Day page is not configured", 503)
@@ -1030,6 +1045,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/me", me, methods=["GET"]),
         Route("/me", me_update, methods=["PATCH"]),
         Route("/day/{day}", day_get, methods=["GET"]),
+        Route("/metrics/{what:str}/{day}", metrics_get, methods=["GET"]),
         Route("/day/{day}/section", day_section, methods=["PUT"]),
         Route("/day/{day}/link", day_link, methods=["PUT"]),
         Route("/priorities/summary", prio_summary, methods=["POST"]),
@@ -1180,5 +1196,6 @@ class People:
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
         # background changes (a review finishing, new PR comments, new Focus items) reach this person's open pages
         reviews.on_change = priorities.on_change = lambda topic: self.events.publish(user, topic)
+        from .metrics import Metrics
         return SimpleNamespace(user=user, notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
-                               settings=settings)
+                               settings=settings, metrics=Metrics(db, day, tz, user=user))

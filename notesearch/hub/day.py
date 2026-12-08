@@ -20,6 +20,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 
@@ -126,7 +127,10 @@ class Day:
                                         "kind = 'chat' AND title LIKE ?", (self.user, f"% ({day})")).fetchall()
         return [dict(r) for r in rows]
 
-    def build(self, day: str) -> dict:
+    def gather(self, day: str) -> SimpleNamespace:
+        """The day's items sorted out: calendar events with their recordings matched, recordings without an event,
+        your own timed notes, and the other entries (emails, PRs ...); with the daily note and the links made by hand.
+        The Day page and the time metrics both start from this."""
         d = date.fromisoformat(day)
         start = datetime(d.year, d.month, d.day, tzinfo=self.tz)
         t0, t1 = start.timestamp(), (start + timedelta(days=1)).timestamp()
@@ -145,6 +149,7 @@ class Day:
                                "start": s.isoformat(), "end": e.isoformat(), "time": s.strftime("%H:%M"),
                                "all_day": bool(meta.get("all_day")), "location": meta.get("location") or "",
                                "join_url": meta.get("join_url") or "", "url": it["url"],
+                               "response": meta.get("my_response") or "",
                                "people": json.loads(it["people"] or "[]"), "recordings": []})
             elif it["kind"] in ("meeting", "transcript") and at.timestamp() >= t0:
                 recorded.append({"item_id": it["item_id"], "kind": it["kind"], "title": it["title"], "at": at,
@@ -208,6 +213,13 @@ class Day:
                                "start": g["at"].isoformat(), "end": g["at"].isoformat(), "time": rec["time"],
                                "item_id": rec["summary_id"] or rec["transcript_id"], "recordings": [rec], "people": [],
                                "location": "", "join_url": "", "url": rec["url"], "all_day": False})
+        return SimpleNamespace(d=d, t0=t0, t1=t1, owners=owners, entries=entries, events=events, own=own,
+                               links=links, daily=daily, sections=sections, keymap=keymap, holders=holders)
+
+    def build(self, day: str) -> dict:
+        g = self.gather(day)
+        d, t0, t1, owners, entries, events, own = g.d, g.t0, g.t1, g.owners, g.entries, g.events, g.own
+        links, daily, sections, keymap, holders = g.links, g.daily, g.sections, g.keymap, g.holders
 
         # chats: one entry per conversation, at its first message. A chat that goes quiet for chat_gap_minutes starts
         # a new conversation, so a chat busy in the morning and again tonight shows at both times.

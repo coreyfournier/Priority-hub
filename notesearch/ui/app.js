@@ -262,7 +262,7 @@ function render() {
   if (listKey !== lastListKey) {
     lastListKey = listKey;
     if (view !== "notes") window.onbeforeunload = null;
-    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk };
+    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk, metrics: viewMetrics, time: viewMetrics };
     const seq = ++renderSeq, quiet = quietNext;
     if (!quiet) pendingMount = null;
     const keep = { top: listPane.scrollTop, y: window.scrollY };
@@ -851,7 +851,7 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"], ["you", "You"]];
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
 const ADMIN_ONLY = new Set(["ai", "spend", "storage"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
@@ -866,6 +866,7 @@ async function viewAdmin() {
   if (section === "you") return root.replaceChildren(nav, await youCard());
   if (section === "sources") return root.replaceChildren(nav, await sourcesCard());
   if (section === "display") return root.replaceChildren(nav, displayCard());
+  if (section === "time") return root.replaceChildren(nav, await timeCard());
   if (section === "storage") return root.replaceChildren(nav, storageCard());
   if (section === "agents") return root.replaceChildren(nav, ...(await agentsCards()));
   let config, endpoints, cloud, status, models;
@@ -2847,8 +2848,8 @@ setInterval(updateReviewBadge, 60000);
 // quietly, in place. Never while you're typing, editing or have just touched the page: it waits until you've paused.
 
 const LIVE_VIEWS = {  // what changed -> the pages that show it
-  items: ["today", "focus"], focus: ["focus"], notes: ["notes", "today", "focus", "todos"],
-  reviews: ["reviews", "focus"], ask: ["ask"], today: ["today"], index: ["today", "todos", "browse", "people"],
+  items: ["today", "focus", "metrics"], focus: ["focus"], notes: ["notes", "today", "focus", "todos"],
+  reviews: ["reviews", "focus"], ask: ["ask"], today: ["today", "metrics"], index: ["today", "todos", "browse", "people"],
 };
 const LIVE_BADGES = { focus: updateFocusBadge, reviews: updateReviewBadge };
 const LIVE_IDLE_MS = 15000;
@@ -3308,6 +3309,128 @@ function dayRow(e, day, targets, linkedTo) {
     e.item_id && day && linkedTo ? h("button", { class: "btn small", type: "button", title: "Unlink from this meeting",
       onclick: ev => { ev.stopPropagation(); linkItem(day, e.item_id, ""); } }, "Unlink") : null,
     e.item_id && day && !linkedTo && (targets || []).length ? linkPicker(day, e.item_id, targets, null, { label: "Link…" }) : null);
+}
+
+// ---------------------------------------------------------------- Time: where the day and week went (estimates)
+
+const TIME_KINDS = { meeting: "Meetings", chat: "Chats", pr: "PRs" };
+function fmtMin(m) {
+  m = Math.round(m || 0);
+  if (m < 60) return `${m} m`;
+  return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} m` : ""}`;
+}
+const toMin = hm => Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5));
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
+
+// The day as a bar: work hours shaded, each block where it happened (meetings, chats, PR sittings)
+function timeBar(s) {
+  const blocks = s.blocks || [];
+  const w0 = toMin(s.work.start), w1 = toMin(s.work.end);
+  const lo = Math.min(w0, ...blocks.map(b => toMin(b.start))), hi = Math.max(w1, ...blocks.map(b => toMin(b.end)));
+  const span = Math.max(60, hi - lo), pos = m => `${((m - lo) / span) * 100}%`;
+  return h("div", { class: "time-bar", title: `Work hours ${clock(s.work.start)}–${clock(s.work.end)}` },
+    s.workday ? h("div", { class: "time-work", style: `left:${pos(w0)};width:${((w1 - w0) / span) * 100}%` }) : null,
+    blocks.map(b => h("div", { class: `time-block ${b.kind}`, style: `left:${pos(toMin(b.start))};width:max(3px,${(Math.max(1, toMin(b.end) - toMin(b.start)) / span) * 100}%)`,
+      title: `${clock(b.start)}–${clock(b.end)} · ${b.title} · ${fmtMin(b.minutes)} (${b.basis})` })),
+    h("span", { class: "time-tick l" }, clock(`${String(Math.floor(lo / 60)).padStart(2, "0")}:${String(lo % 60).padStart(2, "0")}`)),
+    h("span", { class: "time-tick r" }, clock(`${String(Math.floor(hi / 60) % 24).padStart(2, "0")}:${String(hi % 60).padStart(2, "0")}`)));
+}
+
+function timeFacts(s) {
+  const m = s.minutes, c = s.counts;
+  const bits = [
+    [`meeting`, `Meetings ${fmtMin(m.meetings)}`, plural(c.meetings, "meeting")],
+    [`chat`, `Chats ${fmtMin(m.chats)}`, `${c.conversations_yours} of ${plural(c.conversations, "conversation")}, ${plural(c.replies, "reply", "replies")}`],
+    [`pr`, `PRs ${fmtMin(m.prs)}`, [c.prs_reviewed && `${c.prs_reviewed} reviewed`, c.prs_opened && `${c.prs_opened} opened`,
+      c.pushes && plural(c.pushes, "push", "pushes"), c.prs_merged && `${c.prs_merged} merged`, c.pr_comments && plural(c.pr_comments, "comment"),
+      c.prs_without_activity && `${c.prs_without_activity} without activity`].filter(Boolean).join(", ") || "none"],
+  ];
+  const extra = [m.longest_free != null && `Longest free stretch ${fmtMin(m.longest_free)}`,
+    m.outside_hours && `Outside work hours ${fmtMin(m.outside_hours)}`,
+    m.during_meetings && `Chats and PRs during meetings ${fmtMin(m.during_meetings)}`].filter(Boolean);
+  return [h("div", { class: "time-facts" }, bits.map(([k, label, detail]) =>
+    h("span", { class: "time-fact" }, h("i", { class: `time-dot ${k}` }), h("b", null, label), h("span", { class: "muted small" }, ` · ${detail}`)))),
+    extra.length ? h("div", { class: "muted small" }, extra.join(" · ")) : null];
+}
+
+// My metrics: one day (its bar and counts) and the week around it, all estimates
+async function viewMetrics(params) {
+  const root = h("div", { class: "list-inner time-page" });
+  mount(root);
+  loading(root);
+  const pick = /^\d{4}-\d\d-\d\d$/.test(params.get("d") || "") ? params.get("d") : isoDayOf(new Date());
+  let w, s;
+  try { [w, s] = await Promise.all([api(`${HUB}/metrics/week/${pick}`), api(`${HUB}/metrics/day/${pick}`)]); } catch (err) { return failed(root, err); }
+  const shift = n => { const d = new Date(w.start + "T12:00:00"); d.setDate(d.getDate() + n); return isoDayOf(d); };
+  const thisWeek = w.start <= isoDayOf(new Date()) && isoDayOf(new Date()) <= w.end;
+  const nav = h("div", { class: "row day-nav" },
+    h("button", { class: "btn small", type: "button", title: "Previous week", onclick: () => go("metrics", { d: shift(-7) }) }, "‹"),
+    h("h2", { class: "page-h grow" }, thisWeek ? "This week" : "Week", h("span", { class: "muted day-date" }, ` ${fmtDate(w.start, false)} – ${fmtDate(w.end, true)}`)),
+    thisWeek ? null : h("button", { class: "btn small", type: "button", onclick: () => go("metrics", {}) }, "This week"),
+    h("button", { class: "btn small", type: "button", title: "Next week", onclick: () => go("metrics", { d: shift(7) }) }, "›"));
+  const m = w.minutes, c = w.counts;
+  const tiles = h("div", { class: "time-tiles" }, [["Total", m.total, ""], ["Meetings", m.meetings, "meeting"], ["Chats", m.chats, "chat"], ["PRs", m.prs, "pr"]]
+    .map(([label, v, k]) => h("div", { class: "time-tile" }, h("div", { class: "muted small" }, k ? h("i", { class: `time-dot ${k}` }) : null, label), h("div", { class: "time-big" }, fmtMin(v)))));
+  const most = Math.max(60, ...w.days.filter(d => !d.future).map(d => d.minutes.total));
+  const days = h("div", { class: "time-days" }, w.days.map(d => {
+    const label = new Date(d.day + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
+    if (d.future) return h("div", { class: "time-day future" }, h("span", { class: "time-day-label" }, label), h("span", { class: "muted small" }, "—"));
+    const seg = (k, v) => v ? h("div", { class: `time-seg ${k}`, style: `width:${(v / most) * 100}%`, title: `${TIME_KINDS[k]} ${fmtMin(v)}` }) : null;
+    return h("a", { class: "time-day" + (d.day === pick ? " picked" : ""), href: `#/metrics?d=${d.day}`, title: "Show this day" },
+      h("span", { class: "time-day-label" + (d.workday ? "" : " muted") }, label),
+      h("span", { class: "time-stack" }, seg("meeting", d.minutes.meetings), seg("chat", d.minutes.chats), seg("pr", d.minutes.prs)),
+      h("span", { class: "time-day-total small" }, fmtMin(d.minutes.total)));
+  }));
+  const facts = h("ul", { class: "time-list" },
+    h("li", null, `${plural(c.meetings || 0, "meeting")}`),
+    h("li", null, `${c.conversations_yours || 0} of ${plural(c.conversations || 0, "chat conversation")} with you in them, ${plural(c.replies || 0, "reply", "replies")} (${plural(c.messages || 0, "message")} in all)`),
+    h("li", null, `${plural(c.prs_reviewed || 0, "PR")} reviewed, ${plural(c.pr_comments || 0, "comment")}, ${plural(c.pr_votes || 0, "vote")}; ${plural(c.prs_opened || 0, "PR")} opened, ${plural(c.pushes || 0, "push", "pushes")}, ${c.prs_merged || 0} merged`),
+    m.outside_hours ? h("li", null, `Outside work hours: ${fmtMin(m.outside_hours)}`) : null,
+    m.during_meetings ? h("li", null, `Chats and PRs during meetings: ${fmtMin(m.during_meetings)} (counted once)`) : null,
+    c.prs_without_activity ? h("li", { class: "muted" }, `${plural(c.prs_without_activity, "PR")} changed without recorded activity (counted, no time): update the collector to record PR activity`) : null);
+  const top = w.top.length ? h("section", { class: "day-card" }, h("div", { class: "day-card-head" }, h("b", null, "Where the time went")),
+    h("ul", { class: "time-top" }, w.top.map(t => h("li", null, h("i", { class: `time-dot ${t.kind}` }), h("span", { class: "grow" }, t.title), h("span", { class: "muted small" }, fmtMin(t.minutes)))))) : null;
+  const isToday = pick === isoDayOf(new Date());
+  const dayCard = h("section", { class: "day-card time-card" },
+    h("div", { class: "day-card-head" }, h("b", null, isToday ? "Today" : fmtDate(pick, true)),
+      h("span", { class: "grow muted small" }, ` ${fmtMin(s.minutes.total)} · estimated`),
+      h("a", { class: "small", href: `#/today?d=${pick}` }, "Open the day ›")),
+    timeBar(s), ...timeFacts(s));
+  root.replaceChildren(nav, dayCard, h("h3", { class: "time-sub" }, "The week"), tiles, days, h("section", { class: "day-card" }, facts), top,
+    h("p", { class: "muted small" }, "Estimates: meetings by the calendar or the recording's length; chats and PRs from what you wrote, voted and pushed. ",
+      h("a", { href: "#/admin?section=time" }, "Change the estimates and work hours"), "."));
+}
+
+// Settings › Time: work hours, week start, which meetings count, and the minutes each thing is estimated at
+async function timeCard() {
+  let s;
+  try { s = (await api(`${HUB}/metrics/day/${isoDayOf(new Date())}`)).settings; } catch (err) { return card("Time", err.message); }
+  const note = h("span", { class: "save-note" });
+  const DAYS = [[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [7, "Sun"]];
+  const dayBoxes = DAYS.map(([n, label]) => h("label", { class: "inline" }, h("input", { type: "checkbox", value: n, checked: s.work_days.includes(n) }), " " + label));
+  const start = h("input", { type: "time", value: s.work_start }), end = h("input", { type: "time", value: s.work_end });
+  const week = h("select", null, [["monday", "Monday"], ["sunday", "Sunday"]].map(([v, l]) => h("option", { value: v, selected: s.week_start === v }, l)));
+  const meetings = h("select", null, [["all", "Every meeting not cancelled or declined"], ["evidence", "Only meetings with a sign I was there (a recording, notes, something linked, or my chat during it)"]]
+    .map(([v, l]) => h("option", { value: v, selected: s.meetings_count === v }, l)));
+  const NUMS = [["meeting_default_minutes", "A recorded meeting with no transcript or calendar times"], ["chat_reply_minutes", "Each chat message of yours"],
+    ["chat_min_minutes", "At least, for a conversation you wrote in"], ["pr_review_minutes", "Reviewing someone's PR (each sitting)"],
+    ["pr_comment_minutes", "Each PR comment you write"], ["pr_vote_minutes", "Each PR vote (approve, wait, reject)"],
+    ["pr_open_minutes", "Opening a PR of yours"], ["pr_push_minutes", "Each push to a PR of yours"],
+    ["pr_gap_minutes", "Your PR activity this far apart is separate sittings"]];
+  const nums = Object.fromEntries(NUMS.map(([k]) => [k, h("input", { type: "number", min: 0, max: 1440, step: 1, value: s[k], style: "width:6em" })]));
+  return card("Time", "Where your days and weeks go, on Today and the Time page. Every figure is an estimate: meetings by the calendar or the recording's real length; chats and PRs only count time for what you wrote, voted or pushed (everything is still counted). Changing these changes past weeks too.",
+    h("div", { class: "row" }, h("span", { class: "muted small" }, "Work days:"), ...dayBoxes),
+    h("div", { class: "row" }, h("label", null, "Work hours from", start), h("label", null, "to", end), h("label", null, "Week starts on", week)),
+    h("div", { class: "row" }, h("label", { class: "grow" }, "Which meetings count", meetings)),
+    h("p", { class: "sub" }, "Minutes for each:"),
+    h("div", { class: "time-settings" }, NUMS.map(([k, label]) => h("label", null, h("span", null, label), nums[k]))),
+    h("div", { class: "row" }, h("button", { class: "btn primary small", type: "button", onclick: async () => {
+      const metrics = { work_days: dayBoxes.map(l => l.querySelector("input")).filter(i => i.checked).map(i => Number(i.value)),
+        work_start: start.value, work_end: end.value, week_start: week.value, meetings_count: meetings.value,
+        ...Object.fromEntries(NUMS.map(([k]) => [k, Number(nums[k].value)])) };
+      try { await send("PATCH", `${HUB}/admin/settings`, { metrics }); flash(note, "Saved"); }
+      catch (err) { flash(note, err.message, false); }
+    } }, "Save"), note));
 }
 
 // ---------------------------------------------------------------- Focus action notes: what you did about an item

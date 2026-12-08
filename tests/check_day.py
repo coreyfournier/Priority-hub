@@ -16,7 +16,7 @@ from notesearch.hub.priority import Priorities
 from notesearch.hub.store import HubDB, clean_item
 from notesearch import web
 
-TZ = ZoneInfo("America/Chicago")
+TZ = ZoneInfo("Europe/London")
 D = date(2026, 12, 7)
 DAY = D.isoformat()
 at = lambda hh, mm: datetime(D.year, D.month, D.day, hh, mm, tzinfo=TZ)

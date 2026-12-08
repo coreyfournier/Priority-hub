@@ -20,7 +20,7 @@ srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake); threading.Thread(target=srv.s
 F = f"http://127.0.0.1:{srv.server_port}"
 tmp = Path(tempfile.mkdtemp())
 db = HubDB(tmp / "hub.db")
-pub = Publisher(db, None, tmp / "pub"); pub.notes = NoteStore(tmp / "notes", ZoneInfo("America/Chicago"), on_change=pub.notes_changed)
+pub = Publisher(db, None, tmp / "pub"); pub.notes = NoteStore(tmp / "notes", ZoneInfo("Europe/London"), on_change=pub.notes_changed)
 pr = Priorities(db, db.settings, F, "", F, "a" * 40, ["Jordan Lee", "Jordan"], today=lambda: date(2026, 12, 5))
 c = TestClient(build_app(db, pub.notes, pub, "a" * 40, "i" * 40, priorities=pr))
 A = {"Authorization": "Bearer " + "a" * 40}

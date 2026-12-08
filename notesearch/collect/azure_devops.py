@@ -134,6 +134,47 @@ def _work_items(ctx, org, headers, since) -> None:
             })
 
 
+MAX_ACTIVITY = 300  # the latest events kept per pull request
+
+
+def _activity(org, headers, project: str, pr: dict, my_id: str) -> list[dict]:
+    """A pull request's events with their times, for the time metrics: opened, comments, votes, pushes, completed.
+    Azure DevOps keeps votes and pushes as system threads (CodeReviewThreadType VoteUpdate / RefUpdate).
+    me: whether you did it."""
+    events = []
+
+    def add(at, who: dict, what):
+        if at:
+            who = who if isinstance(who, dict) else {}
+            events.append({"at": at, "who": who.get("displayName", ""), "me": bool(my_id) and who.get("id") == my_id,
+                           "what": what})
+
+    add(pr.get("creationDate"), pr.get("createdBy"), "opened")
+    repo_id = (pr.get("repository") or {}).get("id")
+    if repo_id:
+        url = (f"{org}/{urllib.parse.quote(project)}/_apis/git/repositories/{repo_id}/pullRequests/"
+               f"{pr['pullRequestId']}/threads")
+        try:
+            threads = http("GET", url, headers=headers, params={"api-version": API_VERSION}, retries=1).get("value", [])
+        except CollectError:
+            threads = []  # the activity isn't readable: opened and completed still count
+        for th in threads:
+            kind = ((th.get("properties") or {}).get("CodeReviewThreadType") or {}).get("$value", "")
+            for c in th.get("comments") or []:
+                if c.get("isDeleted"):
+                    continue
+                if c.get("commentType") == "text":
+                    add(c.get("publishedDate"), c.get("author"), "comment")
+                elif kind == "VoteUpdate":
+                    add(c.get("publishedDate"), c.get("author"), "vote")
+                elif kind == "RefUpdate":
+                    add(c.get("publishedDate"), c.get("author"), "push")
+    if pr.get("status") == "completed" and pr.get("closedDate"):
+        add(pr["closedDate"], pr.get("closedBy") or {}, "merged")
+    events.sort(key=lambda e: e["at"])
+    return events[-MAX_ACTIVITY:]
+
+
 def _pull_requests(ctx, org, headers, since, my_id, keys=None) -> None:
     projects = ctx.settings.get("projects") or [
         p["name"] for p in http("GET", f"{org}/_apis/projects", headers=headers,
@@ -148,7 +189,8 @@ def _pull_requests(ctx, org, headers, since, my_id, keys=None) -> None:
             for pr in r.get("value", []):
                 pid = pr["pullRequestId"]
                 when = pr.get("closedDate") or pr.get("creationDate")
-                if pid in seen or not when or parse_time(when) < since:
+                # an open PR is read every run: comments and votes don't change its dates
+                if pid in seen or not when or (pr.get("status") != "active" and parse_time(when) < since):
                     continue
                 seen.add(pid)
                 repo = (pr.get("repository") or {}).get("name", "")
@@ -158,6 +200,9 @@ def _pull_requests(ctx, org, headers, since, my_id, keys=None) -> None:
                 creator = _who(pr.get("createdBy"))
                 src = (pr.get("sourceRefName") or "").replace("refs/heads/", "")
                 dst = (pr.get("targetRefName") or "").replace("refs/heads/", "")
+                activity = _activity(org, headers, project, pr, my_id)
+                if activity:  # placed at its latest activity (Today, and what changed recently)
+                    when = max(when, activity[-1]["at"], key=lambda v: parse_time(v))
                 body = (f"{pr.get('status', '')} · {repo} · {src} -> {dst}\nBy {creator}\n"
                         f"Reviewers: {', '.join(reviewers) or 'none'}\n\n{pr.get('description') or ''}")
                 ctx.emit({
@@ -166,5 +211,6 @@ def _pull_requests(ctx, org, headers, since, my_id, keys=None) -> None:
                     "url": f"{org}/{urllib.parse.quote(project)}/_git/{urllib.parse.quote(repo)}/pullrequest/{pid}",
                     "container": f"{project}/{repo}", "people": [p for p in [creator, *reviewers] if p],
                     "occurred": when,
-                    "metadata": {"status": pr.get("status"), "repo": f"ado:{_org_name(org)}/{project}/{repo}"},
+                    "metadata": {"status": pr.get("status"), "repo": f"ado:{_org_name(org)}/{project}/{repo}",
+                                 "activity": activity},
                 })

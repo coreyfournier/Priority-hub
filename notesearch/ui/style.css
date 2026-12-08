@@ -704,3 +704,34 @@ details.repo summary > * { min-width: 0; }
 /* a setting shared by everyone (only an admin changes it) */
 .shared-tag { display: inline-block; font-size: 0.72em; font-weight: 600; letter-spacing: 0.02em; padding: 0 0.45em;
   border-radius: 0.6em; border: 1px solid var(--line, #ccd); color: var(--muted, #667); vertical-align: 0.1em; cursor: help; }
+
+/* Time: where the day and week went (estimates) */
+.time-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: baseline; }
+.time-dot.meeting, .time-block.meeting, .time-seg.meeting { background: var(--accent); }
+.time-dot.chat, .time-block.chat, .time-seg.chat { background: var(--ok); }
+.time-dot.pr, .time-block.pr, .time-seg.pr { background: var(--warn); }
+.time-bar { position: relative; height: 16px; background: var(--chip); border-radius: 4px; margin: 8px 0 18px; }
+.time-work { position: absolute; top: 0; bottom: 0; background: var(--accent-soft); border-radius: 4px; }
+.time-block { position: absolute; top: 3px; bottom: 3px; border-radius: 3px; opacity: .85; }
+.time-tick { position: absolute; top: 18px; font-size: 11px; color: var(--faint); }
+.time-tick.l { left: 0; } .time-tick.r { right: 0; }
+.time-facts { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 4px; }
+.time-fact b { font-weight: 600; }
+.time-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin: 10px 0; }
+.time-tile { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
+.time-big { font-size: 22px; font-weight: 600; }
+.time-days { display: flex; flex-direction: column; gap: 6px; margin: 12px 0; }
+.time-day { display: grid; grid-template-columns: 70px 1fr 70px; align-items: center; gap: 10px; color: inherit; text-decoration: none; }
+.time-day:hover .time-day-label { color: var(--accent); }
+.time-stack { display: flex; height: 14px; background: var(--chip); border-radius: 4px; overflow: hidden; }
+.time-seg { height: 100%; }
+.time-day-total { text-align: right; }
+.time-list { margin: 0; padding-left: 18px; line-height: 1.7; }
+.time-top { list-style: none; margin: 4px 0 0; padding: 0; }
+.time-top li { display: flex; align-items: center; gap: 6px; padding: 3px 0; border-bottom: 1px solid var(--line); }
+.time-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 6px 18px; }
+.admin .time-settings label, .time-settings label { flex-direction: row; justify-content: space-between; align-items: center; gap: 10px;
+  font-size: 13px; color: var(--text); text-align: left; flex: initial; }
+.time-day.picked { background: var(--hover, rgba(127,127,127,.12)); border-radius: 6px; }
+.time-day.picked .time-day-label { font-weight: 600; }
+.time-sub { margin: 18px 0 8px; font-size: 1rem; }
