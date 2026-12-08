@@ -48,12 +48,20 @@ ok(sensitivity.excerpt("Sprint plan", "We ship the search page on Friday.") == "
 long = "x " * 400 + "We may need a layoff in the platform team. " + "y " * 400
 ex = sensitivity.excerpt("Planning", long)
 ok("layoff" in ex and len(ex) < 800 and ex.startswith("…"), "only the passage around the word is read")
+candid = ("Two senior engineers are not pulling their weight. People have complained to their manager, and one low "
+          "performer has been reported several times while the high performers work overtime.")
+ok(len(sensitivity.excerpt("Notes", candid)) > len(candid) * 0.8, "candid notes about people's work are read")
+for plain in ("Our high-performance cache is ready", "Tacos at noon?", "The export performs well"):
+    ok(sensitivity.excerpt("Notes", plain) == "", f"no sensitive words in {plain!r}")
 ok(sensitivity.excerpt("Performance review prep", "Notes for Thursday.") == "Notes for Thursday.",
    "words in the title alone: the start of the text is read")
 for answer, want in [("OK", (False, "", "")), ("ok - nothing here", (False, "", "")),
                      ("SENSITIVE hr: a performance plan for a team member", (True, "hr", "a performance plan for a team member")),
                      ("SENSITIVE layoff: planned job cuts", (True, "layoffs", "planned job cuts")),
                      ("Sensitive: unclear", (True, "unsure", "unclear")),
+                     ("SENSITIVE: Criticism of leadership and employee performance issues.",
+                      (True, "hr", "Criticism of leadership and employee performance issues.")),
+                     ("SENSITIVE: planned job cuts in the platform team", (True, "layoffs", "planned job cuts in the platform team")),
                      ("I think this might be about pay", (True, "unsure", "the check gave no clear answer")),
                      ("", (True, "unsure", "the check gave no clear answer"))]:
     ok(sensitivity.verdict(answer) == want, f"the answer {answer!r} reads as {want}")

@@ -14,13 +14,17 @@ The enricher and the indexer both use excerpt(), so a verdict is used only for t
 import hashlib
 import re
 
-WORDS_VERSION = "1"  # change when WORDS changes: the indexer scans every document again
+WORDS_VERSION = "2"  # change when WORDS changes: the indexer scans every document again
 WORDS = re.compile(r"\b(?:" + "|".join([
     # people and HR
     r"hr", r"human resources", r"employee relations", r"people (?:team|partner)", r"hrbp",
     r"pip", r"performance (?:improvement plan|plan|review|issues?|concerns?|problems?|management)",
-    r"underperform\w*", r"under-perform\w*", r"disciplin\w*", r"written warning", r"final warning", r"misconduct",
-    r"complaints?", r"grievances?", r"harass\w*", r"discriminat\w*", r"retaliat\w*", r"hostile",
+    r"disciplin\w*", r"written warning", r"final warning", r"misconduct",
+    r"complain\w*", r"grievances?", r"(?:low|poor|weak|high|top|strong)[- ]?performers?", r"under-?perform\w*",
+    r"perform(?:ance|ing) (?:poorly|badly|issues?|problems?)", r"not pulling (?:their|his|her) (?:own )?weight",
+    r"skat(?:e|es|ing) by", r"slack(?:er|ers|ing)", r"lazy", r"incompeten\w*", r"toxic", r"attitude problem",
+    r"behaviou?r(?:al)? (?:issues?|problems?)", r"reported (?:him|her|them )?to (?:hr|my manager|their manager|his manager|her manager)",
+    r"(?:has|have|had) been reported", r"manag(?:e|ed|ing) (?:him|her|them) out", r"coaching plan", r"harass\w*", r"discriminat\w*", r"retaliat\w*", r"hostile",
     r"investigat\w*", r"whistle-?blow\w*", r"terminat\w*", r"let (?:him|her|them) go", r"letting (?:him|her|them) go",
     r"(?:was|got|be|being) fired", r"dismiss(?:al|ed)", r"resign\w*", r"notice period", r"exit interview",
     r"counter-?offers?", r"background check", r"demot\w*",
@@ -81,7 +85,7 @@ Passages:
 {excerpt}
 
 Are these passages about any of these?
-- hr: a named or identifiable person's performance problems, discipline, a performance plan, a complaint, a report to HR, an investigation of a person, someone being fired or resigning
+- hr: a named or identifiable person's performance problems or criticism of their work or leadership, discipline, a performance plan, a complaint, a report to HR, an investigation of a person, someone being fired or resigning
 - layoffs: planned or possible layoffs, job cuts, or a reorganisation that affects people's jobs
 - pay: a person's salary, raise, bonus, equity or promotion decision
 - health: someone's health, medical leave, pregnancy or a family or personal situation
@@ -93,6 +97,15 @@ Answer with exactly one line: OK if none apply, or SENSITIVE <category>: <a few 
 _VERDICT = re.compile(r"\bSENSITIVE\b\W*(hr|layoffs?|pay|health|legal)?\s*[:\-–]?\s*(.*)", re.I)
 
 
+# the category, when the model gave only a reason ("SENSITIVE: criticism of employee performance")
+_GUESS = [("layoffs", re.compile(r"layoff|lay off|job cut|redundan|reorg|restructur|severance|reduction in force", re.I)),
+          ("pay", re.compile(r"salar|pay\b|bonus|compensation|equity|promotion|raise", re.I)),
+          ("health", re.compile(r"health|medical|illness|pregnan|leave|family|personal situation|bereave", re.I)),
+          ("legal", re.compile(r"legal|lawsuit|litigation|attorney|settlement|immigration|visa", re.I)),
+          ("hr", re.compile(r"perform|employee|staff|personnel|\bhr\b|complain|discipl|leadership|manag|team member|"
+                            r"conduct|harass|investigat|fired|terminat|resign|criticis", re.I))]
+
+
 def verdict(answer: str) -> tuple[bool, str, str]:
     """The model's one line -> (sensitive, category, reason). An answer that is neither counts as sensitive."""
     line = next((l.strip() for l in (answer or "").splitlines() if l.strip()), "")
@@ -100,7 +113,10 @@ def verdict(answer: str) -> tuple[bool, str, str]:
     if m:
         cat = (m.group(1) or "").lower()
         cat = "layoffs" if cat.startswith("layoff") else cat
-        return True, cat if cat in CATEGORIES else "unsure", " ".join(m.group(2).split())[:160]
+        reason = " ".join(m.group(2).split())[:160]
+        if cat not in CATEGORIES:
+            cat = next((c for c, pat in _GUESS if pat.search(reason)), "unsure")
+        return True, cat, reason
     if re.match(r"^\W*OK\b", line, re.I) or re.match(r"^\W*(no|none|not sensitive)\b", line, re.I):
         return False, "", ""
     return True, "unsure", "the check gave no clear answer"
