@@ -178,17 +178,20 @@ flowchart LR
     D["document"] --> W{"sensitive words?<br/>(notesearch/sensitivity.py)"}
     W -- no --> C["not blurred"]
     W -- yes --> M["enricher step sensitivity:<br/>small model reads the passages around them"]
-    M -- "OK" --> C
-    M -- "SENSITIVE category" --> B["blurred"]
+    M -- "work" --> C
+    M -- "hr, layoffs, pay, health, legal" --> B["blurred"]
     W -- "yes, not read yet" --> B
     Y["your mark (hub)"] -. "wins either way" .-> B
     Y -.-> C
 ```
 
-- **Words first:** a document without any of the words (HR, PIP, layoff, severance, salary, medical leave,
-  lawsuit, …) is never checked. With them, the model reads only the passages around the words (at most 3,500
-  characters) and answers in one line: `OK`, or `SENSITIVE <hr|layoffs|pay|health|legal>: why`. An answer that is
-  neither counts as sensitive.
+- **Words first:** a document without any of the words (HR, PIP, layoff, severance, salary, medical leave, lawsuit,
+  complained, low performer, …) is never checked, and neither are pull requests, work items or Claude artifacts
+  (their words are about systems; your own marks still count on them). With the words, the model reads only the
+  passages around them (at most 3,500 characters) and sorts them into one label: `hr`, `layoffs`, `pay`, `health`,
+  `legal` or `work`. A 3B model does this far better than a yes/no "is it sensitive?", which on made-up examples
+  either flagged almost every alert and design review or let real HR notes through. Any label but `work` is
+  sensitive; an answer that is no label counts as sensitive too.
 - **Until it's read, it's blurred:** the indexer scans each changed document for the words (`sensitivity_scan`, with
   a fingerprint of the passages) and counts it sensitive ("not checked yet") until the model's verdict is for those
   same passages. A failed check is retried and stays blurred meanwhile. With the step turned off, only marks count.

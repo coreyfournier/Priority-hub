@@ -408,7 +408,10 @@ class Sensitivity(Enricher):
 
     def inputs(self, db, settings, blobs):
         out = []
-        for r in db.execute("SELECT doc_id, title, text FROM documents WHERE encrypted = 0 ORDER BY modified DESC"):
+        for r in db.execute("SELECT doc_id, title, text, category, notebook FROM documents WHERE encrypted = 0 "
+                            "ORDER BY modified DESC"):
+            if not sensitivity.checked(r["category"], r["notebook"]):
+                continue
             ex = sensitivity.excerpt(r["title"], r["text"])
             if ex:
                 fp = sensitivity.fingerprint(r["title"], ex)

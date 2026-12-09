@@ -55,7 +55,10 @@ for plain in ("Our high-performance cache is ready", "Tacos at noon?", "The expo
     ok(sensitivity.excerpt("Notes", plain) == "", f"no sensitive words in {plain!r}")
 ok(sensitivity.excerpt("Performance review prep", "Notes for Thursday.") == "Notes for Thursday.",
    "words in the title alone: the start of the text is read")
-for answer, want in [("OK", (False, "", "")), ("ok - nothing here", (False, "", "")),
+for answer, want in [("hr", (True, "hr", "")), ("Health.", (True, "health", "")), ("layoffs", (True, "layoffs", "")),
+                     ("work", (False, "", "")), ("Work: a server alert", (False, "", "")),
+                     ("The label is hr", (True, "unsure", "the check gave no clear answer")),
+                     ("OK", (False, "", "")), ("ok - nothing here", (False, "", "")),
                      ("SENSITIVE hr: a performance plan for a team member", (True, "hr", "a performance plan for a team member")),
                      ("SENSITIVE layoff: planned job cuts", (True, "layoffs", "planned job cuts")),
                      ("Sensitive: unclear", (True, "unsure", "unclear")),
@@ -79,6 +82,10 @@ items = {
     "alert": {"id": "c2", "kind": "chat", "title": "Ops channel",
               "body": "Alert 'Disk space' was fired. We will terminate the instance and investigate.", "occurred": 1796100000},
     "plain": {"id": "c3", "kind": "chat", "title": "Lunch", "body": "Tacos at noon?", "occurred": 1796100000},
+    "pr": {"id": "p1", "kind": "pull_request", "title": "Retry terminated workers",
+           "body": "Fixes the complaint about terminated workers; investigate the slow query next.", "occurred": 1796100000},
+    "artifact": {"id": "a1", "kind": "document", "title": "Team dashboard", "container": "Claude artifact",
+                 "body": "Salary bands and bonus targets for the dashboard demo", "occurred": 1796100000},
 }
 for it in items.values():
     db.upsert("teams-agent", [clean_item(it)])
@@ -141,7 +148,8 @@ def run_check(keys=None):
 
 
 inputs, results, model = run_check()
-ok({i.key for i in inputs} == {ids["layoff"], ids["alert"], theirs}, "only documents with sensitive words are checked")
+ok({i.key for i in inputs} == {ids["layoff"], ids["alert"], theirs},
+   "only documents with sensitive words are checked, and never pull requests, work items or Claude artifacts")
 ok(all("Tacos" not in p for p in model.prompts) and any("layoff list" in p for p in model.prompts),
    "the model reads the passages around the words")
 
@@ -186,6 +194,13 @@ s = core.sensitive(user=1)
 ok(set(s["docs"]) == {ids["plain"]} and s["docs"][ids["plain"]] == {"category": "marked", "reason": "", "by": "you"}
    and s["cleared"] == [ids["layoff"]], f"your marks win over the model, both ways {s}")
 ok(ids["alert"] not in s["docs"], "a mark on someone else's document doesn't count")
+client.put("/sensitivity", headers=as1, json={"doc_id": ids["pr"], "mark": "sensitive"})
+pub.publish()
+ix.sync()
+ok(core.sensitive(user=1)["docs"].get(ids["pr"], {}).get("by") == "you", "your mark counts on a pull request too")
+client.put("/sensitivity", headers=as1, json={"doc_id": ids["pr"], "mark": "auto"})
+pub.publish()
+ix.sync()
 client.put("/sensitivity", headers=as1, json={"doc_id": ids["layoff"], "mark": "auto"})
 pub.publish()
 ix.sync()

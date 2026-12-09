@@ -387,18 +387,20 @@ class Indexer:
         over both. The scan is redone for every document when the word list changes."""
         if store.get_meta(self.conn, "sensitivity_words") != sensitivity.WORDS_VERSION:
             self.conn.execute("DELETE FROM sensitivity_scan")
-            rows = self.conn.execute("SELECT doc_id, title, text, encrypted FROM documents")
+            rows = self.conn.execute("SELECT doc_id, title, text, encrypted, category, notebook FROM documents")
             store.set_meta(self.conn, "sensitivity_words", sensitivity.WORDS_VERSION)
         elif touched:
             marks = ",".join("?" * len(touched))
             self.conn.execute(f"DELETE FROM sensitivity_scan WHERE doc_id IN ({marks})", list(touched))
-            rows = self.conn.execute(f"SELECT doc_id, title, text, encrypted FROM documents WHERE doc_id IN ({marks})",
+            rows = self.conn.execute(f"SELECT doc_id, title, text, encrypted, category, notebook FROM documents "
+                                     f"WHERE doc_id IN ({marks})",
                                      list(touched))
         else:
             rows = []
         found = []
         for r in rows:
-            ex = "" if r["encrypted"] else sensitivity.excerpt(r["title"], r["text"])
+            skip = r["encrypted"] or not sensitivity.checked(r["category"], r["notebook"])
+            ex = "" if skip else sensitivity.excerpt(r["title"], r["text"])
             if ex:
                 found.append((r["doc_id"], sensitivity.fingerprint(r["title"], ex)))
         self.conn.executemany("INSERT OR REPLACE INTO sensitivity_scan VALUES (?, ?)", found)

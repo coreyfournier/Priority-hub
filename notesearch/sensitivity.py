@@ -14,7 +14,7 @@ The enricher and the indexer both use excerpt(), so a verdict is used only for t
 import hashlib
 import re
 
-WORDS_VERSION = "2"  # change when WORDS changes: the indexer scans every document again
+WORDS_VERSION = "3"  # change when WORDS, PROMPT or SKIPPED changes: every document is scanned and checked again
 WORDS = re.compile(r"\b(?:" + "|".join([
     # people and HR
     r"hr", r"human resources", r"employee relations", r"people (?:team|partner)", r"hrbp",
@@ -50,6 +50,17 @@ WINDOW = 300        # characters kept on each side of a word
 MAX_EXCERPT = 3500  # characters the model reads at most
 
 
+# Work tracking and code are never checked (their words are about systems, not people): pull requests, work items and
+# Claude artifacts. Your own marks still count on them.
+SKIPPED_KINDS = {"pull_request", "work_item"}
+SKIPPED_CONTAINERS = {"Claude artifact"}
+
+
+def checked(category: str, container: str) -> bool:
+    """Whether a document of this kind (documents.category) and container (documents.notebook) is checked at all."""
+    return category not in SKIPPED_KINDS and container not in SKIPPED_CONTAINERS
+
+
 def excerpt(title: str, text: str) -> str:
     """The passages around sensitive words (merged where they overlap), or "" when there are none."""
     title, text = title or "", text or ""
@@ -76,23 +87,26 @@ def fingerprint(title: str, ex: str) -> str:
     return hashlib.sha256(f"{WORDS_VERSION}|{title or ''}|{ex}".encode()).hexdigest()[:20]
 
 
-SYSTEM = ("You check a person's work notes and messages for passages that would embarrass or hurt someone if they "
-          "were seen on a shared screen during a meeting. Answer with one line only.")
+# The model sorts the passages into one label; a 3B model does this far better than a yes/no "is it sensitive?"
+# (tried on made-up examples: yes/no flagged almost every alert and design review, or let real HR notes through;
+# labels got them all). A change to this, to WORDS or to which documents are checked needs a new WORDS_VERSION, so
+# every document is checked again.
+SYSTEM = "You sort work notes into one label. Answer with the label only."
 
-PROMPT = """Title: {title}
+PROMPT = """Labels:
+- hr: a person's performance or behaviour, criticism of a person, a complaint or report about a person, discipline, or someone being fired or resigning
+- layoffs: layoffs or job cuts
+- pay: a person's salary, raise, bonus or promotion
+- health: a person's health, medical leave or family situation
+- legal: a lawsuit or legal dispute
+- work: systems, code, alerts, bugs, tests, data, products, customers, plans, budgets or hiring
+
+Title: {title}
 
 Passages:
 {excerpt}
 
-Are these passages about any of these?
-- hr: a named or identifiable person's performance problems or criticism of their work or leadership, discipline, a performance plan, a complaint, a report to HR, an investigation of a person, someone being fired or resigning
-- layoffs: planned or possible layoffs, job cuts, or a reorganisation that affects people's jobs
-- pay: a person's salary, raise, bonus, equity or promotion decision
-- health: someone's health, medical leave, pregnancy or a family or personal situation
-- legal: a lawsuit, legal dispute, settlement or immigration case
-Ordinary work that only uses such words is not sensitive: an alert that fired, terminating a server, a code or design review, investigating a bug, a customer complaint about a product, a promotion in marketing, a background job.
-
-Answer with exactly one line: OK if none apply, or SENSITIVE <category>: <a few words on why, without names>."""
+Which one label fits these passages best? Answer with one word: hr, layoffs, pay, health, legal or work."""
 
 _VERDICT = re.compile(r"\bSENSITIVE\b\W*(hr|layoffs?|pay|health|legal)?\s*[:\-–]?\s*(.*)", re.I)
 
@@ -107,8 +121,17 @@ _GUESS = [("layoffs", re.compile(r"layoff|lay off|job cut|redundan|reorg|restruc
 
 
 def verdict(answer: str) -> tuple[bool, str, str]:
-    """The model's one line -> (sensitive, category, reason). An answer that is neither counts as sensitive."""
+    """The model's answer -> (sensitive, category, reason). Its label (hr, layoffs, pay, health, legal or work) comes
+    first; an older-style "SENSITIVE <category>: why" / "OK" is read too. Anything else counts as sensitive."""
     line = next((l.strip() for l in (answer or "").splitlines() if l.strip()), "")
+    first = re.match(r"^\W*([a-z]+)\b\W*(.*)", line, re.I)
+    if first:
+        word = first.group(1).lower()
+        word = "layoffs" if word in ("layoff", "layoffs") else word
+        if word in CATEGORIES:
+            return True, word, " ".join(first.group(2).split())[:160]
+        if word in ("work", "ok"):
+            return False, "", ""
     m = _VERDICT.search(line)
     if m:
         cat = (m.group(1) or "").lower()
@@ -117,6 +140,6 @@ def verdict(answer: str) -> tuple[bool, str, str]:
         if cat not in CATEGORIES:
             cat = next((c for c, pat in _GUESS if pat.search(reason)), "unsure")
         return True, cat, reason
-    if re.match(r"^\W*OK\b", line, re.I) or re.match(r"^\W*(no|none|not sensitive)\b", line, re.I):
+    if re.match(r"^\W*(no|none|not sensitive)\b", line, re.I):
         return False, "", ""
     return True, "unsure", "the check gave no clear answer"
