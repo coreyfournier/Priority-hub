@@ -256,7 +256,13 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 
 /* ---- notes (beta) */
 .beta-tag { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; background: var(--chip); color: var(--muted); border-radius: 99px; padding: 0 6px; margin-left: 2px; }
-.notes-layout { display: grid; grid-template-columns: 300px 1fr; gap: 16px; height: 100%; min-height: 0; }
+.notes-layout { display: grid; grid-template-columns: 300px 14px 1fr; gap: 6px; height: 100%; min-height: 0; }
+.notes-layout.side-hidden { grid-template-columns: 0 14px 1fr; }
+.notes-layout.side-hidden .notes-side { display: none; }
+.notes-layout > .side-toggle { grid-column: 2; font-size: 20px; }
+.notes-layout > .notes-main { grid-column: 3; }
+.side-toggle { border: 0; border-radius: 6px; padding: 8px 0 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; display: flex; justify-content: center; align-items: flex-start; }
+.side-toggle:hover, .side-toggle:focus-visible { background: var(--chip); color: var(--text); }
 .notes-side { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
 .notes-side input[type=search] { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 .notes-main { min-width: 0; display: flex; flex-direction: column; }
@@ -289,7 +295,10 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 .history .history-panel { background: var(--panel); color: var(--text); border-radius: 12px; width: min(1000px, 100%); max-height: 90vh; overflow: auto; padding: 16px; cursor: default; }
 .history-cols { display: grid; grid-template-columns: 240px 1fr; gap: 12px; }
 @media (max-width: 900px) {
-  .notes-layout { grid-template-columns: 1fr; }
+  .notes-layout, .notes-layout.side-hidden { grid-template-columns: 1fr; }
+  .side-toggle { display: none; }
+  .notes-layout > .notes-main { grid-column: auto; }
+  .notes-layout.side-hidden:not(.editing) .notes-side { display: flex; }
   .notes-layout.editing .notes-side { display: none; }
   .notes-layout:not(.editing) .notes-main { display: none; }
   .back { display: inline-block; }

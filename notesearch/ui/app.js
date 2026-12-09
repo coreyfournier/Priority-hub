@@ -1524,6 +1524,27 @@ let notesCache = null;
 
 // The Notes view (or Import preview) still on screen, so moving between notes keeps its list: { kind, root, side, show(id) }
 let notesView = null;
+
+// The note list beside the editor can be hidden for more room (wide screens; phones show one or the other already)
+function notesLayout(id) {
+  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") + (localStorage.getItem("notesSide") === "hidden" ? " side-hidden" : "") });
+  const side = h("aside", { class: "notes-side" }), main = h("section", { class: "notes-main" });
+  const toggle = h("button", { class: "side-toggle", type: "button" });
+  const label = () => {
+    const hidden = root.classList.contains("side-hidden");
+    toggle.textContent = hidden ? "›" : "‹";
+    toggle.title = hidden ? "Show the note list" : "Hide the note list";
+    toggle.setAttribute("aria-label", toggle.title);
+    toggle.setAttribute("aria-expanded", String(!hidden));
+  };
+  toggle.onclick = () => {
+    localStorage.setItem("notesSide", root.classList.toggle("side-hidden") ? "hidden" : "shown");
+    label();
+  };
+  label();
+  root.append(side, toggle, main);
+  return { root, side, main };
+}
 function reuseNotesView(kind, id) {
   const v = notesView;
   if (!v || v.kind !== kind || v.root.parentNode !== listPane || !v.fresh()) return false;
@@ -1537,11 +1558,8 @@ async function viewNotes(params) {
   if (params.get("preview")) return viewImportPreview(params);
   const id = params.get("id");
   if (reuseNotesView("notes", id)) return;
-  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
+  const { root, side, main } = notesLayout(id);
   mount(root);
-  const side = h("aside", { class: "notes-side" });
-  const main = h("section", { class: "notes-main" });
-  root.append(side, main);
   const show = noteId => noteId ? openEditor(main, noteId)
     : main.replaceChildren(h("div", { class: "empty" }, "Choose a note, or start a new one."));
   notesView = { kind: "notes", root, side, show, fresh: () => !!listCache[`${HUB}/notes`] && Date.now() - listCache[`${HUB}/notes`].at < 60000 };
@@ -1608,10 +1626,8 @@ async function drawNoteList(side, currentId) {
 async function viewImportPreview(params) {
   const id = params.get("id");
   if (reuseNotesView("preview", id)) return;
-  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
+  const { root, side, main } = notesLayout(id);
   mount(root);
-  const side = h("aside", { class: "notes-side" }), main = h("section", { class: "notes-main" });
-  root.append(side, main);
   if (!listCache[`${HUB}/notes-preview`]) loading(side);
   const noteReq = id ? fetchNote(`${HUB}/notes-preview/${encodeURIComponent(id)}`) : null;  // at the same time as the list
   noteReq?.catch(() => {});
