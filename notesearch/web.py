@@ -223,6 +223,12 @@ ADMIN_ALLOWED = [
     ("GET", re.compile(r"cloud/models")),
     ("GET", re.compile(r"storage")),
     ("POST", re.compile(r"enrichers/[a-z_]+/reprocess")),
+    ("GET", re.compile(r"config/wake")),
+    ("PATCH", re.compile(r"config/wake")),
+    ("POST", re.compile(r"wake")),
+    ("GET", re.compile(r"broker/jobs")),
+    ("DELETE", re.compile(r"broker/jobs/[0-9a-f]{32}")),
+    ("POST", re.compile(r"broker/(clear|pause)")),
 ]
 
 

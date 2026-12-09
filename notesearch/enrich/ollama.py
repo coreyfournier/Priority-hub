@@ -161,7 +161,10 @@ class OllamaEndpoint(BaseEndpoint):
 class Job:
     id: str
     payload: dict
+    submitter: str = "enricher"   # who asked: the enricher, or another project through the broker API
+    purpose: str = ""             # what for, e.g. "summaries"
     created: float = field(default_factory=time.monotonic)
+    created_at: float = field(default_factory=time.time)
     claimed_by: str | None = None
     claimed_at: float | None = None
     response: str | None = None
@@ -170,14 +173,52 @@ class Job:
 
 
 class AgentQueue:
-    """Jobs waiting for remote agents. One queue serves every agent and every "agent" endpoint entry."""
+    """The job broker: AI jobs waiting for remote agents (the GPU PC), from the enricher and from other projects.
 
-    def __init__(self):
+    It lives on the NAS, which is always on, so work can be queued while the PC sleeps; agents pull from it. The
+    System page lists every job with its place and what holds it up, and can cancel jobs, clear the queue or pause it.
+    """
+
+    def __init__(self, events=None):
         self.cond = threading.Condition()
         self.pending: deque[Job] = deque()
         self.jobs: dict[str, Job] = {}
         self.agents: dict[str, float] = {}  # agent name -> last check-in (monotonic)
         self.completed = 0
+        self.cancelled = 0
+        self.paused = False  # agents get no jobs; the enricher's agent endpoint counts as unavailable
+        self.events = events  # wake.Events: check-ins after a silence, for the System page
+        self.waker = None     # wake.Waker: what the PC is doing, for the reasons a job waits
+        # what each agent last said about itself (version, loaded models, GPU) and its work today
+        self.info: dict[str, dict] = {}
+        self.work: dict[str, dict] = {}
+
+    def _event(self, text: str) -> None:
+        if self.events is not None:
+            self.events.add(text)
+
+    def _checked_in(self, agent: str, info: dict | None = None) -> None:
+        """Under self.cond. Notes an agent's check-in and logs one that comes back after a silence."""
+        now = time.monotonic()
+        last = self.agents.get(agent)
+        if last is None or now - last >= AGENT_STALE:
+            self._event(f"agent {agent} checked in" + (" (first time since the enricher started)"
+                                                      if last is None else ""))
+        self.agents[agent] = now
+        if info:
+            self.info[agent] = {k: info[k] for k in ("version", "models", "gpu", "ollama", "woke") if k in info}
+
+    def _count(self, agent: str, job: Job) -> None:
+        today = time.strftime("%Y-%m-%d")
+        w = self.work.get(agent)
+        if not w or w["day"] != today:
+            w = self.work[agent] = {"day": today, "jobs": 0, "failed": 0, "seconds": 0.0}
+        w["jobs"] += 1
+        w["failed"] += bool(job.error)
+        took = time.monotonic() - (job.claimed_at or time.monotonic())
+        w["seconds"] += took
+        w["last"] = {"model": job.payload.get("model"), "seconds": round(took, 1), "at": time.time(),
+                     "failed": bool(job.error), "submitter": job.submitter}
 
     def last_seen(self) -> float | None:
         with self.cond:
@@ -191,12 +232,13 @@ class AgentQueue:
         with self.cond:
             return any(j.claimed_at and time.monotonic() - j.claimed_at < AGENT_JOB_TIMEOUT for j in self.jobs.values())
 
-    def claim(self, agent: str, wait: float) -> dict | None:
-        """Called by an agent (long poll): returns the next job, or None after `wait` seconds."""
+    def claim(self, agent: str, wait: float, info: dict | None = None) -> dict | None:
+        """Called by an agent (long poll): returns the next job, or None after `wait` seconds. info is what the
+        agent says about itself (newer agents send it)."""
         deadline = time.monotonic() + wait
         with self.cond:
-            self.agents[agent] = time.monotonic()
-            while not self.pending:
+            self._checked_in(agent, info)
+            while not self.pending or self.paused:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
@@ -210,15 +252,54 @@ class AgentQueue:
         with self.cond:
             self.agents[agent] = time.monotonic()
             job = self.jobs.get(job_id)
-            if not job:
+            if not job or job.done.is_set():  # unknown, or cancelled while it ran
                 return False
             job.response, job.error = response, error
             self.completed += 1
+            self._count(agent, job)
         job.done.set()
         return True
 
-    def run(self, payload: dict, timeout: float) -> str:
-        job = Job(uuid.uuid4().hex, payload)
+    # ------------------------------------------------------------ control (the System page)
+
+    def cancel(self, job_id: str, why: str = "cancelled") -> bool:
+        """Ends a job: a queued one never runs; a running one's answer is thrown away (the PC still finishes it)."""
+        with self.cond:
+            job = self.jobs.get(job_id)
+            if not job or job.done.is_set():
+                return False
+            if job in self.pending:
+                self.pending.remove(job)
+            job.error = why
+            self.cancelled += 1
+        job.done.set()
+        return True
+
+    def clear(self, submitter: str | None = None) -> int:
+        """Cancels every queued job (or one submitter's); running jobs are left to finish."""
+        with self.cond:
+            ids = [j.id for j in self.pending if submitter is None or j.submitter == submitter]
+        n = sum(self.cancel(i, "cleared from the queue") for i in ids)
+        if n:
+            self._event(f"cleared {n} queued job(s)" + (f" from {submitter}" if submitter else ""))
+        return n
+
+    def pause(self, paused: bool) -> None:
+        with self.cond:
+            changed = paused != self.paused
+            self.paused = paused
+            self.cond.notify_all()
+        if changed:
+            self._event("queue paused: agents get no jobs, the enricher's AI work falls back" if paused
+                        else "queue resumed")
+
+    # ------------------------------------------------------------ submitting
+
+    def run(self, payload: dict, timeout: float, submitter: str = "enricher", purpose: str = "",
+            hold=None) -> str:
+        """Queues a job and waits for its answer. hold (the broker's jobs): called while no agent is there; True
+        means the PC is being woken, so keep waiting instead of giving up."""
+        job = Job(uuid.uuid4().hex, payload, submitter=submitter[:40], purpose=purpose[:40])
         with self.cond:
             self.jobs[job.id] = job
             self.pending.append(job)
@@ -228,9 +309,11 @@ class AgentQueue:
             while not job.done.wait(5):
                 if time.monotonic() - started > timeout:
                     raise Unreachable("agent did not finish in time")
-                if job.claimed_at is None and not self.alive():
+                if job.claimed_at is None and not self.alive() and not (hold and hold()):
                     raise Unreachable("no agent is taking jobs")
             if job.error:
+                if job.claimed_by is None or job.error.startswith(("cancelled", "cleared")):
+                    raise Unreachable(f"job {job.error}")
                 raise OllamaError(f"agent {job.claimed_by}: {job.error}")
             return job.response or ""
         finally:
@@ -239,12 +322,57 @@ class AgentQueue:
                 if job in self.pending:
                     self.pending.remove(job)
 
+    # ------------------------------------------------------------ observing
+
+    def _blocked(self, position: int) -> str:
+        """Under self.cond: why a queued job at this position isn't running yet."""
+        if self.paused:
+            return "the queue is paused"
+        now = time.monotonic()
+        alive = any(now - t < AGENT_STALE for t in self.agents.values()) or any(
+            j.claimed_at for j in self.jobs.values())
+        if not alive:
+            state = self.waker.state() if self.waker else "off"
+            return {"waking": "the GPU PC is waking up", "asleep": "the GPU PC is asleep",
+                    "no answer": "the GPU PC didn't answer the last wake"}.get(state, "no GPU PC is checking in")
+        running = sum(1 for j in self.jobs.values() if j.claimed_at is not None)
+        if position:
+            return f"behind {position} queued job(s)" + (f" and {running} running" if running else "")
+        return f"next; waiting for the {running} running job(s) to finish" if running else "next; about to be taken"
+
+    def list_jobs(self) -> list[dict]:
+        now = time.monotonic()
+        with self.cond:
+            out = []
+            for j in self.jobs.values():
+                if j.done.is_set():
+                    continue
+                queued = j.claimed_at is None
+                position = list(self.pending).index(j) if queued and j in self.pending else None
+                out.append({"id": j.id, "submitter": j.submitter, "purpose": j.purpose,
+                            "model": j.payload.get("model"), "state": "queued" if queued else "running",
+                            "position": position, "waited_seconds": round(now - j.created),
+                            "running_seconds": None if queued else round(now - j.claimed_at),
+                            "agent": j.claimed_by,
+                            "blocked_by": self._blocked(position or 0) if queued else None})
+        return sorted(out, key=lambda x: (x["state"] != "running", x["position"] or 0))
+
     def describe(self) -> dict:
         now = time.monotonic()
         with self.cond:
+            running = [j for j in self.jobs.values() if j.claimed_at is not None and not j.done.is_set()]
             return {"agents": {a: round(now - t) for a, t in self.agents.items()},
-                    "pending_jobs": len(self.pending), "running_jobs": len(self.jobs) - len(self.pending),
-                    "completed_jobs": self.completed}
+                    "pending_jobs": len(self.pending), "running_jobs": len(running),
+                    "completed_jobs": self.completed, "cancelled_jobs": self.cancelled, "paused": self.paused,
+                    "agent_details": {a: {"seen_seconds_ago": round(now - t), **self.info.get(a, {}),
+                                          "today": {k: (round(v) if k == "seconds" else v)
+                                                    for k, v in self.work.get(a, {}).items()
+                                                    if k != "day"} if self.work.get(a, {}).get("day")
+                                          == time.strftime("%Y-%m-%d") else {"jobs": 0, "failed": 0, "seconds": 0},
+                                          "running": [{"model": j.payload.get("model"), "submitter": j.submitter,
+                                                       "seconds": round(now - j.claimed_at)}
+                                                      for j in running if j.claimed_by == a]}
+                                      for a, t in self.agents.items()}}
 
 
 class AgentEndpoint(BaseEndpoint):
@@ -255,12 +383,14 @@ class AgentEndpoint(BaseEndpoint):
         self.queue = queue
 
     def check(self) -> bool:
+        if self.queue.paused:
+            return self._set_health(False, "the job queue is paused")
         return self._set_health(self.queue.alive(), "no agent has checked in within the last minute")
 
     def generate(self, model, prompt, system, images, max_tokens, context, purpose="", cloud_model="") -> str:
         payload = {"model": model, "prompt": prompt, "system": system, "max_tokens": max_tokens, "context": context,
                    "images": [base64.b64encode(i).decode() for i in images or []]}
-        out = self.queue.run(payload, AGENT_JOB_TIMEOUT)
+        out = self.queue.run(payload, AGENT_JOB_TIMEOUT, purpose=purpose)
         self.requests += 1
         return out.strip()
 
@@ -469,6 +599,22 @@ def make_endpoint(cfg: dict, queue: AgentQueue, cloud_key: str = "") -> BaseEndp
 CURRENT_USER: contextvars.ContextVar[int] = contextvars.ContextVar("current_user", default=0)
 
 
+# Set by the enrichment worker around background work: where it may run when no agent is there (wake.FALLBACKS).
+# Unset (requests from the hub, e.g. Ask and PR reviews): the endpoints' own order.
+FALLBACK: contextvars.ContextVar[str | None] = contextvars.ContextVar("fallback", default=None)
+CLOUD_KINDS = ("openai", "anthropic")
+
+
+def route(endpoints: list, fallback: str | None) -> list:
+    """The endpoints background work may use, in the order to try them: agents always first."""
+    if fallback == "nas":
+        return [e for e in endpoints if e.kind not in CLOUD_KINDS]
+    if fallback == "cloud":
+        rank = {"agent": 0, "openai": 1, "anthropic": 1}
+        return sorted(endpoints, key=lambda e: rank.get(e.kind, 2))  # stable: keeps the order within each group
+    return endpoints
+
+
 def as_user(user: int, fn, *args, **kwargs):
     """Run fn with CURRENT_USER set, so its spending is recorded under that person."""
     token = CURRENT_USER.set(user)
@@ -519,12 +665,19 @@ class Ollama:
     """Endpoints in priority order (the name is historical: not all of them are Ollama)."""
 
     def __init__(self, endpoints: list[dict], cloud_key: str = "", meter: Meter | None = None):
+        from .wake import Events
         self._lock = threading.Lock()
-        self.queue = AgentQueue()
+        self.events = Events()
+        self.queue = AgentQueue(self.events)
+        self.waker = None  # wake.Waker, set by the enricher when it starts
         self.cloud_key = cloud_key
         self.meter = meter
         self.endpoints: list[BaseEndpoint] = []
         self.set_endpoints(endpoints)
+
+    def has_agent(self) -> bool:
+        with self._lock:
+            return any(e.kind == "agent" for e in self.endpoints)
 
     def set_endpoints(self, endpoints: list[dict]) -> None:
         new = [make_endpoint(e, self.queue, self.cloud_key) for e in endpoints]
@@ -538,7 +691,7 @@ class Ollama:
 
     def _candidates(self) -> list[BaseEndpoint]:
         with self._lock:
-            endpoints = list(self.endpoints)
+            endpoints = route(list(self.endpoints), FALLBACK.get())
         now = time.monotonic()
         out = []
         for e in endpoints:

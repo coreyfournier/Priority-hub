@@ -80,6 +80,7 @@ services:
       ADMIN_PORT: "8766"
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
       AGENT_TOKEN: ${AGENT_TOKEN:-}  # lets remote GPU agents (offload/) take AI jobs; empty turns them off
+      BROKER_TOKEN: ${BROKER_TOKEN:-}  # lets other projects queue AI jobs for the GPU PC (POST /broker/jobs); empty: off
       CLOUD_API_KEY: ${CLOUD_API_KEY:-}  # Gemini API key (paid tier) for the cloud fallback; empty keeps it off
       OLLAMA_URL: http://ollama:11434
       OLLAMA_NUM_THREAD: "4"

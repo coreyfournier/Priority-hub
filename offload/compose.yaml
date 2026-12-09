@@ -6,7 +6,12 @@
 #
 # .env next to this file must hold AGENT_TOKEN (the same value as AGENT_TOKEN in the NAS project's .env) and
 # ENRICHER_URL (e.g. http://nas.local:8766). Start with: docker compose up -d
-# Requires Docker Desktop with the WSL2 backend and an NVIDIA driver.
+# Requires Docker with NVIDIA GPU support: Docker Desktop with the WSL2 backend on Windows, or Docker Engine and the
+# NVIDIA Container Toolkit on Linux.
+#
+# Sleeping and waking: run install-windows.ps1 (as administrator) or install-linux.sh (with sudo) once. The PC then
+# sleeps after 20 minutes without AI jobs, and the NAS wakes it (wake-on-LAN) when work is waiting. The agent marks
+# each job in ./state, which the sleep helper reads.
 name: notesearch-offload
 
 services:
@@ -16,7 +21,7 @@ services:
     restart: unless-stopped
     environment:
       OLLAMA_NUM_PARALLEL: "1"
-      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_MAX_LOADED_MODELS: "3"   # 16 GB holds the small text, vision and summary models at once
       OLLAMA_KEEP_ALIVE: 10m
     volumes:
       - models:/root/.ollama
@@ -44,8 +49,10 @@ services:
       AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN in .env}
       AGENT_NAME: ${AGENT_NAME:-pc-gpu}
       OLLAMA_URL: http://ollama:11434
+      STATE_DIR: /state
     volumes:
       - ./agent.py:/agent/agent.py:ro
+      - ./state:/state   # last-job: when the agent last worked (the sleep helper reads it)
 
 volumes:
   models: {}

@@ -45,6 +45,8 @@ def main() -> None:
     today = lambda: datetime.now(cfg.tz).date()
     ollama = Ollama(edb.ollama_endpoints(default_endpoints), cloud_key=os.environ.get("CLOUD_API_KEY", ""),
                     meter=Meter(edb, today))
+    from .enrich.wake import Waker  # wakes the GPU PC (wake-on-LAN) when AI work is waiting for it
+    ollama.waker = Waker(edb.wake_settings, ollama.queue, ollama.events)
     reader = SnapshotReader(cfg.published_dir, cfg.local_dir)
     worker = Worker(edb, enrichers.build(ollama), reader, ollama, cfg.published_dir, out_dir)
     worker.start()
@@ -55,7 +57,10 @@ def main() -> None:
     agent_token = os.environ.get("AGENT_TOKEN", "")
     if agent_token and len(agent_token) < 32:
         raise SystemExit("AGENT_TOKEN must be at least 32 characters (or empty to turn remote agents off)")
-    uvicorn.run(build_app(edb, worker, token, default_endpoints, agent_token, today), host=os.environ.get("ADMIN_HOST", "0.0.0.0"), port=int(os.environ.get("ADMIN_PORT", "8766")),
+    broker_token = os.environ.get("BROKER_TOKEN", "")
+    if broker_token and len(broker_token) < 32:
+        raise SystemExit("BROKER_TOKEN must be at least 32 characters (or empty to turn job submission off)")
+    uvicorn.run(build_app(edb, worker, token, default_endpoints, agent_token, today, broker_token), host=os.environ.get("ADMIN_HOST", "0.0.0.0"), port=int(os.environ.get("ADMIN_PORT", "8766")),
                 log_level="warning")
 
 

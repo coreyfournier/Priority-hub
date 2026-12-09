@@ -162,6 +162,24 @@ class EnrichDB:
                               "settings = excluded.settings", (json.dumps({"endpoints": endpoints}),))
             self.conn.commit()
 
+    # ------------------------------------------------------------ waking the GPU PC (wake.py)
+
+    def wake_settings(self) -> dict:
+        from . import wake
+        with self.lock:
+            row = self.conn.execute("SELECT settings FROM config WHERE name = '_wake'").fetchone()
+        stored = json.loads(row[0]) if row else {}
+        return {**wake.DEFAULTS, **{k: v for k, v in stored.items() if k in wake.DEFAULTS}}
+
+    def update_wake_settings(self, changes: dict) -> dict:
+        from . import wake
+        settings = wake.validate(changes, self.wake_settings())
+        with self.lock:
+            self.conn.execute("INSERT INTO config VALUES ('_wake', ?) ON CONFLICT (name) DO UPDATE SET "
+                              "settings = excluded.settings", (json.dumps(settings),))
+            self.conn.commit()
+        return settings
+
     # ------------------------------------------------------------ cloud spending
 
     def cloud_settings(self) -> dict:

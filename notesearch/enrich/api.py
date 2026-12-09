@@ -1,5 +1,6 @@
 """Admin REST API of the enricher. Every route except /health needs 'Authorization: Bearer <ADMIN_TOKEN>', apart
-from /agent/* (AGENT_TOKEN) and /setup/cloud-key (a one-time code from POST /setup/code)."""
+from /agent/* (AGENT_TOKEN), POST and GET /broker/jobs (also BROKER_TOKEN: other projects' AI jobs for the GPU PC)
+and /setup/cloud-key (a one-time code from POST /setup/code)."""
 import hmac
 import logging
 import os
@@ -117,11 +118,30 @@ def _validate_endpoints(body, current: list[dict]) -> list[dict]:
     return out
 
 
+def _agent_info(info: dict | None) -> dict | None:
+    """What an agent says about itself, trimmed to small, known fields (it is shown on the System page)."""
+    if not info:
+        return None
+    out = {}
+    for key in ("version", "gpu", "ollama"):
+        if isinstance(info.get(key), str):
+            out[key] = info[key][:120]
+    if isinstance(info.get("woke"), bool):
+        out["woke"] = info["woke"]
+    models = info.get("models")
+    if isinstance(models, list):
+        out["models"] = [{"name": str(m.get("name", ""))[:80],
+                          "vram_mb": int(m["vram_mb"]) if isinstance(m.get("vram_mb"), (int, float)) else None}
+                         for m in models[:8] if isinstance(m, dict)]
+    return out
+
+
 def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list[dict],
-              agent_token: str = "", today=None) -> Starlette:
+              agent_token: str = "", today=None, broker_token: str = "") -> Starlette:
     today = today or (lambda: datetime.now().date())
     expected = f"Bearer {token}".encode()
     expected_agent = f"Bearer {agent_token}".encode() if agent_token else None
+    expected_broker = f"Bearer {broker_token}".encode() if broker_token else None
 
     def _known(name: str):
         if name not in DEFAULTS:
@@ -282,7 +302,8 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         except ValueError:
             body = {}
         agent = str(body.get("name") or request.client.host)[:64]
-        job = await run_in_threadpool(worker.ollama.queue.claim, agent, 25)
+        info = body.get("info") if isinstance(body.get("info"), dict) else None
+        job = await run_in_threadpool(worker.ollama.queue.claim, agent, 25, _agent_info(info))
         return JSONResponse(job) if job else Response(status_code=204)
 
     async def agent_result(request: Request):
@@ -290,6 +311,99 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         agent = str(body.get("name") or request.client.host)[:64]
         ok = worker.ollama.queue.complete(agent, str(body.get("id")), body.get("response"), body.get("error"))
         return JSONResponse({"accepted": ok}, 200 if ok else 404)
+
+    async def get_wake(request: Request):
+        waker = getattr(worker.ollama, "waker", None)
+        return JSONResponse(waker.describe() if waker else {"state": "off", "settings": edb.wake_settings()})
+
+    async def patch_wake(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("body must be a JSON object")
+            edb.update_wake_settings(body)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        worker.wake.set()
+        return await get_wake(request)
+
+    async def wake_now(request: Request):
+        waker = getattr(worker.ollama, "waker", None)
+        error = waker.wake_now() if waker else "waking is not available"
+        if error:
+            return JSONResponse({"error": error}, 400)
+        return JSONResponse({"sent": True})
+
+    # ------------------------------------------------------------ the job broker (ollama.AgentQueue)
+
+    async def broker_submit(request: Request):
+        """Another project's AI job for the GPU PC: waits for the answer (wakes the PC if needed). BROKER_TOKEN."""
+        try:
+            b = await request.json()
+            if not isinstance(b, dict):
+                raise ValueError("body must be a JSON object")
+            for key in ("model", "prompt", "submitter"):
+                if not isinstance(b.get(key), str) or not b[key].strip():
+                    raise ValueError(f"{key} is required")
+            images = b.get("images") or []
+            if not isinstance(images, list) or not all(isinstance(i, str) for i in images):
+                raise ValueError("images must be a list of base64 strings")
+            max_tokens = int(b.get("max_tokens") or 300)
+            context = int(b.get("context") or 4096)
+            timeout = min(float(b.get("timeout_seconds") or 900), 3600)
+        except (ValueError, TypeError) as e:
+            return JSONResponse({"error": str(e)}, 400)
+        queue = worker.ollama.queue
+        if not worker.ollama.has_agent():
+            return JSONResponse({"error": "no agent endpoint is set up"}, 503)
+        payload = {"model": b["model"][:120], "prompt": b["prompt"], "system": str(b.get("system") or ""),
+                   "max_tokens": max(1, min(max_tokens, 8192)), "context": max(512, min(context, 131072)),
+                   "images": images[:8]}
+        waker = getattr(worker.ollama, "waker", None)
+        hold = (lambda: not queue.paused and waker.hold()) if waker else None
+        started = time.monotonic()
+        try:
+            text = await run_in_threadpool(queue.run, payload, timeout, b["submitter"].strip(),
+                                           str(b.get("purpose") or ""), hold)
+        except Exception as e:  # no agent, cancelled, timed out, the agent's error
+            return JSONResponse({"error": str(e)[:500]}, 503)
+        return JSONResponse({"text": text, "seconds": round(time.monotonic() - started, 1)})
+
+    async def broker_jobs(request: Request):
+        q = worker.ollama.queue
+        return JSONResponse({"jobs": q.list_jobs(), "paused": q.paused})
+
+    async def broker_cancel(request: Request):
+        ok = worker.ollama.queue.cancel(request.path_params["id"])
+        return JSONResponse({"cancelled": ok}, 200 if ok else 404)
+
+    async def broker_clear(request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        submitter = body.get("submitter") if isinstance(body, dict) else None
+        return JSONResponse({"cleared": worker.ollama.queue.clear(submitter if isinstance(submitter, str) else None)})
+
+    async def broker_pause(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or not isinstance(body.get("paused"), bool):
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": 'body must be {"paused": true|false}'}, 400)
+        worker.ollama.queue.pause(body["paused"])
+        worker.wake.set()
+        return JSONResponse({"paused": body["paused"]})
+
+    def gpu() -> dict:
+        """The GPU PC as the System page shows it: wake state, what its agents said, recent events."""
+        waker = getattr(worker.ollama, "waker", None)
+        queue = worker.ollama.queue
+        return {"wake": waker.describe() if waker else None,
+                "has_agent_endpoint": worker.ollama.has_agent() if hasattr(worker.ollama, "has_agent") else False,
+                **queue.describe(), "jobs": queue.list_jobs(),
+                "events": worker.ollama.events.list() if hasattr(worker.ollama, "events") else []}
 
     async def status(request: Request):
         out = {}
@@ -302,6 +416,9 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             "ollama": {"available": worker.ollama.available(), "pulling": worker.ollama.pulling,
                        "endpoints": worker.ollama.describe()},
             "notes_snapshot": worker.snapshot_id,
+            "gpu": await run_in_threadpool(gpu),
+            "last_publish_seconds_ago": None if getattr(worker, "last_publish", None) is None
+            else round(time.monotonic() - worker.last_publish),
         })
 
     async def reprocess(request: Request):
@@ -398,6 +515,14 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         Route("/enrichers/{name}/reprocess", reprocess, methods=["POST"]),
         Route("/enrichers/{name}/purge", purge, methods=["POST"]),
         Route("/items", items),
+        Route("/config/wake", get_wake, methods=["GET"]),
+        Route("/config/wake", patch_wake, methods=["PATCH"]),
+        Route("/wake", wake_now, methods=["POST"]),
+        Route("/broker/jobs", broker_submit, methods=["POST"]),
+        Route("/broker/jobs", broker_jobs, methods=["GET"]),
+        Route("/broker/jobs/{id:str}", broker_cancel, methods=["DELETE"]),
+        Route("/broker/clear", broker_clear, methods=["POST"]),
+        Route("/broker/pause", broker_pause, methods=["POST"]),
         Route("/agent/claim", agent_claim, methods=["POST"]),
         Route("/agent/result", agent_result, methods=["POST"]),
     ])
@@ -409,6 +534,9 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             if scope["path"].startswith("/agent/"):
                 # agents get their own token: it can take AI jobs and return results, nothing else
                 ok = expected_agent is not None and hmac.compare_digest(given, expected_agent)
+            elif scope["path"] == "/broker/jobs" and scope["method"] in ("GET", "POST") and expected_broker \
+                    and hmac.compare_digest(given, expected_broker):
+                ok = True  # other projects: submit jobs and see the queue, nothing else
             else:
                 ok = hmac.compare_digest(given, expected)
             if not ok:

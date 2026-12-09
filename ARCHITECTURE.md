@@ -495,6 +495,51 @@ Served by the enricher on its own port, protected by `ADMIN_TOKEN` (separate fro
 - `GET /items?enricher=links&status=skipped`: inspect individual results.
 - `GET /config/ollama`, `PUT /config/ollama`: the AI endpoint list in priority order (secrets are write-only).
 - `POST /agent/claim`, `POST /agent/result`: for offload agents only, with `AGENT_TOKEN` instead of `ADMIN_TOKEN`.
+- `GET`/`PATCH /config/wake`, `POST /wake`: wake-on-LAN for the GPU PC (below).
+- `POST /broker/jobs` (also `BROKER_TOKEN`): another project's AI job, answered when done. `GET /broker/jobs` (also
+  `BROKER_TOKEN`): the queue. `DELETE /broker/jobs/{id}`, `POST /broker/clear`, `POST /broker/pause`: admin only.
+
+### The GPU PC: job broker, waking and sleeping
+
+The agent endpoint's queue (`AgentQueue` in `enrich/ollama.py`) is a small job broker. It lives in the enricher on
+the NAS, which is always on, so jobs can wait while the PC sleeps; the PC's agent pulls them. Jobs come from the
+enricher (summaries, the sensitive check, image descriptions) and, with `BROKER_TOKEN` set, from other projects
+(`POST /broker/jobs` with `model`, `prompt`, `submitter`, optional `system`, `images`, `max_tokens`, `context`,
+`purpose`, `timeout_seconds`; the call returns `{"text"}` when the job is done). Jobs run one at a time, oldest
+first, and live in memory: a restart of the enricher drops them (the enricher's own work is simply redone).
+
+Settings › System shows each job's place, who sent it and what holds it up (the queue is paused, the PC is asleep or
+waking, or the jobs ahead of it), and can cancel a job, clear the queue or pause it. A paused queue gives the PC
+nothing and makes the agent endpoint unavailable, so the enricher's work falls back.
+
+```mermaid
+sequenceDiagram
+    participant W as Enricher worker (NAS)
+    participant Q as Job queue (NAS)
+    participant P as GPU PC (agent + Ollama)
+    participant S as Sleep helper (PC)
+    W->>W: AI work pending, no agent checking in
+    W->>P: wake-on-LAN packet (again every minute)
+    Note over W: holds the work up to wait_seconds
+    P->>Q: claim (long poll), with its loaded models
+    W->>Q: jobs
+    Q->>P: one job at a time
+    P->>Q: result
+    P->>S: touches state/last-job
+    S->>S: no job for 20 min: sleep
+```
+
+`enrich/wake.py` holds the wake settings (`mac`, `broadcast`, `wait_seconds`, `retry_minutes`, `fallback`, stored
+in enrich.db as `_wake`). When AI work is waiting and no agent is checking in, the worker's AI lane sends a magic
+packet and holds the work; if the PC hasn't checked in after `wait_seconds` (180), the work falls back and the next
+wake is tried after `retry_minutes` (10). `fallback` says where background work runs without the PC: `nas` (the
+NAS's own model, the default), `nas_cloud` (then the cloud if the NAS can't) or `cloud` (cloud first). Requests from
+the hub (Ask, PR reviews) keep the endpoints' own order.
+
+On the PC, `offload/install-windows.ps1` or `offload/install-linux.sh` installs `sleep-when-idle` (a scheduled task
+or systemd service) that puts the PC to sleep after 20 minutes without a job, turns on wake-on-LAN for the wired
+card, and prints the network-card and broadcast addresses for the System page. Windows' own sleep timer is turned
+off so a long job is never cut short; a `state/stay-awake` file keeps the PC awake while someone uses it.
 
 ## Hub, collectors and the new note store
 

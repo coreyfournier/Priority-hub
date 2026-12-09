@@ -967,8 +967,8 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
-const ADMIN_ONLY = new Set(["ai", "spend", "storage"]);  // shared by everyone: the admin's to manage
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
+const ADMIN_ONLY = new Set(["ai", "spend", "storage", "system"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
   const section = route().params.get("section") || "sources";
@@ -985,6 +985,7 @@ async function viewAdmin() {
   if (section === "time") return root.replaceChildren(nav, await timeCard());
   if (section === "storage") return root.replaceChildren(nav, storageCard());
   if (section === "agents") return root.replaceChildren(nav, ...(await agentsCards()));
+  if (section === "system") return root.replaceChildren(nav, await systemCard(root, nav));
   let config, endpoints, cloud, status, models;
   try {
     [config, endpoints, cloud, status] = await Promise.all([
@@ -1949,6 +1950,183 @@ async function showHistory(main, id, body, changed) {
   } }, fmtDateTime(v.saved))));
   box.append(h("div", { class: "history-panel" }, h("div", { class: "history-cols" }, list, view)));
   document.body.append(box);
+}
+
+// ---------------------------------------------------------------- Settings › System: what is happening right now
+// One screen for the whole pipeline (sources → hub → search index → enrichment) and the GPU PC that does the AI work.
+// It refreshes every 5 seconds while it is open.
+
+const PC_STATES = {
+  awake: ["okb", "Awake", "Checking in and taking AI jobs."],
+  waking: ["meaning", "Waking", "A wake packet went out; AI work is held for the PC."],
+  asleep: ["", "Asleep", "No agent is checking in. Work waiting for it wakes it."],
+  "no answer": ["warn", "No answer", "The PC didn't check in after the last wake; work falls back until the next try."],
+  off: ["", "Wake-on-LAN off", "Work runs on the fallback when the PC isn't checking in."],
+};
+
+function dot(kind) { return h("span", { class: "sys-dot " + kind }); }
+function secs(n) { return n == null ? "" : n < 90 ? `${n}s` : n < 5400 ? `${Math.round(n / 60)} min` : `${Math.round(n / 3600)} h`; }
+
+function systemStage(title, kind, lines) {
+  return h("section", { class: "sys-stage" }, h("h3", null, dot(kind), title), ...lines);
+}
+
+function systemPipeline(hub, idx, enr) {
+  const conns = (hub && hub.connectors) || [];
+  const bad = conns.filter(c => c.ok === 0);
+  const sources = systemStage("Sources", bad.length ? "warn" : "ok", [
+    h("div", { class: "muted small" }, `${conns.length} connectors · ${(hub && hub.collectors || []).length} collectors`),
+    h("ul", { class: "sys-list" }, conns.map(c => h("li", null,
+      dot(c.ok === 0 ? "warn" : c.ok === 1 || c.items ? "ok" : ""), h("b", null, c.name), " ",
+      h("span", { class: "muted small" }, c.ok === 0 ? (c.message || "error") : `last ${c.last_run ? "run " + ago(c.last_run) : c.last_received ? "item " + ago(c.last_received) : "run: never"}`)))),
+    (hub && hub.collectors || []).length ? h("div", { class: "muted small" }, "Collectors: ", (hub.collectors).map(c => `${c.name} (seen ${ago(c.last_seen)})`).join(", ")) : null]);
+
+  const hubStage = systemStage("Hub", hub ? "ok" : "bad", hub
+    ? [h("div", null, `${num(hub.notes)} notes in the note store`), h("div", { class: "muted small" }, hub.snapshot ? "Publishing snapshots for the search index" : "No snapshot published yet")]
+    : [h("div", { class: "error" }, "Not reachable")]);
+
+  let idxLines = [h("div", { class: "error" }, "Not reachable")], idxKind = "bad";
+  if (idx) {
+    const m = (idx.snapshot || "").match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})/);
+    const age = m ? Math.round((Date.now() - Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])) / 1000) : null;
+    idxKind = "ok";
+    idxLines = [h("div", null, `${num(idx.notes)} notes · ${num(idx.sections)} sections`),
+      h("div", { class: "muted small" }, `Last change picked up ${age == null ? "?" : secs(age) + " ago"} · ${num(idx.with_meaning_search)} sections with meaning search`)];
+  }
+  const idxStage = systemStage("Search index", idxKind, idxLines);
+
+  let enrStage;
+  if (!enr) enrStage = systemStage("Enrichment", "bad", [h("div", { class: "error" }, "Not reachable")]);
+  else {
+    const rows = OPS.filter(([n]) => enr.enrichers[n]).map(([n, label]) => {
+      const s = enr.enrichers[n];
+      const state = !s.enabled ? h("span", { class: "muted" }, "off")
+        : s.waiting ? h("span", { class: "badge meaning" }, "waiting for GPU PC")
+        : s.current ? h("span", { class: "badge okb" }, "working")
+        : s.pending ? h("span", { class: "badge" }, `${num(s.pending)} queued`)
+        : h("span", { class: "muted" }, "up to date");
+      return h("tr", null, h("td", null, label.replace(/ \(.*\)$/, "")), h("td", null, state),
+        h("td", { class: "n" }, s.enabled && s.pending ? num(s.pending) : ""),
+        h("td", { class: "n" }, num(s.processed_last_hour)),
+        h("td", { class: "n" }, s.failed ? h("span", { title: s.last_error || "" }, num(s.failed)) : ""));
+    });
+    const eps = enr.ollama.endpoints.map(e => h("span", { class: "sys-ep" }, dot(e.healthy ? "ok" : e.healthy === false ? "" : ""), e.name,
+      h("span", { class: "muted small" }, ` ${e.type}${e.healthy ? "" : e.last_error ? " · " + e.last_error : ""}`)));
+    const busy = Object.values(enr.enrichers).some(s => s.current);
+    const failing = Object.values(enr.enrichers).some(s => s.enabled && s.last_error && s.failed);
+    enrStage = systemStage("Enrichment", failing ? "warn" : "ok", [
+      h("div", { class: "muted small" }, busy ? "Working" : "Idle", enr.last_publish_seconds_ago != null ? ` · results published ${secs(enr.last_publish_seconds_ago)} ago` : ""),
+      h("table", { class: "grid sys-grid" }, h("thead", null, h("tr", null, ["Step", "Now", "Queued", "Last hour", "Failed"].map(t => h("th", null, t)))), h("tbody", null, rows)),
+      h("div", { class: "sys-eps" }, h("span", { class: "muted small" }, "AI endpoints, in order: "), eps)]);
+  }
+  return h("div", { class: "sys-flow" }, sources, h("div", { class: "sys-arrow" }, "→"), hubStage, h("div", { class: "sys-arrow" }, "→"), idxStage, h("div", { class: "sys-arrow" }, "→"), enrStage);
+}
+
+function systemGpu(enr, redraw) {
+  const g = enr && enr.gpu;
+  if (!g) return card("GPU PC", "", h("div", { class: "error" }, "The enricher isn't reachable."));
+  const w = g.wake || { state: "off", settings: {} };
+  const [cls, label, explain] = PC_STATES[w.state] || ["", w.state, ""];
+  const extra = w.state === "waking" && w.waiting_seconds != null ? ` (${secs(w.waiting_seconds)} so far, waits up to ${secs(w.settings.wait_seconds)})`
+    : w.state === "no answer" && w.retry_in_seconds != null ? ` Next try in ${secs(w.retry_in_seconds)}.` : "";
+  const agents = Object.entries(g.agent_details || {}).map(([name, a]) => {
+    const t = a.today || {};
+    const models = (a.models || []).map(m => m.name + (m.vram_mb ? ` (${(m.vram_mb / 1024).toFixed(1)} GB)` : "")).join(", ");
+    const run = (a.running || [])[0];
+    return h("div", { class: "sys-agent" },
+      h("div", null, h("b", null, name), h("span", { class: "muted small" }, ` · last check-in ${secs(a.seen_seconds_ago)} ago${a.gpu ? " · " + a.gpu : ""}${a.ollama ? " · Ollama " + a.ollama : ""}${a.version ? "" : " · old agent: update agent.py for more detail"}`)),
+      h("div", { class: "small" }, run ? `Running a ${run.model} job (${secs(run.seconds)})` : "Not running a job",
+        models ? ` · loaded: ${models}` : a.version ? " · no model loaded" : ""),
+      h("div", { class: "muted small" }, `Today: ${num(t.jobs)} jobs${t.failed ? `, ${num(t.failed)} failed` : ""}, ${secs(t.seconds || 0)} of work`,
+        t.last ? ` · last: ${t.last.model}, ${t.last.seconds}s, ${ago(t.last.at)}` : ""));
+  });
+  const events = (g.events || []).slice().reverse().slice(0, 12).map(e => h("li", null, h("span", { class: "muted small" }, new Date(e.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })), " ", e.text));
+  const note = h("span", { class: "save-note" });
+  const wakeBtn = h("button", { class: "btn small", onclick: async () => {
+    try { await send("POST", "/admin/wake", {}); flash(note, "Wake packet sent"); redraw(); } catch (err) { flash(note, err.message, false); }
+  } }, "Wake now");
+  return card("GPU PC", "The PC that runs AI work (summaries, the sensitive check, image descriptions). It sleeps when idle; the NAS wakes it when work is waiting.",
+    h("div", { class: "sys-pc" }, h("span", { class: "badge " + cls }, label), " ", h("span", { class: "muted" }, explain + extra), " ", w.settings.mac ? wakeBtn : null, note),
+    g.has_agent_endpoint ? null : h("p", { class: "error" }, "There's no agent endpoint in AI models › AI endpoints, so no work is sent to a PC."),
+    agents.length ? agents : h("p", { class: "muted small" }, "No agent has checked in since the enricher started."),
+    jobQueue(g, redraw),
+    events.length ? h("details", { class: "sys-events", open: true }, h("summary", null, "Recent"), h("ul", null, events)) : null,
+    wakeSettings(w));
+}
+
+// The job broker: every AI job waiting for or running on the GPU PC, with what holds it up, and the controls
+function jobQueue(g, redraw) {
+  const note = h("span", { class: "save-note" });
+  const act = (method, path, body, done) => async () => {
+    try { const r = await send(method, path, body); flash(note, done(r || {})); redraw(); } catch (err) { flash(note, err.message, false); }
+  };
+  const jobs = g.jobs || [];
+  const rows = jobs.map(j => h("tr", null,
+    h("td", null, j.state === "running" ? h("span", { class: "badge okb" }, "running") : `#${j.position + 1}`),
+    h("td", null, h("div", null, j.purpose || "job", h("span", { class: "muted small" }, ` · ${j.submitter}`)), h("div", { class: "muted small" }, j.model)),
+    h("td", { class: "small" }, j.state === "running" ? `on ${j.agent} for ${secs(j.running_seconds)}` : j.blocked_by),
+    h("td", { class: "n small" }, secs(j.waited_seconds)),
+    h("td", null, h("button", { class: "linkish small", title: j.state === "running" ? "Stop waiting for it (the PC still finishes it)" : "Remove it from the queue",
+      onclick: act("DELETE", `/admin/broker/jobs/${j.id}`, undefined, () => "Cancelled") }, "Cancel"))));
+  const queued = jobs.filter(j => j.state === "queued").length;
+  return h("div", { class: "sys-queue" },
+    h("div", { class: "row" }, h("b", null, "Job queue"),
+      h("span", { class: "muted small" }, `${num(queued)} queued · ${num(g.running_jobs)} running · ${num(g.completed_jobs)} done · ${num(g.cancelled_jobs)} cancelled since the enricher started`),
+      g.paused ? h("span", { class: "badge warn" }, "paused") : null,
+      h("button", { class: "btn small", onclick: act("POST", "/admin/broker/pause", { paused: !g.paused }, r => r.paused ? "Paused" : "Resumed"),
+        title: g.paused ? "Let the PC take jobs again" : "Stop giving jobs to the PC; the enricher's work falls back to the NAS" }, g.paused ? "Resume" : "Pause"),
+      queued ? h("button", { class: "btn small", onclick: () => confirm(`Remove all ${queued} queued jobs?`) && act("POST", "/admin/broker/clear", {}, r => `Cleared ${r.cleared}`)() }, "Clear queue") : null,
+      note),
+    rows.length ? h("table", { class: "grid sys-grid" }, h("thead", null, h("tr", null, ["", "Job", "Waiting on", "Age", ""].map(t => h("th", null, t)))), h("tbody", null, rows))
+      : h("p", { class: "muted small" }, "Nothing queued."));
+}
+
+function wakeSettings(w) {
+  const s = w.settings || {};
+  const on = h("input", { type: "checkbox", checked: !!s.enabled });
+  const mac = h("input", { value: s.mac || "", placeholder: "00:11:22:33:44:55", size: 18 });
+  const bcast = h("input", { value: s.broadcast || "", placeholder: "192.168.1.255", size: 15 });
+  const wait = h("input", { type: "number", min: 10, max: 3600, value: s.wait_seconds, style: "width:5em" });
+  const retry = h("input", { type: "number", min: 1, max: 1440, value: s.retry_minutes, style: "width:4em" });
+  const fb = h("select", null, Object.entries(w.fallbacks || {}).map(([k, v]) => h("option", { value: k, selected: k === s.fallback }, v)));
+  const note = h("span", { class: "save-note" });
+  const save = h("button", { class: "btn small", onclick: async () => {
+    try {
+      await send("PATCH", "/admin/config/wake", { enabled: on.checked, mac: mac.value.trim(), broadcast: bcast.value.trim(),
+        wait_seconds: +wait.value, retry_minutes: +retry.value, fallback: fb.value });
+      flash(note, "Saved");
+    } catch (err) { flash(note, err.message, false); }
+  } }, "Save");
+  return h("details", { class: "sys-wake", open: !s.mac },
+    h("summary", null, "Wake-on-LAN settings"),
+    h("p", { class: "muted small" }, "offload/install-windows.ps1 or install-linux.sh on the PC prints the two addresses. While the PC wakes, AI work waits for it; after the wait it runs on the fallback below."),
+    h("div", { class: "row" }, h("label", null, on, " Wake the PC when AI work is waiting")),
+    h("div", { class: "row" }, h("label", null, "Network-card address ", mac), h("label", null, "Broadcast address ", bcast)),
+    h("div", { class: "row" }, h("label", null, "Wait up to ", wait, " seconds"), h("label", null, "After no answer, try again in ", retry, " min")),
+    h("div", { class: "row" }, h("label", null, "When the PC isn't there, run AI work on ", fb)),
+    h("div", { class: "row" }, save, note));
+}
+
+async function systemCard(root, nav) {
+  const body = h("div");
+  let timer = null, editing = false;
+  const draw = async () => {
+    if (timer && !document.body.contains(body)) return clearInterval(timer);  // the page was left
+    // don't replace the settings form while it's being edited
+    if (editing || body.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
+    const [hub, idx, enr] = await Promise.all([api(`${HUB}/admin`).catch(() => null), api("/status").catch(() => null), api("/admin/status").catch(() => null)]);
+    const openWake = body.querySelector(".sys-wake")?.open;
+    body.replaceChildren(
+      card("Pipeline", "Where your notes go: collectors send them to the hub, the search index picks them up, and enrichment adds summaries, meaning search and the sensitive check. Refreshes every 5 seconds.",
+        systemPipeline(hub, idx, enr)),
+      systemGpu(enr, draw));
+    if (openWake !== undefined) { const d = body.querySelector(".sys-wake"); if (d) d.open = openWake; }
+  };
+  body.addEventListener("focusin", () => { editing = true; });
+  body.addEventListener("focusout", () => { editing = false; });
+  await draw();
+  timer = setInterval(draw, 5000);
+  return body;
 }
 
 // ---------------------------------------------------------------- admin: sources and connectors (hub)

@@ -11,7 +11,7 @@ from pathlib import Path
 from ..searchindex import SnapshotReader, _prune
 from .db import MAX_ATTEMPTS, EnrichDB, fingerprint
 from .enrichers import Enricher, Input
-from .ollama import Ollama
+from .ollama import FALLBACK, Ollama
 
 log = logging.getLogger("notesearch.enricher")
 
@@ -55,7 +55,8 @@ class Worker:
         self.blobs = published / "blobs"
         self.out_dir = out_dir
         self.wake = _Wake()
-        self.status = {name: {"pending": None, "current": None, "last_error": None} for name in enrichers}
+        self.status = {name: {"pending": None, "current": None, "last_error": None, "waiting": None}
+                       for name in enrichers}
         self._inputs: dict[str, list[Input]] = {}
         self._inputs_key = None
         self._inputs_lock = threading.Lock()
@@ -139,16 +140,33 @@ class Worker:
             wake.clear()
 
     def _run_enricher(self, name: str) -> bool:
+        # background AI work falls back where the wake settings say when the GPU PC is not there
+        fallback = self.edb.wake_settings()["fallback"] if hasattr(self.edb, "wake_settings") else None
+        token = FALLBACK.set(fallback)
+        try:
+            return self._run_enricher_now(name)
+        finally:
+            FALLBACK.reset(token)
+
+    def _run_enricher_now(self, name: str) -> bool:
         enricher = self.enrichers[name]
         settings = self.edb.settings(name)
         if not settings["enabled"]:
-            self.status[name].update(pending=None, current=None)
+            self.status[name].update(pending=None, current=None, waiting=None)
             return False
         todo = self.pending(name, settings)
         self.status[name]["pending"] = len(todo)
         if not todo:
+            self.status[name]["waiting"] = None
             return False
         model = enricher.model(settings)
+        waker = getattr(self.ollama, "waker", None)
+        if model and name in LANES["ai"] and waker is not None and self.ollama.has_agent() \
+                and not self.ollama.queue.paused and waker.hold():
+            # the GPU PC is being woken: leave the work for it (the lane looks again in IDLE_SLEEP seconds)
+            self.status[name]["waiting"] = "waiting for the GPU PC to wake"
+            return False
+        self.status[name]["waiting"] = None
         if model:
             if not self.ollama.available():
                 self.status[name]["last_error"] = "Ollama is not reachable"

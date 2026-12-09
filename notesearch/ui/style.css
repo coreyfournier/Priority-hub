@@ -799,3 +799,29 @@ details.repo summary > * { min-width: 0; }
 .sens-bar { margin-top: 6px; font-size: 12.5px; }
 .veil.quiet { min-height: 0; }
 .veil.inline.quiet > .veil-content { max-width: 10em; }
+
+/* Settings › System */
+.sys-flow { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
+.sys-stage { flex: 1 1 200px; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; background: var(--panel); }
+.sys-stage:last-child { flex: 3 1 420px; }
+.sys-stage h3 { font-size: 14px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
+.sys-arrow { align-self: center; color: var(--faint); font-size: 18px; }
+@media (max-width: 900px) { .sys-arrow { display: none; } }
+.sys-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
+.sys-dot.ok { background: var(--ok); }
+.sys-dot.warn { background: var(--warn); }
+.sys-dot.bad { background: #c4362c; }
+.sys-list { list-style: none; padding: 0; margin: 6px 0; font-size: 13px; }
+.sys-list li { display: flex; gap: 6px; align-items: baseline; padding: 2px 0; overflow-wrap: anywhere; }
+.sys-list li .sys-dot { align-self: center; }
+.sys-grid td, .sys-grid th { padding: 4px 6px; }
+.sys-eps { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; font-size: 13px; }
+.sys-ep { display: inline-flex; gap: 5px; align-items: center; }
+.sys-pc { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.sys-agent { border-top: 1px solid var(--line); padding: 8px 0; }
+.sys-events ul { list-style: none; padding: 0; margin: 6px 0; font-size: 13px; }
+.sys-events li { padding: 2px 0; }
+.sys-wake { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.sys-wake .row { margin: 6px 0; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.sys-queue { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.sys-queue .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
