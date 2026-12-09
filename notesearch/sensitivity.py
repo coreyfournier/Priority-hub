@@ -49,6 +49,45 @@ CATEGORIES = {"hr": "HR / personnel", "layoffs": "Layoffs / reorg", "pay": "Pay"
 WINDOW = 300        # characters kept on each side of a word
 MAX_EXCERPT = 3500  # characters the model reads at most
 
+# Credentials (tokens, keys, passwords, client ids) are found by their shape alone, with no model: a match blurs the
+# document at once, whatever its kind and even with the model's check turned off. A change here needs a new
+# CREDENTIALS_VERSION: every document is scanned again, and the model's verdicts stay.
+CREDENTIALS_VERSION = "1"
+CREDENTIALS = "credentials"  # the category, and the scan's mark in place of a fingerprint
+_VALUE = r"[\"'`]?([A-Za-z0-9][A-Za-z0-9._~+/=-]{15,})"  # a token-like value: 16+ characters, no spaces or ${...}
+_LABELLED = [
+    # a label, then ":", "=" or "is", then the value ("Client ID: ...", "api_key = ...", "Bearer Token: ...")
+    re.compile(r"\b(?:(?:bearer|access|refresh|id|auth|sas)[ _-]?token|token|api[ _-]?key|apikey|secret(?:[ _-]?key)?|"
+               r"client[ _-]?(?:id|secret)|app(?:lication)?[ _-]?(?:id|secret)|subscription[ _-]?key|"
+               r"account[ _-]?key|access[ _-]?key(?:[ _-]?id)?|private[ _-]?key|pat|personal access token)"
+               r"[\"'`]?\s*(?:[:=]|=>|\bis\b)\s*" + _VALUE, re.I),
+    re.compile(r"\bbearer\s+" + _VALUE, re.I),  # Authorization: Bearer ...
+    re.compile(r"\b(?:password|passwd|pwd|passcode)[\"'`]?\s*(?:[:=]|\bis\b)\s*[\"'`]?(\S{6,})", re.I),
+]
+_KNOWN = re.compile("|".join([  # shapes that are credentials with no label
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY",
+    r"\bgh[pousr]_[A-Za-z0-9]{30,}", r"\bgithub_pat_[A-Za-z0-9_]{30,}", r"\bglpat-[A-Za-z0-9_-]{20,}",
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}", r"\bxox[abposr]-[A-Za-z0-9-]{10,}",
+    r"\bAIza[0-9A-Za-z_-]{35}", r"\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}",  # a JWT
+    r"\b(?:AccountKey|SharedAccessKey)=[^;\s]{8,}", r"\bsig=[A-Za-z0-9%+/=]{20,}",
+    r"\b[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s@/]{4,}@[\w.-]+",  # user:password@host in a link
+]))
+_PLACEHOLDER = re.compile(r"(?i).*(?:your|here|example|placeholder|redacted|xxxx|\*\*\*|<|>|\.\.\.).*")
+
+
+def _real(value: str) -> bool:
+    """Whether a labelled value looks like a real secret: letters and digits or symbols, not a word or placeholder."""
+    v = value.strip("\"'`.,;:)]}")
+    if len(set(v)) < 5 or _PLACEHOLDER.fullmatch(v):
+        return False
+    return bool(re.search(r"[A-Za-z]", v)) and bool(re.search(r"[^A-Za-z]", v))
+
+
+def credentials(title: str, text: str) -> bool:
+    """Whether the document holds a token, key, password or client id."""
+    s = f"{title or ''}\n{text or ''}"
+    return bool(_KNOWN.search(s)) or any(_real(m.group(1)) for pat in _LABELLED for m in pat.finditer(s))
+
 
 # Work tracking and code are never checked (their words are about systems, not people): pull requests, work items and
 # Claude artifacts. Your own marks still count on them.

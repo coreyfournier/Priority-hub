@@ -216,4 +216,41 @@ ok(set(core.sensitive(user=1)["docs"]) == {ids["plain"]}, "with the check off, o
 web = TestClient(server.Auth(server.build_http_app(), "m" * 40, web_open=True, admin_token=ADMIN))
 ok(set(web.get("/api/v1/sensitive").json()["docs"]) == {ids["plain"]}, "the open web UI gets the owner's")
 ok(web.get("/api/v1/sensitive", headers=as2).json() == core.sensitive(user=2), "a person gets only their own")
+
+# ------------------------------------------------------------------ 5. credentials: by their shape, no model
+# (made-up values only)
+
+for text in ["Bearer Token: Zq8Lm2Xv9Tn4Rb7Kc1Wd5Hs\nClientID: Pa3Nf6Jq0Ye8Uk2Mt4",
+             "curl -H 'Authorization: Bearer Ab12Cd34Ef56Gh78Ij90'", "api_key = \"k3y-Th1s-1s-n0t-R3al-0k\"",
+             "password: Tr0ub4dor&3", "client_secret=Qw3rTy-Ui0pAs-Df9Gh", "token is 9f8e7d6c5b4a39281706aabb",
+             "export GH=ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "-----BEGIN RSA PRIVATE KEY-----",
+             "postgres://app:" + "S3cretPw@db.local:5432/main", "AWS key AKIA" + "ABCDEFGHIJ234567"]:
+    ok(sensitivity.credentials("Notes", text), f"a credential: {text[:30]!r}")
+for text in ["The bearer token expires after an hour; ask for a new one.", "token: YOUR_API_KEY_HERE",
+             "password: <your password>", "Set client_id = ${{ secrets.CLIENT_ID }} in the workflow",
+             "Reset your password: go to settings", "token count: 1234567890123456", "api_key = ****************",
+             "the client id is stored in Key Vault", "Use the access token from the login response",
+             "secret: xxxxxxxxxxxxxxxxxxxx", "The PAT is in the team password manager"]:
+    ok(not sensitivity.credentials("Notes", text), f"not a credential: {text[:40]!r}")
+
+db.upsert("teams-agent", [clean_item({"id": "k1", "kind": "chat", "title": "Partner files",
+                                      "body": "Files are on the share. Bearer Token: Zq8Lm2Xv9Tn4Rb7Kc1Wd5Hs "
+                                              "ClientID: Pa3Nf6Jq0Ye8Uk2Mt4", "occurred": 1796100000}),
+                          clean_item({"id": "k2", "kind": "pull_request", "title": "Add the sync job",
+                                      "body": "config: api_key = \"k3y-Th1s-1s-n0t-R3al-0k\"", "occurred": 1796100000})])
+cred = {i["title"]: i["item_id"] for i in db.recent_items(None, 20) if i["title"] in ("Partner files", "Add the sync job")}
+pub.publish()
+ix.sync()
+s = core.sensitive(user=1)["docs"]
+ok(all(s.get(d, {}).get("category") == "credentials" and s[d]["by"] == "pattern" for d in cred.values()),
+   f"credentials are blurred with the model's check off, in a pull request too {s}")
+inputs, _, _ = run_check()
+ok(not set(cred.values()) & {i.key for i in inputs}, "the model never reads credentials")
+publish_enrichment(results)
+ix.sync()
+ok(core.sensitive(user=1)["docs"].get(cred["Partner files"], {}).get("category") == "credentials", "and with it on")
+client.put("/sensitivity", headers=as1, json={"doc_id": cred["Partner files"], "mark": "clear"})
+pub.publish()
+ix.sync()
+ok(cred["Partner files"] in core.sensitive(user=1)["cleared"], "your mark wins over the pattern too")
 print("all good")

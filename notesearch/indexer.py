@@ -385,10 +385,11 @@ class Indexer:
         """Scan changed documents for sensitive words, then rebuild what the web UI blurs: the model's verdict on
         those words' passages (when it read the current ones), "unchecked" until it has, and the user's own marks
         over both. The scan is redone for every document when the word list changes."""
-        if store.get_meta(self.conn, "sensitivity_words") != sensitivity.WORDS_VERSION:
+        version = f"{sensitivity.WORDS_VERSION}.{sensitivity.CREDENTIALS_VERSION}"
+        if store.get_meta(self.conn, "sensitivity_words") != version:
             self.conn.execute("DELETE FROM sensitivity_scan")
             rows = self.conn.execute("SELECT doc_id, title, text, encrypted, category, notebook FROM documents")
-            store.set_meta(self.conn, "sensitivity_words", sensitivity.WORDS_VERSION)
+            store.set_meta(self.conn, "sensitivity_words", version)
         elif touched:
             marks = ",".join("?" * len(touched))
             self.conn.execute(f"DELETE FROM sensitivity_scan WHERE doc_id IN ({marks})", list(touched))
@@ -399,7 +400,12 @@ class Indexer:
             rows = []
         found = []
         for r in rows:
-            skip = r["encrypted"] or not sensitivity.checked(r["category"], r["notebook"])
+            if r["encrypted"]:
+                continue
+            if sensitivity.credentials(r["title"], r["text"]):  # any kind; no model needed
+                found.append((r["doc_id"], sensitivity.CREDENTIALS))
+                continue
+            skip = not sensitivity.checked(r["category"], r["notebook"])
             ex = "" if skip else sensitivity.excerpt(r["title"], r["text"])
             if ex:
                 found.append((r["doc_id"], sensitivity.fingerprint(r["title"], ex)))
@@ -409,9 +415,12 @@ class Indexer:
         # None: the check is turned off, and only the user's marks count
         checked = by_kind.get("sensitivity", {}) if "sensitivity" in self._enrich_enabled else None
         owners = dict(self.conn.execute("SELECT doc_id, user_id FROM documents"))
-        out = {}
+        out = {doc_id: ("sensitive", sensitivity.CREDENTIALS, "a token, key or password", "pattern")
+               for (doc_id,) in self.conn.execute("SELECT doc_id FROM sensitivity_scan WHERE fp = ?",
+                                                  (sensitivity.CREDENTIALS,))}
         if checked is not None:
-            for doc_id, fp in self.conn.execute("SELECT doc_id, fp FROM sensitivity_scan"):
+            for doc_id, fp in self.conn.execute("SELECT doc_id, fp FROM sensitivity_scan WHERE fp != ?",
+                                                (sensitivity.CREDENTIALS,)):
                 text, data = checked.get(doc_id, ("", {}))
                 if text and data.get("fp") == fp:
                     if text == "sensitive":

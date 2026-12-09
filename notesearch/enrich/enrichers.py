@@ -410,8 +410,8 @@ class Sensitivity(Enricher):
         out = []
         for r in db.execute("SELECT doc_id, title, text, category, notebook FROM documents WHERE encrypted = 0 "
                             "ORDER BY modified DESC"):
-            if not sensitivity.checked(r["category"], r["notebook"]):
-                continue
+            if not sensitivity.checked(r["category"], r["notebook"]) or sensitivity.credentials(r["title"], r["text"]):
+                continue  # credentials are blurred by the index without the model
             ex = sensitivity.excerpt(r["title"], r["text"])
             if ex:
                 fp = sensitivity.fingerprint(r["title"], ex)

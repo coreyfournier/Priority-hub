@@ -153,7 +153,7 @@ function hl(text, words) {
 }
 
 // ---------------------------------------------------------------- sensitive content
-// Notes, chats and mail that may be sensitive (HR matters, layoffs, someone's pay or health, legal) are blurred until
+// Notes, chats and mail that may be sensitive (HR matters, layoffs, someone's pay or health, legal, credentials) are blurred until
 // you click them, so they don't show on a shared screen. Which ones: GET /sensitive (the enricher's check and your own
 // marks, from the search index). What you show stays shown until the page reloads.
 
@@ -161,7 +161,7 @@ let SENS = {}, SENS_CLEARED = new Set(), SENS_PREFIX = "";
 const SENS_LOCAL = new Map();  // your marks from this page, until the index has them: doc id -> {mark, at}
 const sensShown = new Set();   // doc ids you chose to show
 const SENS_LABEL = { hr: "HR / personnel", layoffs: "Layoffs / reorg", pay: "Pay", health: "Health / personal", legal: "Legal",
-  unsure: "May be sensitive", unchecked: "Not checked yet", marked: "Marked by you" };
+  credentials: "Credentials", unsure: "May be sensitive", unchecked: "Not checked yet", marked: "Marked by you" };
 
 async function loadSensitive() {
   try {

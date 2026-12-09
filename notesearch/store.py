@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS sensitive (
     doc_id   TEXT PRIMARY KEY REFERENCES documents (doc_id) ON DELETE CASCADE,
     user_id  INTEGER NOT NULL,
     state    TEXT NOT NULL,      -- sensitive, or clear (only when the user said so)
-    category TEXT NOT NULL,      -- hr, layoffs, pay, health, legal, unsure, unchecked, marked
+    category TEXT NOT NULL,      -- hr, layoffs, pay, health, legal, credentials, unsure, unchecked, marked
     reason   TEXT NOT NULL DEFAULT '',
     by       TEXT NOT NULL       -- model, words (not checked yet), you
 );
