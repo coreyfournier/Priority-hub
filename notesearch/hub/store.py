@@ -71,6 +71,7 @@ CONNECTOR_TYPES = {
 
 HUB_DEFAULTS = {
     "index_notes": False,      # the new note store is not searched until this is turned on
+    "mcp_write_notes": False,  # Claude may create notes and add to them through the MCP tools (never delete)
     "index_connectors": {},    # connector name -> bool (default True: ingested items are searched)
     # PR reviews: which AI endpoint and models (the enricher's spend limits apply)
     "review_endpoint": "cloud",
@@ -316,8 +317,8 @@ class HubDB:
                 raise ValueError(f"unknown setting {key}")
             if key in SYSTEM_SETTINGS and not admin:
                 raise ValueError(f"{key} is shared by everyone; only an admin can change it")
-            if key == "index_notes" and not isinstance(value, bool):
-                raise ValueError("index_notes must be true or false")
+            if key in ("index_notes", "mcp_write_notes") and not isinstance(value, bool):
+                raise ValueError(f"{key} must be true or false")
             if key == "ask_max_steps" and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 20):
                 raise ValueError("ask_max_steps must be 1-20")
             if key in ("review_endpoint", "review_model", "planner_model", "ask_model") and (

@@ -33,7 +33,7 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 | Area | What you get |
 |---|---|
 | **Search** | Hybrid search (BM25 words, phrases, and embeddings for meaning) over note sections and ingested items. Filters for person, notebook, dates and kind. Snippets also match text found in images and linked pages. |
-| **Claude (MCP)** | MCP tools such as `search_notes`, `get_note`, `notes_on_date`, `open_action_items`, `meeting_next_steps`, `whats_next`, `search_code`, `read_code_file`, `list_repos` and `list_people`. |
+| **Claude (MCP)** | MCP tools such as `search_notes`, `get_note`, `notes_on_date`, `open_action_items`, `meeting_next_steps`, `whats_next`, `search_code`, `read_code_file`, `list_repos` and `list_people`; when you allow it, `create_note`, `append_to_note`, `update_note` and `add_attachment` for the Notes tab (never delete). |
 | **Web app** | Focus, Ask, To-dos, Reviews, Search, Browse, People, Code and Settings. No build step; installable on a phone's home screen. |
 | **Focus** | A ranked list (P1-P4) of what's waiting on you: to-dos, meeting next steps, chats and email that ask something of you, PR review replies, automated reports (with day and week changes), each with its reasons. Pin, snooze, reorder, mark done. |
 | **Ask** | An agent that searches your notes, chats and code, cites sources, keeps history, and can be scoped to a Focus item, a message or a PR review. |

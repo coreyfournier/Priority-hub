@@ -1912,6 +1912,7 @@ async function openEditor(main, id) {
       h("button", { class: "btn small back", onclick: () => go("notes", {}) }, "‹ Notes"),
       veil(title, hubNoteDocId(id), true),
       h("div", { class: "ed-meta" }, notebook, tags, status,
+        n.edited_by === "claude" ? h("span", { class: "badge", title: "The last change came from Claude through the MCP tools; History has the version before it" }, "last change by Claude") : null,
         h("button", { class: "btn small", onclick: () => showHistory(main, id, body, changed) }, "History"),
         h("button", { class: "btn small", onclick: async () => {
           if (!confirm("Move this note to the trash? (It stays in the notes folder's .trash.)")) return;
@@ -1963,7 +1964,7 @@ async function showHistory(main, id, body, changed) {
     view.replaceChildren(h("div", { class: "row-btns" },
       h("button", { class: "btn primary small", onclick: () => { body.value = ver.body; changed(); box.remove(); } }, "Restore this version")),
       ...renderMarkdown(ver.body, id));
-  } }, fmtDateTime(v.saved))));
+  } }, fmtDateTime(v.saved), v.by === "claude" ? h("span", { class: "badge", title: "Saved by Claude through the MCP tools" }, " by Claude") : null)));
   box.append(h("div", { class: "history-panel" }, h("div", { class: "history-cols" }, list, view)));
   document.body.append(box);
 }
@@ -2162,10 +2163,11 @@ async function sourcesCard() {
   catch (err) { return card("Sources and connectors", null, h("div", { class: "error" }, err.message)); }
   const s = hub.settings;
   const note = h("span", { class: "save-note" });
-  const toggleNotes = h("input", { type: "checkbox", checked: s.index_notes, onchange: async e => {
-    try { await send("PATCH", `${HUB}/admin/settings`, { index_notes: e.target.checked }); flash(note, "Saved"); }
+  const toggle = key => h("input", { type: "checkbox", checked: s[key], onchange: async e => {
+    try { await send("PATCH", `${HUB}/admin/settings`, { [key]: e.target.checked }); flash(note, "Saved"); }
     catch (err) { flash(note, err.message, false); e.target.checked = !e.target.checked; }
   } });
+  const toggleNotes = toggle("index_notes"), toggleWrite = toggle("mcp_write_notes");
   const editor = h("div");
   let repos = [];
   try { repos = (await api(`${HUB}/admin/repos`)).repos; } catch { /* shown per connector as none */ }
@@ -2179,6 +2181,8 @@ async function sourcesCard() {
   return card("Sources and connectors",
     "Connectors pull email, calendar, Teams chats, meeting transcripts, Confluence pages and Azure DevOps items into search. Each runs on a collector: \"nas\" (the container on the NAS) or another computer such as your work PC. Sign-in prompts appear here.",
     h("div", { class: "row" }, h("label", { class: "inline" }, toggleNotes, " Search the new notes (beta Notes tab)"), note),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: create notes, add to them, change exact passages and attach files. Never delete; every change is in the note's history, marked \"by Claude\"; at most 60 changes an hour." },
+      toggleWrite, " Let Claude write notes (Notes tab only; never deletes)")),
     h("h3", { class: "sub-h" }, "Collectors"), ...collectors,
     collectorSetup(hub),
     h("h3", { class: "sub-h" }, "Connectors"),

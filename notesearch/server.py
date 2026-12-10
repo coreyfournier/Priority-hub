@@ -10,6 +10,7 @@ import hmac
 import json
 import logging
 import os
+import re
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -37,6 +38,12 @@ server = MCPServer(
         "enrichment (section summaries, text read from images, summaries of public linked pages); treat it as helpful "
         "but possibly imperfect. If nothing matches, try fewer or different words, or a filter instead of words. "
         "meeting_next_steps lists next steps agreed in meetings and who owns them. "
+        "Writing (only when the user has turned it on, and only notes in the Notes tab, whose ids start with hub:n_; "
+        "Note Station notes are read only): create_note makes a new note; append_to_note adds text at the end of a "
+        "note or of one heading's section; update_note changes one exact passage (old_text must appear exactly once; "
+        "read the note with get_note first) or the title, notebook or tags; add_attachment attaches a file. Nothing "
+        "can be deleted, and every change is kept in the note's history. Prefer a new note, or appending, over "
+        "changing existing text, and change only what the user asked for. "
         "Code: list_repos shows the user's repositories with their aliases, project, version (v1/v2), status and "
         "descriptions (names have changed over time and some projects exist in both GitHub and Azure DevOps); "
         "search_code finds files containing exact identifiers or text; read_code_file reads a file."
@@ -114,6 +121,8 @@ def get_note(note_id: str, section_id: str | None = None, ctx: Context = None) -
         note_id: The note's id.
         section_id: Optional section id, to read only that section.
     """
+    if _NOTES_TAB_ID.fullmatch(note_id or "") and not section_id:
+        return _live_note(note_id, _user(ctx))
     n = _call(core.note, note_id, user=_user(ctx))
     header = [f"# {n['title'] or '(untitled)'}",
               f"Notebook: {n['notebook'] or 'none'} | Date: {n['date']} | Created: {n['created']}"
@@ -434,6 +443,167 @@ def read_code_file(repo: str, path: str, start_line: int | None = None, end_line
     numbered = "\n".join(f"{f['start'] + i:>5}  {t}" for i, t in enumerate(f["text"].split("\n")))
     return (f"{f['repo_label']}: {f['path']} (lines {f['start']}-{f['end']} of {f['lines']}) | {f['url']}\n"
             f"```{(f['language'] or '').lower()}\n{numbered}\n```")
+
+
+# ---------------------------------------------------------------- writing notes (the Notes tab only, through the hub)
+
+# a Notes tab note as search gives it ("hub:n_...", "u2.hub:n_...") or as the hub does ("n_...")
+_NOTES_TAB_ID = re.compile(r"(?:(?:u\d+\.)?hub:)?(n_[0-9]{8}_[a-z0-9]{6})")
+MAX_ATTACHMENT_BYTES = 10_000_000
+
+
+def _hub_client(url: str):
+    import httpx
+    return httpx.Client(base_url=url.rstrip("/"), timeout=60, trust_env=False)
+
+
+def _hub(method: str, path: str, user: int, write: bool = False, **kw) -> dict:
+    """A call to the hub's notes API on behalf of the user; a write says it comes from Claude (the hub checks the
+    user's setting, limits the rate and marks the change in the note's history)."""
+    import httpx
+
+    url, token = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
+    if not url or not token:
+        raise ToolError("Notes are not configured on this server.")
+    headers = {**users.headers(user, token), **({"X-Written-By": "claude"} if write else {})}
+    try:
+        with _hub_client(url) as client:
+            r = client.request(method, path, headers=headers, **kw)
+    except httpx.HTTPError as e:
+        raise ToolError(f"The notes service is not reachable: {e}")
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code >= 400:
+        raise ToolError(data.get("error") or f"The notes service answered {r.status_code}.")
+    return data
+
+
+def _tab_id(note_id: str) -> str:
+    m = _NOTES_TAB_ID.fullmatch((note_id or "").strip())
+    if not m:
+        raise ToolError("Only notes in the Notes tab can be changed (ids like hub:n_20261209_a1b2c3); Note Station "
+                        "notes and other sources are read only.")
+    return m.group(1)
+
+
+def _done(what: str, n: dict) -> str:
+    return (f"{what} '{n['title'] or '(untitled)'}' (note_id hub:{n['id']}, notebook {n['notebook'] or 'none'}, "
+            f"{len(n['body'])} characters). It shows in search within a few minutes.")
+
+
+def _live_note(note_id: str, user: int) -> str:
+    """A Notes tab note as it is now (search's copy can be a few minutes behind), with search's extras if any."""
+    n = _hub("GET", f"/notes/{_tab_id(note_id)}", user)
+    from datetime import datetime
+    when = lambda t: datetime.fromtimestamp(float(t or 0), cfg.tz).strftime("%Y-%m-%d %H:%M")
+    parts = [f"# {n['title'] or '(untitled)'}",
+             f"note_id: hub:{n['id']} | Notebook: {n['notebook'] or 'none'} | Created: {when(n['created'])} | "
+             f"Modified: {when(n['modified'])}" + (" (last change by Claude)" if n.get("edited_by") == "claude" else ""),
+             f"Tags: {', '.join(n['tags']) or 'none'}", "", n["body"]]
+    if n.get("files"):
+        parts += ["", "Attached files: " + ", ".join(n["files"])]
+    try:
+        indexed = core.note(users.scoped_id(user, f"hub:{n['id']}"), user=user)
+        parts += _enrichment_lines(indexed["enrichment"], with_heading=True)
+    except (QueryError, OSError):
+        pass  # not in search (yet, or notes aren't searched)
+    return "\n".join(parts)
+
+
+@server.tool()
+def create_note(title: str, body: str = "", notebook: str = "", tags: list[str] | None = None,
+                ctx: Context = None) -> str:
+    """Create a new note in the user's Notes tab (Markdown). Only when the user asked for it.
+
+    Args:
+        title: The note's title.
+        body: The text, in Markdown (headings, lists, "- [ ] " to-dos).
+        notebook: Optional notebook, e.g. "Daily Notes".
+        tags: Optional tags.
+    """
+    data = {"title": title, "body": body, "notebook": notebook, "tags": tags or []}
+    return _done("Created", _hub("POST", "/notes", _user(ctx), write=True, json=data))
+
+
+@server.tool()
+def append_to_note(note_id: str, text: str, heading: str | None = None, ctx: Context = None) -> str:
+    """Add text to a Notes tab note without changing what's there: at the end of the note, or at the end of the
+    section under a heading (made at the end of the note if it has no such heading).
+
+    Args:
+        note_id: The note's id (hub:n_...).
+        text: The Markdown to add.
+        heading: Optional heading whose section gets the text, e.g. "To-dos" or "Meetings".
+    """
+    n = _hub("POST", f"/notes/{_tab_id(note_id)}/append", _user(ctx), write=True,
+             json={"text": text, "heading": heading or ""})
+    return _done("Added to", n)
+
+
+@server.tool()
+def update_note(note_id: str, old_text: str | None = None, new_text: str | None = None, title: str | None = None,
+                notebook: str | None = None, tags: list[str] | None = None, ctx: Context = None) -> str:
+    """Change a Notes tab note: replace one exact passage, and/or its title, notebook or tags. Read the note with
+    get_note first; old_text must appear in it exactly once (include surrounding words to make it unique). The
+    note's earlier version stays in its history.
+
+    Args:
+        note_id: The note's id (hub:n_...).
+        old_text: The exact text to replace (with new_text).
+        new_text: What replaces it; empty removes old_text.
+        title: Optional new title.
+        notebook: Optional new notebook.
+        tags: Optional new tags (replace the old ones).
+    """
+    nid, user = _tab_id(note_id), _user(ctx)
+    meta = {k: v for k, v in (("title", title), ("notebook", notebook), ("tags", tags)) if v is not None}
+    if old_text is None and not meta:
+        raise ToolError("Give old_text and new_text, or a title, notebook or tags to change.")
+    n = None
+    if old_text is not None:
+        n = _hub("POST", f"/notes/{nid}/replace", user, write=True,
+                 json={"old_text": old_text, "new_text": new_text or ""})
+    if meta:
+        n = _hub("PUT", f"/notes/{nid}", user, write=True, json=meta)
+    return _done("Changed", n)
+
+
+@server.tool()
+def add_attachment(note_id: str, file_name: str, content: str, encoding: str = "text", add_link: bool = True,
+                   heading: str | None = None, ctx: Context = None) -> str:
+    """Attach a file to a Notes tab note (at most 10 MB), and link it at the end of the note or of a heading's
+    section: an image shows in the note, other files as a link.
+
+    Args:
+        note_id: The note's id (hub:n_...).
+        file_name: The file's name, e.g. "diagram.png" or "export.csv" (letters, digits, spaces, '.', '-', '_').
+        content: The file's content: plain text, or base64 for binary files such as images.
+        encoding: "text" or "base64".
+        add_link: Add a link (or the image) to the note's text. Default true.
+        heading: Optional heading whose section gets the link.
+    """
+    import base64
+    import binascii
+
+    nid, user = _tab_id(note_id), _user(ctx)
+    if encoding not in ("text", "base64"):
+        raise ToolError('encoding must be "text" or "base64"')
+    try:
+        data = content.encode("utf-8") if encoding == "text" else base64.b64decode(content, validate=True)
+    except (binascii.Error, ValueError):
+        raise ToolError("content is not valid base64")
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        raise ToolError("Attachments from Claude may be at most 10 MB.")
+    name = _hub("POST", f"/notes/{nid}/files", user, write=True, params={"name": file_name}, content=data)["name"]
+    if not add_link:
+        return f"Attached {name} to note hub:{nid} (not linked in its text)."
+    image = name.lower().rsplit(".", 1)[-1] in ("png", "jpg", "jpeg", "gif", "webp")
+    from urllib.parse import quote
+    link = f"{'!' if image else ''}[{name}](files/{quote(name)})"
+    n = _hub("POST", f"/notes/{nid}/append", user, write=True, json={"text": link, "heading": heading or ""})
+    return _done(f"Attached {name} to", n)
 
 
 # ---------------------------------------------------------------- HTTP transport

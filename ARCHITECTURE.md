@@ -334,6 +334,16 @@ MCP tools:
   checklist items (checkbox before or after the text) and open Note Station to-dos. Items ticked in a later note are
   hidden, and items copied forward are listed once.
 - `list_people`, `list_notebooks`, `recent_notes`, `get_image`.
+- Writing, for notes in the Notes tab only (Note Station notes are read only), through the hub's notes API. Off
+  until the person turns on "Let Claude write notes" (`mcp_write_notes`); the MCP server marks each call
+  `X-Written-By: claude`, and the hub checks the setting, allows 60 changes an hour, refuses deletes and records
+  `edited_by: claude` in the note's front matter, so its history shows which versions came from Claude.
+  - `create_note(title, body, notebook, tags)`.
+  - `append_to_note(note_id, text, heading)`: at the end of the note or of a heading's section; nothing else changes.
+  - `update_note(note_id, old_text, new_text, title, notebook, tags)`: one exact passage, which must appear once
+    (an edit from a stale copy fails), and/or the note's metadata.
+  - `add_attachment(note_id, file_name, content, encoding, add_link, heading)`: text or base64, up to 10 MB.
+  - `get_note` reads a Notes tab note live from the hub, so an edit starts from its current text.
 
 REST API (`GET`, JSON; `GET /api/v1` lists the endpoints):
 

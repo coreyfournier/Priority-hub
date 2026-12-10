@@ -48,6 +48,7 @@ PUBLISH_EVERY = 5          # seconds between checks for changes to publish
 KEEP_SNAPSHOTS = 3
 MIN_SNAPSHOT_AGE_TO_DELETE = 600
 MAX_ITEMS_PER_POST = 500
+MCP_WRITES_PER_HOUR = 60   # note changes Claude may make through the MCP tools, per person
 COLLECTOR_VERSION = "1"
 
 SNAPSHOT_SCHEMA = """
@@ -572,17 +573,51 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     async def notes_list(request):
         return JSONResponse({"notes": await run_in_threadpool(S(request).notes.list), "indexed": db.settings(U(request))["index_notes"]})
 
+    # Writes from Claude come through the MCP server, which says so with X-Written-By: claude. They need the
+    # person's "mcp_write_notes" setting, are limited per hour (so a runaway loop can't push your own versions out
+    # of a note's history), and are marked in the history. Claude can't delete notes.
+    claude_writes: dict[int, list[float]] = {}
+
+    def writer(request) -> str:
+        if not request.headers.get("x-written-by"):
+            return ""
+        if not db.settings(U(request))["mcp_write_notes"]:
+            raise NoteError("Writing notes from Claude is turned off. Turn it on in Settings › Sources "
+                            "(\"Let Claude write notes\").", 403)
+        now = time.time()
+        recent = [t for t in claude_writes.get(U(request), []) if now - t < 3600]
+        if len(recent) >= MCP_WRITES_PER_HOUR:
+            raise NoteError(f"Claude has made {MCP_WRITES_PER_HOUR} note changes in the last hour; try again later.", 429)
+        claude_writes[U(request)] = recent + [now]
+        return "claude"
+
     async def notes_create(request):
-        return JSONResponse(await run_in_threadpool(S(request).notes.create, await body_json(request)), 201)
+        by = writer(request)
+        return JSONResponse(await run_in_threadpool(S(request).notes.create, await body_json(request), by), 201)
 
     async def notes_get(request):
         return JSONResponse(await run_in_threadpool(S(request).notes.get, request.path_params["note_id"]))
 
     async def notes_update(request):
+        by = writer(request)
         return JSONResponse(await run_in_threadpool(S(request).notes.update, request.path_params["note_id"],
-                                                    await body_json(request)))
+                                                    await body_json(request), by))
+
+    async def notes_append(request):
+        data = await body_json(request)
+        by = writer(request)
+        return JSONResponse(await run_in_threadpool(S(request).notes.append, request.path_params["note_id"],
+                                                    data.get("text"), data.get("heading") or "", by))
+
+    async def notes_replace(request):
+        data = await body_json(request)
+        by = writer(request)
+        return JSONResponse(await run_in_threadpool(S(request).notes.replace_text, request.path_params["note_id"],
+                                                    data.get("old_text"), data.get("new_text"), by))
 
     async def notes_delete(request):
+        if request.headers.get("x-written-by"):
+            return err("Claude can't delete notes", 403)
         await run_in_threadpool(S(request).notes.delete, request.path_params["note_id"])
         return JSONResponse({"deleted": request.path_params["note_id"]})
 
@@ -593,6 +628,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse(S(request).notes.version(request.path_params["note_id"], request.path_params["version"]))
 
     async def notes_upload(request):
+        writer(request)
         data = await request.body()
         name = await run_in_threadpool(S(request).notes.save_file, request.path_params["note_id"],
                                        request.query_params.get("name", ""), data)
@@ -1179,6 +1215,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/notes/{note_id}", notes_call(notes_get), methods=["GET"]),
         Route("/notes/{note_id}", notes_call(notes_update), methods=["PUT"]),
         Route("/notes/{note_id}", notes_call(notes_delete), methods=["DELETE"]),
+        Route("/notes/{note_id}/append", notes_call(notes_append), methods=["POST"]),
+        Route("/notes/{note_id}/replace", notes_call(notes_replace), methods=["POST"]),
         Route("/notes/{note_id}/history", notes_call(notes_history)),
         Route("/notes/{note_id}/history/{version}", notes_call(notes_version)),
         Route("/notes/{note_id}/files", notes_call(notes_upload), methods=["POST"]),
