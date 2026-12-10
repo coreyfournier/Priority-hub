@@ -258,7 +258,11 @@ ok(hits[1] == ["Owner daily"] and hits[2] == ["Second daily"], f"search finds on
 ok(core.search("budget", user=2)["results"][0]["title"] == "Other budget"
    and [r["title"] for r in core.search("budget", user=1)["results"]] == ["Budget", "Budget"],
    "hub documents are searched by their owner only")
-ok(not any("Nobody" in t for t in hits[1] + hits[2]), "Note Station items of an account no user was given are left out")
+ok([r["title"] for r in core.search("pelican", after="2000-01-01", user=1)["results"]] == ["Owner daily"]
+   and core.search("pelican", after="2200-01-01", user=1)["results"] == []
+   and [r["title"] for r in core.search(after="2000-01-01", user=2)["results"]][:1] != [],
+   "an open-ended after date filters without an error")
+ok(not any("Nobody" in t for t in hits[1] + hits[2]),"Note Station items of an account no user was given are left out")
 try:
     core.note("1000001_A", user=2)
     ok(False, "someone else's note can't be opened")

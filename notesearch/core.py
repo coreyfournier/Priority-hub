@@ -161,7 +161,7 @@ def _filters(index, person, on, after, before, notebook, kind, user: int):
         filters.append(tantivy.Query.range_query(
             SCHEMA, "date", tantivy.FieldType.Date,
             day(start) if start else datetime(1970, 1, 1, tzinfo=timezone.utc),
-            day(end) if end else datetime(2999, 1, 1, tzinfo=timezone.utc),
+            day(end) if end else datetime(2200, 1, 1, tzinfo=timezone.utc),  # tantivy dates end in 2262
             include_lower=True, include_upper=False))
     if notebook:
         filters.append(index.parse_query(_quote(notebook), ["notebook"]))
