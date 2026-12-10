@@ -22,6 +22,7 @@ import html
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -1004,6 +1005,7 @@ class Priorities:
             cur = self.db.conn.execute("INSERT INTO priority_notes (user_id, key, title, text, created) VALUES "
                                        "(?, ?, ?, ?, ?)", (self.user, key, (title or "")[:300], text, now))
             self.db.conn.commit()
+        self.db._changed()  # notes are in the search snapshot
         return {"id": cur.lastrowid, "key": key, "title": (title or "")[:300], "text": text, "created": now}
 
     def notes(self, key: str = "", q: str = "", limit: int = 100, offset: int = 0) -> dict:
@@ -1029,6 +1031,7 @@ class Priorities:
             self.db.conn.commit()
         if not n:
             raise KeyError(note_id)
+        self.db._changed()
 
     def set_state(self, key: str, changes: dict, title: str = "") -> None:
         allowed = {"override_score", "band", "pinned", "snoozed_until", "done", "duplicate", "note"}
@@ -1075,3 +1078,15 @@ class Priorities:
         new = max(0.0, min(100.0, new))
         self.set_state(key, {"override_score": new, "band": None}, title=items.get(key, {}).get("title", ""))
         return new
+
+
+def notes_for_snapshot(db, user: int) -> list[dict]:
+    """A person's Focus notes (what they did about an item), for the search snapshot. Notes are never edited, only
+    deleted, so a note's id and time identify its text."""
+    try:
+        with db.lock:
+            rows = db.conn.execute("SELECT id, key, title, text, created FROM priority_notes WHERE user_id = ? "
+                                   "ORDER BY id", (user,)).fetchall()
+    except sqlite3.OperationalError:
+        return []  # Focus has never run here: no table yet
+    return [dict(r) for r in rows]

@@ -599,8 +599,8 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
   the Admin page. Connector code is in `notesearch/collect/`, uses only the standard library, and runs in the NAS
   container or on a work PC (see `notesearch/collect/README.md`).
 - **Publishing:** the hub writes `hub-published/snapshots/<id>/sources.db` with every document that should be
-  searched. That is ingested items whose connector's "Searched" switch is on (the default), plus the new notes only
-  when `index_notes` is on (off by default). The indexer mounts it read-only at `/hub` and syncs it as a second
+  searched. That is ingested items whose connector's "Searched" switch is on (the default), the new notes only
+  when `index_notes` is on (off by default), Ask's documents, and Focus notes. The indexer mounts it read-only at `/hub` and syncs it as a second
   source. Documents are tracked in `items` with category `hub`, added, replaced or deleted by signature, and stored as
   ordinary documents and sections:
   - **Transcripts** are split into parts of about 3,000 characters, with time stamps, and each speaker counts as a
@@ -713,6 +713,12 @@ computed score:
 - pinning, snoozing until a date, or marking done
 - closing as a duplicate (`closed_as = 'duplicate'`): it leaves Focus like a done item, but the Done tab labels it
   and the day's log doesn't count it as done; a duplicate doesn't close the item it was merged into (`same_as`)
+
+**Focus notes** (`priority_notes`): what the user did about an item, written with Note on the item. They stay after
+the item is done or leaves Focus, and are listed in Focus › Notes and read by Ask's `action_notes`. Each note is also
+in the search snapshot as its own document, kind `action_note` (container "Focus notes"), titled with its item's
+title. Search, Ask's `search_notes` and the MCP find it by words or meaning, and the `kind` filter can pick only these.
+Adding or deleting a note publishes a new snapshot; notes are never edited, so the id and time are the signature.
 
 ## Next steps from meetings and notes
 

@@ -40,7 +40,7 @@ _OPERATORS = re.compile(r'["()*:^~]|\b(AND|OR|NOT)\b')
 _URL = re.compile(r"https?://\S+")
 # section kinds: Note Station notes and to-dos, plus documents from the hub (ingested sources and new notes)
 KINDS = ("note", "one_on_one", "todo", "email", "chat", "meeting", "transcript", "page", "work_item", "pull_request",
-         "document")
+         "document", "action_note")
 
 
 class QueryError(Exception):

@@ -71,7 +71,8 @@ SCOPES = ("focus", "todos")
 TOOLS = {
     "search_notes": "Search notes, meeting transcripts, emails, chats, Confluence pages, work items and PRs. args: "
                     "query (words; may be empty when filtering), person, on (YYYY-MM-DD), after, before, kind (note, "
-                    "one_on_one, todo, email, chat, meeting, transcript, page, work_item, pull_request), limit (<= 10)",
+                    "one_on_one, todo, email, chat, meeting, transcript, page, work_item, pull_request, action_note: "
+                    "the user's notes on what they did about Focus items), limit (<= 10)",
     "read_note": "Read a whole note/document or one section of it. args: note_id, section_id (optional)",
     "notes_on_date": "List every note and section from one day. args: date (YYYY-MM-DD)",
     "open_todos": "The user's open to-dos (unchecked checkboxes, Note Station to-dos). args: days (default 30), person",

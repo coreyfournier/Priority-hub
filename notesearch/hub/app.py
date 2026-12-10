@@ -35,6 +35,7 @@ from .. import config, users
 from ..users import OWNER, scoped_id
 from .documents import Documents
 from .documents import for_snapshot as documents_for_snapshot
+from .priority import notes_for_snapshot as action_notes_for_snapshot
 from .code import CodeStore
 from .events import Events, topic_of
 from .notes import NoteError, NoteStore
@@ -207,6 +208,12 @@ class Publisher:
                              (scoped_id(user, f"doc:{d['id']}"), user, "documents", "documents", "ai_document",
                               d["title"], d["text"], "markdown", "", "Documents", json.dumps([]),
                               float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}|{DOCUMENT_TEXT}"))
+            for n in action_notes_for_snapshot(self.db, user):
+                # a Focus note: what the person did about an item; titled with the item, so search shows which
+                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (scoped_id(user, f"act:{n['id']}"), user, "focus", "focus", "action_note",
+                              n["title"] or " ".join(n["text"].split())[:80], n["text"], "markdown", "", "Focus notes", json.dumps([]),
+                              float(n["created"]), float(n["created"]), f"{n['created']:.3f}|1"))
         conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?, ?)", self.db.link_overrides())
         conn.executemany("INSERT INTO sensitivity_marks VALUES (?, ?, ?)", self.db.sensitivity_marks())
         conn.commit()

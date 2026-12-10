@@ -14,7 +14,7 @@ from . import textproc
 PART_CHARS = 3000
 KIND_LABELS = {"email": "Email", "chat": "Teams chat", "meeting": "Meeting", "transcript": "Transcript",
                "page": "Confluence", "work_item": "Work item", "pull_request": "Pull request", "document": "Document",
-               "note": "Note"}
+               "note": "Note", "action_note": "Focus notes"}
 
 _VTT_TIME = re.compile(r"^(\d{1,2}:)?\d{2}:\d{2}([.,]\d{1,3})?\s+-->\s+")
 _VTT_VOICE = re.compile(r"^<v(?:\.[^ >]*)?\s+([^>]+)>(.*?)(?:</v>)?$")

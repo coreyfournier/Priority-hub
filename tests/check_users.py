@@ -218,6 +218,9 @@ except ValueError:
 # ------------------------------------------------------------------ 3. the published snapshot carries owners
 
 db.update_settings({"index_notes": True}, user=1)
+v = db.version
+act = svc(2).priorities.add_note("item:z", "Called the vendor about storage quotas", "Ask the vendor for more quota")
+ok(db.version > v, "a Focus note changes the search snapshot")
 snap = pub.publish()
 s = sqlite3.connect(hub_out / "snapshots" / snap / "sources.db")
 owners = {r[0]: r[1] for r in s.execute("SELECT doc_id, user_id FROM docs")}
@@ -262,7 +265,20 @@ ok([r["title"] for r in core.search("pelican", after="2000-01-01", user=1)["resu
    and core.search("pelican", after="2200-01-01", user=1)["results"] == []
    and [r["title"] for r in core.search(after="2000-01-01", user=2)["results"]][:1] != [],
    "an open-ended after date filters without an error")
-ok(not any("Nobody" in t for t in hits[1] + hits[2]),"Note Station items of an account no user was given are left out")
+found = core.search("quotas vendor", user=2)["results"]
+ok([(r["title"], r["kind"]) for r in found][:1] == [("Ask the vendor for more quota", "action_note")]
+   and "storage **quotas**" in found[0]["snippet"], f"a Focus note is searchable, titled with its item {found[:1]}")
+ok(core.search("quotas", user=1)["results"] == [], "and only by its writer")
+r_kind = core.search(kind="action_note", user=2)["results"]
+ok({r["kind"] for r in r_kind} == {"action_note"} and len(r_kind) == 2
+   and "Ask the vendor for more quota" in [r["title"] for r in r_kind],
+   "Focus notes have a kind of their own")
+svc(2).priorities.delete_note(act["id"])
+pub.publish()
+ok(ix.sync(), "the indexer takes the new hub snapshot")
+core.reader._checked = 0  # read the new index now, not at the next periodic check
+ok(core.search("quotas vendor", user=2)["results"] == [], "a deleted Focus note leaves search")
+ok(not any("Nobody" in t for t in hits[1] + hits[2]), "Note Station items of an account no user was given are left out")
 try:
     core.note("1000001_A", user=2)
     ok(False, "someone else's note can't be opened")

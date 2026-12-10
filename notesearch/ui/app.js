@@ -109,7 +109,7 @@ function isoDay(dt) {
 function kindLabel(kind) {
   return { note: "note", one_on_one: "1:1", todo: "to-do", email: "email", chat: "Teams chat", meeting: "meeting",
     transcript: "transcript", page: "Confluence", work_item: "work item", pull_request: "pull request",
-    document: "document", ai_document: "Ask document" }[kind] || kind;
+    document: "document", ai_document: "Ask document", action_note: "Focus note" }[kind] || kind;
 }
 
 function terms(query) {
@@ -540,6 +540,7 @@ async function showNote(noteId, sectionId, query) {
       h("span", { title: `Created ${n.created}` }, `Changed ${n.modified}`),
       n.url ? h("a", { href: n.url, target: "_blank", rel: "noopener noreferrer" }, "Open original ↗") : null,
       n.kind === "ai_document" && /doc:([0-9a-f]{12})$/.test(noteId) ? h("a", { href: `#/documents?id=${noteId.match(/doc:([0-9a-f]{12})$/)[1]}` }, "Open the document ›") : null,
+      n.kind === "action_note" ? h("a", { href: `#/focus?show=notes&q=${encodeURIComponent(n.title || "")}` }, "Open in Focus notes ›") : null,
       n.tags.length ? h("span", null, `Tags: ${n.tags.join(", ")}`) : null),
     n.todo ? h("div", { class: "note-meta" }, h("span", { class: "badge " + (n.todo.done ? "" : "warn") }, n.todo.done ? "done" : "open"),
       n.todo.due ? h("span", null, `Due ${fmtDate(n.todo.due)}`) : null,

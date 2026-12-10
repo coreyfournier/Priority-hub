@@ -89,7 +89,8 @@ def search_notes(query: str = "", person: str | None = None, on: str | None = No
         before: Only sections before this date (YYYY-MM-DD).
         notebook: Only sections in this notebook (e.g. "Daily Notes").
         kind: Only this kind of section: note, one_on_one, todo, or from connected sources: email, chat, meeting,
-            transcript, page (Confluence), work_item, pull_request, document.
+            transcript, page (Confluence), work_item, pull_request, document; action_note (what the user noted
+            doing about a Focus item).
         limit: Maximum number of results (1-50).
         offset: Number of results to skip, for paging.
     """
