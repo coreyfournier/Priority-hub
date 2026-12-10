@@ -19,7 +19,7 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 
 - **One place to find anything I wrote or was told.** Notes, transcripts, chats, email, pages, PRs and code, searched
   together, by words and by meaning, with filters for people, dates and notebooks.
-- **Know what needs me next.** One ranked list of open to-dos, meeting next steps, messages waiting on a reply, PRs
+- **Know what needs me next.** One ranked list of open to-dos, next steps from meetings and notes, messages waiting on a reply, PRs
   waiting on my review and automated reports that changed, with the reason each item is there.
 - **Answers with sources.** Questions answered by an agent that searches step by step and cites the exact note
   section, message or file it used.
@@ -38,7 +38,7 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 | **Focus** | A ranked list (P1-P4) of what's waiting on you: to-dos, meeting next steps, chats and email that ask something of you, PR review replies, automated reports (with day and week changes), each with its reasons. Pin, snooze, reorder, mark done. |
 | **Ask** | An agent that searches your notes, chats and code, cites sources, keeps history, and can be scoped to a Focus item, a message or a PR review. |
 | **PR reviews** | Reviews GitHub and Azure DevOps pull requests using your review rules, the repo's own conventions and the context in your notes and chats. Checks its own findings, skips duplicates of existing comments, and posts only what you choose. Then watches for replies. |
-| **Enrichment** | Text in images (OCR), people and organizations, section and link summaries, image descriptions, embeddings, and next steps extracted from meeting transcripts. |
+| **Enrichment** | Text in images (OCR), people and organizations, section and link summaries, image descriptions, embeddings, and next steps extracted from meeting transcripts and from commitments in your recent notes. |
 | **Work sources** | Collectors for Microsoft 365 (Graph), Outlook desktop, Zoom, Confluence, Azure DevOps, GitHub, transcript folders, and a **push** type for agents and scripts. |
 
 ## How it works

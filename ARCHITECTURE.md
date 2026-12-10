@@ -712,7 +712,7 @@ computed score:
 - dragging or moving an item, which stores a score between its new neighbours
 - pinning, snoozing until a date, or marking done
 
-## Next steps from meetings
+## Next steps from meetings and notes
 
 The enricher's `next_steps` step reads every meeting transcript, plus meeting summaries that mention next steps
 (such as Zoom AI summaries). It extracts each agreed next step with:
@@ -721,14 +721,22 @@ The enricher's `next_steps` step reads every meeting transcript, plus meeting su
 - a due date, when one was stated or implied
 - a supporting quote
 
+It also reads the user's own recent notes (written in the last 45 days, `NOTE_DAYS`) for commitments. A note is sent
+only when its wording looks like one (`_COMMITMENT`: "I will", "we'll", "need to", "must", "by Monday", "follow up",
+"due"…), so most notes never reach the model. Notes use their own prompt (`NOTE_STEPS_SYSTEM`):
+- the owner is "me" when the writer is responsible or shares the task ("Sam and I will…"); otherwise the person named
+- due dates are read relative to the note's date ("by Monday" is the first Monday after it)
+- checkbox lines (already tracked as to-dos), things already done, ideas, questions and other people's plans are
+  left out
+
 It runs on the named cloud endpoint with Flash-Lite (local 3B models can't follow long transcripts) and is metered
-as "next_steps". The step is redone only when the transcript text or the model changes.
+as "next_steps". The step is redone only when the transcript or note text, or the model, changes.
 
 - **Indexer:** stores the steps in `action_items`, each tied to the transcript part containing its quote, and adds a
   "Next steps" block to the transcript's first part, so they're searchable and shown in the reader.
 - **Server:** `GET /api/v1/action-items` and the MCP tool `meeting_next_steps` list all of them, with their owners.
 - **Hub:** decides which are the user's by matching owners against `my_names` (default `OWNER_NAMES`): exact, first
-  name, or full name. Those appear in Focus (with their due date, as "assigned to you in a meeting"), in the To-dos
+  name, or full name; an owner of "me" (from a note) is always the user's. Those appear in Focus (with their due date, as "assigned to you in a meeting"), in the To-dos
   tab ("Assigned to you in meetings") and in `open_action_items`. Marking one done uses Focus's done state, so it
   clears everywhere. The To-dos tab's "Meeting next steps" view shows everyone's, grouped by meeting.
 
