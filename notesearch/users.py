@@ -13,6 +13,7 @@ OWNER = 1                      # the first user: the owner, and an admin
 SYSTEM = 0                     # settings shared by everyone (models, endpoints) are stored under user 0
 HEADER = "x-user-id"           # between internal services, only with ADMIN_TOKEN
 SCOPE_KEY = "notesearch.user"  # ASGI scope key the server's auth fills in for its routes and MCP tools
+TOKEN_KEY = "notesearch.token"  # and the person's access token the request came with: {token_id, name, permissions}
 
 _SCOPED = re.compile(r"^u(\d+)\.")
 

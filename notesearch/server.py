@@ -6,6 +6,7 @@ Run: python -m notesearch.server  (stdio MCP by default; MCP_TRANSPORT=http serv
   /         the search web UI
   /health   liveness)
 """
+import hashlib
 import hmac
 import json
 import logging
@@ -457,15 +458,35 @@ def _hub_client(url: str):
     return httpx.Client(base_url=url.rstrip("/"), timeout=60, trust_env=False)
 
 
-def _hub(method: str, path: str, user: int, write: bool = False, **kw) -> dict:
+def _token(ctx: Context | None) -> dict | None:
+    """The person's access token this tool call came with (None over stdio, or the open web UI)."""
+    try:
+        request = ctx.request_context.request if ctx is not None else None
+    except (AttributeError, LookupError, ValueError):
+        request = None
+    return request.scope.get(users.TOKEN_KEY) if request is not None else None
+
+
+def _may_write(ctx: Context | None) -> dict | None:
+    """The token, when it may change notes; a ToolError when it may not."""
+    t = _token(ctx)
+    if t is not None and "write" not in t.get("permissions", []):
+        raise ToolError(f"The token '{t.get('name', '')}' may only read. To let it change notes, give it the Edit "
+                        "permission in Settings > Tokens (or make a new token with it).")
+    return t
+
+
+def _hub(method: str, path: str, user: int, write: bool = False, token: dict | None = None, **kw) -> dict:
     """A call to the hub's notes API on behalf of the user; a write says it comes from Claude (the hub checks the
-    user's setting, limits the rate and marks the change in the note's history)."""
+    user's setting, limits the rate and marks the change in the note's history) and which token it came with, so
+    the change can be traced to it."""
     import httpx
 
-    url, token = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
-    if not url or not token:
+    url, admin = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
+    if not url or not admin:
         raise ToolError("Notes are not configured on this server.")
-    headers = {**users.headers(user, token), **({"X-Written-By": "claude"} if write else {})}
+    headers = {**users.headers(user, admin), **({"X-Written-By": "claude"} if write else {}), "X-Via": "mcp",
+               **({"X-Token-Id": token["token_id"]} if token and token.get("token_id") else {})}
     try:
         with _hub_client(url) as client:
             r = client.request(method, path, headers=headers, **kw)
@@ -524,7 +545,7 @@ def create_note(title: str, body: str = "", notebook: str = "", tags: list[str] 
         tags: Optional tags.
     """
     data = {"title": title, "body": body, "notebook": notebook, "tags": tags or []}
-    return _done("Created", _hub("POST", "/notes", _user(ctx), write=True, json=data))
+    return _done("Created", _hub("POST", "/notes", _user(ctx), write=True, token=_may_write(ctx), json=data))
 
 
 @server.tool()
@@ -537,7 +558,7 @@ def append_to_note(note_id: str, text: str, heading: str | None = None, ctx: Con
         text: The Markdown to add.
         heading: Optional heading whose section gets the text, e.g. "To-dos" or "Meetings".
     """
-    n = _hub("POST", f"/notes/{_tab_id(note_id)}/append", _user(ctx), write=True,
+    n = _hub("POST", f"/notes/{_tab_id(note_id)}/append", _user(ctx), write=True, token=_may_write(ctx),
              json={"text": text, "heading": heading or ""})
     return _done("Added to", n)
 
@@ -563,10 +584,10 @@ def update_note(note_id: str, old_text: str | None = None, new_text: str | None 
         raise ToolError("Give old_text and new_text, or a title, notebook or tags to change.")
     n = None
     if old_text is not None:
-        n = _hub("POST", f"/notes/{nid}/replace", user, write=True,
+        n = _hub("POST", f"/notes/{nid}/replace", user, write=True, token=_may_write(ctx),
                  json={"old_text": old_text, "new_text": new_text or ""})
     if meta:
-        n = _hub("PUT", f"/notes/{nid}", user, write=True, json=meta)
+        n = _hub("PUT", f"/notes/{nid}", user, write=True, token=_may_write(ctx), json=meta)
     return _done("Changed", n)
 
 
@@ -596,35 +617,82 @@ def add_attachment(note_id: str, file_name: str, content: str, encoding: str = "
         raise ToolError("content is not valid base64")
     if len(data) > MAX_ATTACHMENT_BYTES:
         raise ToolError("Attachments from Claude may be at most 10 MB.")
-    name = _hub("POST", f"/notes/{nid}/files", user, write=True, params={"name": file_name}, content=data)["name"]
+    name = _hub("POST", f"/notes/{nid}/files", user, write=True, token=_may_write(ctx), params={"name": file_name}, content=data)["name"]
     if not add_link:
         return f"Attached {name} to note hub:{nid} (not linked in its text)."
     image = name.lower().rsplit(".", 1)[-1] in ("png", "jpg", "jpeg", "gif", "webp")
     from urllib.parse import quote
     link = f"{'!' if image else ''}[{name}](files/{quote(name)})"
-    n = _hub("POST", f"/notes/{nid}/append", user, write=True, json={"text": link, "heading": heading or ""})
+    n = _hub("POST", f"/notes/{nid}/append", user, write=True, token=_may_write(ctx), json={"text": link, "heading": heading or ""})
     return _done(f"Attached {name} to", n)
 
 
 # ---------------------------------------------------------------- HTTP transport
 
+class TokenCheck:
+    """Whether a person's access token is good, asked of the hub (POST /tokens/check) and remembered for a minute: a
+    revoked token stops working within a minute, and the hub isn't asked on every request. When the hub can't be
+    reached, a token it said was good in the last ten minutes still is."""
+
+    TTL, STALE, MAX = 60, 600, 2000
+
+    def __init__(self, hub_url: str, admin_token: str):
+        self.url, self.admin_token = hub_url.rstrip("/"), admin_token
+        self.cache: dict[str, tuple[dict | None, float]] = {}
+
+    async def __call__(self, token: str) -> dict | None:
+        import time
+
+        import httpx
+        key = hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+        hit = self.cache.get(key)
+        now = time.monotonic()
+        if hit and now - hit[1] < self.TTL:
+            return hit[0]
+        if not self.url or len(self.admin_token) < 32:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+                r = await client.post(f"{self.url}/tokens/check", json={"token": token},
+                                      headers=users.headers(users.OWNER, self.admin_token))
+            if r.status_code not in (200, 404):
+                raise httpx.HTTPError(f"hub answered {r.status_code}")
+            found = r.json() if r.status_code == 200 else None
+        except (httpx.HTTPError, ValueError) as e:
+            if hit and hit[0] and now - hit[1] < self.STALE:
+                return hit[0]
+            log.warning("could not check a token with the hub: %s", e)
+            return None
+        if len(self.cache) > self.MAX:
+            self.cache.clear()
+        self.cache[key] = (found, now)
+        return found
+
+
 class Auth:
     """ASGI middleware: who is asking, and may they. /health is open.
 
-    - /mcp always needs 'Authorization: Bearer <MCP_TOKEN>'. The MCP token is the owner's (user 1).
-    - The web UI and /api/v1 need it too unless web_open is set (for use on a private network or VPN only); then an
-      open request is the owner's.
+    - A person's access token (made in Settings > Tokens, kept by the hub): 'Authorization: Bearer <token>'. It is
+      that person's, and may do what its permissions say: /mcp and /api/v1 need "read"; Claude's note tools also need
+      "write". The token goes into the request's scope (users.TOKEN_KEY), so changes made with it are traced to it.
+    - MCP_TOKEN from .env is moved into the hub as the owner's token "Claude (MCP_TOKEN from .env)" when the server
+      starts (by its hash), and from then on is checked like any other token, so it can be revoked there. Until the
+      hub has it, it is accepted here as the owner's.
+    - The web UI and /api/v1 need a token too unless web_open is set (for use on a private network or VPN only); then
+      an open request is the owner's.
     - Internal services (the hub) call /api/v1 with ADMIN_TOKEN and X-User-Id, on behalf of that person. The header
       counts only with that token.
 
     The user goes into the request's scope (users.SCOPE_KEY) for the routes and MCP tools.
     """
 
-    def __init__(self, app, token: str, web_open: bool, admin_token: str = ""):
+    def __init__(self, app, token: str, web_open: bool, admin_token: str = "", check=None):
         self.app = app
-        self.expected = f"Bearer {token}".encode()
+        self.expected = f"Bearer {token}".encode() if token else None
+        self.env_imported = False  # set once the hub has MCP_TOKEN: then it is checked there like any token
         self.admin_expected = f"Bearer {admin_token}".encode() if len(admin_token) >= 32 else None
         self.web_open = web_open
+        self.check = check
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -635,18 +703,52 @@ class Auth:
             is_mcp = path == "/mcp" or path.startswith("/mcp/")
             headers = dict(scope["headers"])
             auth = headers.get(b"authorization", b"")
+            token = None
             if not is_mcp and self.admin_expected and hmac.compare_digest(auth, self.admin_expected):
                 user = users.parse(headers.get(users.HEADER.encode(), b"").decode("latin-1"))
                 if user is None:
                     return await self._respond(send, 400, {"error": "X-User-Id is required with this token"})
-            elif hmac.compare_digest(auth, self.expected):
+            elif self.expected and not self.env_imported and hmac.compare_digest(auth, self.expected):
                 user = users.OWNER
+                token = {"token_id": "", "name": "MCP_TOKEN (.env)", "permissions": ["read", "write"]}
+            elif auth[:7].lower() == b"bearer " and self.check and (t := await self.check(auth[7:].strip().decode("latin-1"))):
+                if "read" not in t["permissions"]:
+                    return await self._respond(send, 403, {"error": f"the token '{t['name']}' may not read; give it "
+                                                                    "the Read permission in Settings > Tokens"})
+                user, token = t["user"], t
             elif not is_mcp and self.web_open:
                 user = users.OWNER
             else:
                 return await self._respond(send, 401, {"error": "unauthorized"})
             scope[users.SCOPE_KEY] = user
+            scope[users.TOKEN_KEY] = token
         await self.app(scope, receive, send)
+
+    def import_env_token(self, hub_url: str, admin_token: str, token: str, tries: int = 30) -> None:
+        """Move MCP_TOKEN into the hub (by its hash: the token itself never leaves this server). Retries while the
+        hub is starting. Done again on every start; the hub changes nothing the second time, and a token revoked
+        there stays revoked."""
+        import time
+
+        import httpx
+        body = {"name": "Claude (MCP_TOKEN from .env)", "hash": hashlib.sha256(token.encode()).hexdigest(),
+                "permissions": ["read", "write"], "source": "env:MCP_TOKEN"}
+        for i in range(tries):
+            try:
+                r = httpx.post(f"{hub_url.rstrip('/')}/tokens/import", json=body, timeout=10, trust_env=False,
+                               headers=users.headers(users.OWNER, admin_token))
+                if r.status_code == 200:
+                    self.env_imported = True
+                    log.info("MCP_TOKEN is the hub's token %s (%s); it is checked there now", r.json().get("id"),
+                             r.json().get("status"))
+                    return
+                log.warning("the hub refused MCP_TOKEN: %s %s", r.status_code, r.text[:200])
+                return
+            except httpx.HTTPError as e:
+                if i == tries - 1:
+                    log.warning("could not move MCP_TOKEN into the hub (%s); it keeps working from .env", e)
+                    return
+                time.sleep(min(30, 2 + i * 2))
 
     @staticmethod
     async def _respond(send, status, body):
@@ -687,13 +789,22 @@ def build_http_app():
 def run_http():
     import uvicorn
 
-    if len(cfg.mcp_token) < 32:
-        raise SystemExit("MCP_TOKEN must be set to a random string of at least 32 characters in HTTP mode")
+    import threading
+
+    if cfg.mcp_token and len(cfg.mcp_token) < 32:
+        raise SystemExit("MCP_TOKEN must be at least 32 characters (or left out: people's tokens are made in "
+                         "Settings > Tokens)")
+    hub_url, admin_token = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
+    if not cfg.mcp_token and not (hub_url and len(admin_token) >= 32):
+        raise SystemExit("with no MCP_TOKEN, HUB_URL and ADMIN_TOKEN are needed: the hub keeps people's tokens")
     web_open = os.environ.get("WEB_OPEN", "").lower() in ("1", "true", "yes")
     if web_open:
-        log.info("web UI and REST API are open without a token (WEB_OPEN); /mcp still needs the token")
-    uvicorn.run(Auth(Compress(build_http_app()), cfg.mcp_token, web_open, os.environ.get("ADMIN_TOKEN", "")),
-                host="0.0.0.0", port=cfg.mcp_port,
+        log.info("web UI and REST API are open without a token (WEB_OPEN); /mcp still needs a token")
+    auth = Auth(Compress(build_http_app()), cfg.mcp_token, web_open, admin_token, TokenCheck(hub_url, admin_token))
+    if cfg.mcp_token and hub_url and len(admin_token) >= 32:
+        threading.Thread(target=auth.import_env_token, args=(hub_url, admin_token, cfg.mcp_token),
+                         name="import-mcp-token", daemon=True).start()
+    uvicorn.run(auth, host="0.0.0.0", port=cfg.mcp_port,
                 timeout_graceful_shutdown=3)  # open live-update streams never end by themselves
 
 

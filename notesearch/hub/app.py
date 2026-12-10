@@ -42,6 +42,7 @@ from .ask import Ask
 from .priority import Priorities
 from .review import ReviewError, Reviews
 from .store import CONNECTOR_TYPES, SYSTEM_SETTINGS, HubDB, clean_item
+from .tokens import PERMISSIONS, Tokens
 
 log = logging.getLogger("notesearch.hub")
 PUBLISH_EVERY = 5          # seconds between checks for changes to publish
@@ -49,6 +50,8 @@ KEEP_SNAPSHOTS = 3
 MIN_SNAPSHOT_AGE_TO_DELETE = 600
 MAX_ITEMS_PER_POST = 500
 MCP_WRITES_PER_HOUR = 60   # note changes Claude may make through the MCP tools, per person
+TOKEN_KEY = "notesearch.token"  # ASGI scope: the access token a request (or the change it forwards) came through
+VIA_KEY = "notesearch.via"      # and how: web, mcp, ingest or service
 COLLECTOR_VERSION = "1"
 
 SNAPSHOT_SCHEMA = """
@@ -277,6 +280,19 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     owner = SimpleNamespace(notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
                             documents=getattr(ask, "documents", None))
     nobody = SimpleNamespace(notes=None, reviews=None, priorities=None, ask=None, day=None)
+    tokens = Tokens(db)
+
+    def T(request) -> tuple[str, str]:
+        """(token id, via) of this request: which access token the change came through ('' for none), and how."""
+        return request.scope.get(TOKEN_KEY, ""), request.scope.get(VIA_KEY, "service")
+
+    def logged(request, action: str, target: str = "", detail: str = "") -> None:
+        """Record a change in the person's change log (append-only)."""
+        token_id, via = T(request)
+        try:
+            tokens.log(U(request), token_id, via, action, target, detail)
+        except Exception:
+            log.exception("could not record %s in the change log", action)
 
     def U(request) -> int:
         """The person this request is for (set by auth below)."""
@@ -408,10 +424,11 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                     rejected.append({"index": i, "error": str(e)})
         except ValueError as e:
             return err(str(e))
-        result = await run_in_threadpool(db.upsert, connector, items, U(request))
+        result = await run_in_threadpool(db.upsert, connector, items, U(request), T(request)[0])
         if result["added"] or result["updated"]:
             publisher.wake.set()
             events.publish(U(request), "items")
+            logged(request, "items.upsert", connector, f"{result['added']} added, {result['updated']} updated")
         return JSONResponse({**result, "rejected": rejected})
 
     async def ingest_delete(request: Request):
@@ -426,6 +443,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         publisher.wake.set()
         if n:
             events.publish(U(request), "items")
+            logged(request, "items.delete", body["connector"], f"{n} deleted")
         return JSONResponse({"deleted": n})
 
     async def ingest_status(request: Request):
@@ -575,6 +593,55 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     async def notes_list(request):
         return JSONResponse({"notes": await run_in_threadpool(S(request).notes.list), "indexed": db.settings(U(request))["index_notes"]})
 
+    # ------------------------------------------------------------ access tokens and the change log
+
+    async def tokens_list(request):
+        return JSONResponse({"tokens": tokens.list(U(request)), "permissions": PERMISSIONS})
+
+    async def tokens_create(request):
+        try:
+            body = await body_json(request)
+            t, secret = tokens.create(U(request), body.get("name"), body.get("permissions"),
+                                      body.get("expires_days") or 0)
+        except ValueError as e:
+            return err(str(e))
+        logged(request, "token.create", t["id"], f"{t['name']}: {', '.join(t['permissions'])}")
+        return JSONResponse({**t, "token": secret}, 201)  # the only time the token is shown
+
+    async def tokens_revoke(request):
+        t = tokens.revoke(U(request), request.path_params["token_id"])
+        if not t:
+            return err("no such active token", 404)
+        logged(request, "token.revoke", t["id"], t["name"])
+        return JSONResponse(t)
+
+    async def tokens_changes(request):
+        tid = request.path_params.get("token_id")
+        if tid is not None and not tokens.get(U(request), tid):
+            return err("no such token", 404)
+        try:
+            limit = int(request.query_params.get("limit") or 100)
+            before = float(request.query_params["before"]) if request.query_params.get("before") else None
+        except ValueError:
+            return err("limit and before must be numbers")
+        return JSONResponse({"changes": tokens.changes(U(request), tid, limit, before), "names": tokens.names()})
+
+    async def tokens_check(request):
+        """For the search/MCP server (ADMIN_TOKEN): whose a token is and what it may do; 404 when it's no good."""
+        body = await body_json(request)
+        t = tokens.check(str(body.get("token") or ""))
+        return JSONResponse(t) if t else err("unknown, revoked or expired token", 404)
+
+    async def tokens_import(request):
+        """For the search/MCP server (ADMIN_TOKEN): move a token from .env in, by its hash."""
+        try:
+            body = await body_json(request)
+            t = tokens.import_hash(U(request), body.get("name") or "", body.get("hash") or "",
+                                   body.get("permissions") or [], body.get("source") or "env")
+        except ValueError as e:
+            return err(str(e))
+        return JSONResponse(t)
+
     # Writes from Claude come through the MCP server, which says so with X-Written-By: claude. They need the
     # person's "mcp_write_notes" setting, are limited per hour (so a runaway loop can't push your own versions out
     # of a note's history), and are marked in the history. Claude can't delete notes.
@@ -595,36 +662,49 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def notes_create(request):
         by = writer(request)
-        return JSONResponse(await run_in_threadpool(S(request).notes.create, await body_json(request), by), 201)
+        n = await run_in_threadpool(S(request).notes.create, await body_json(request), by, T(request)[0])
+        logged(request, "note.create", n["id"], n.get("title", ""))
+        return JSONResponse(n, 201)
 
     async def notes_get(request):
         return JSONResponse(await run_in_threadpool(S(request).notes.get, request.path_params["note_id"]))
 
     async def notes_update(request):
         by = writer(request)
-        return JSONResponse(await run_in_threadpool(S(request).notes.update, request.path_params["note_id"],
-                                                    await body_json(request), by))
+        n = await run_in_threadpool(S(request).notes.update, request.path_params["note_id"],
+                                    await body_json(request), by, T(request)[0])
+        logged(request, "note.update", n["id"], n.get("title", ""))
+        return JSONResponse(n)
 
     async def notes_append(request):
         data = await body_json(request)
         by = writer(request)
-        return JSONResponse(await run_in_threadpool(S(request).notes.append, request.path_params["note_id"],
-                                                    data.get("text"), data.get("heading") or "", by))
+        n = await run_in_threadpool(S(request).notes.append, request.path_params["note_id"],
+                                    data.get("text"), data.get("heading") or "", by, T(request)[0])
+        logged(request, "note.append", n["id"], data.get("heading") or "")
+        return JSONResponse(n)
 
     async def notes_replace(request):
         data = await body_json(request)
         by = writer(request)
-        return JSONResponse(await run_in_threadpool(S(request).notes.replace_text, request.path_params["note_id"],
-                                                    data.get("old_text"), data.get("new_text"), by))
+        n = await run_in_threadpool(S(request).notes.replace_text, request.path_params["note_id"],
+                                    data.get("old_text"), data.get("new_text"), by, T(request)[0])
+        logged(request, "note.replace", n["id"])
+        return JSONResponse(n)
 
     async def notes_delete(request):
         if request.headers.get("x-written-by"):
             return err("Claude can't delete notes", 403)
         await run_in_threadpool(S(request).notes.delete, request.path_params["note_id"])
+        logged(request, "note.delete", request.path_params["note_id"])
         return JSONResponse({"deleted": request.path_params["note_id"]})
 
     async def notes_history(request):
-        return JSONResponse({"versions": S(request).notes.history(request.path_params["note_id"])})
+        versions = S(request).notes.history(request.path_params["note_id"])
+        names = tokens.names()
+        for v in versions:
+            v["token_name"] = names.get(v.get("token") or "", "")
+        return JSONResponse({"versions": versions})
 
     async def notes_version(request):
         return JSONResponse(S(request).notes.version(request.path_params["note_id"], request.path_params["version"]))
@@ -634,6 +714,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         data = await request.body()
         name = await run_in_threadpool(S(request).notes.save_file, request.path_params["note_id"],
                                        request.query_params.get("name", ""), data)
+        logged(request, "note.attach", request.path_params["note_id"], name)
         return JSONResponse({"name": name}, 201)
 
     # the Note Station import's dry run (data/hub/import-preview), read only
@@ -1223,24 +1304,42 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/notes/{note_id}/history/{version}", notes_call(notes_version)),
         Route("/notes/{note_id}/files", notes_call(notes_upload), methods=["POST"]),
         Route("/notes/{note_id}/files/{name}", notes_call(notes_file)),
+        Route("/tokens", tokens_list),
+        Route("/tokens", tokens_create, methods=["POST"]),
+        Route("/tokens/check", tokens_check, methods=["POST"]),
+        Route("/tokens/import", tokens_import, methods=["POST"]),
+        Route("/tokens/{token_id}/revoke", tokens_revoke, methods=["POST"]),
+        Route("/tokens/{token_id}/changes", tokens_changes),
+        Route("/changes", tokens_changes),
     ])
 
     async def auth(scope, receive, send):
         if scope["type"] == "http" and scope["path"] != "/health":
             headers = dict(scope["headers"])
             given = headers.get(b"authorization", b"")
+            token_id, via = "", "service"
             if scope["path"].startswith("/ingest/"):
+                via = "ingest"
                 ok = ingest_expected is not None and hmac.compare_digest(given, ingest_expected)
-                user = OWNER  # the collectors' token is the owner's
+                user = OWNER  # INGEST_TOKEN (.env) is the owner's
+                if not ok and given[:7].lower() == b"bearer ":  # a person's own token, if it may send items
+                    t = tokens.check(given[7:].strip().decode("latin-1"))
+                    if t and "ingest" in t["permissions"]:
+                        ok, user, token_id = True, t["user"], t["token_id"]
             else:
                 ok = hmac.compare_digest(given, admin_expected)
                 raw = headers.get(users.HEADER.encode())
                 user = users.parse(raw.decode("latin-1")) if raw is not None else OWNER
+                # the internal services say which token (if any) a change came through, and how: trusted only with
+                # ADMIN_TOKEN, like X-User-Id
+                token_id = headers.get(b"x-token-id", b"").decode("latin-1")[:20]
+                via = headers.get(b"x-via", b"service").decode("latin-1")[:10] or "service"
             if not ok:
                 return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
             if user is None or db.user(user) is None:
                 return await JSONResponse({"error": "no such user"}, 403)(scope, receive, send)
             scope[users.SCOPE_KEY] = user
+            scope[TOKEN_KEY], scope[VIA_KEY] = token_id, via
             topic = topic_of(scope["method"], scope["path"])
             if topic:  # a change: tell this person's open pages once it has worked
                 status = []
@@ -1258,6 +1357,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         await app(scope, receive, send)
 
     auth.events = events
+    auth.tokens = tokens
     return auth
 
 

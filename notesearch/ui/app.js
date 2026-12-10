@@ -967,7 +967,7 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
 const ADMIN_ONLY = new Set(["ai", "spend", "storage", "system"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
@@ -985,6 +985,7 @@ async function viewAdmin() {
   if (section === "time") return root.replaceChildren(nav, await timeCard());
   if (section === "storage") return root.replaceChildren(nav, storageCard());
   if (section === "agents") return root.replaceChildren(nav, ...(await agentsCards()));
+  if (section === "tokens") return root.replaceChildren(nav, ...(await tokensCards()));
   if (section === "system") return root.replaceChildren(nav, await systemCard(root, nav));
   let config, endpoints, cloud, status, models;
   try {
@@ -999,6 +1000,98 @@ async function viewAdmin() {
     root.replaceChildren(nav, modelsCard(config, status, cloudEp, cloudList), hubCard, endpointsCard(endpoints.endpoints, cloudList));
   }
   else root.replaceChildren(nav, spendCard(cloud), await monthlySpendCard(), pricesCard(cloud, cloudEp, cloudList));
+}
+
+// ---------------------------------------------------------------- Settings › Tokens
+
+const TOKEN_PERMS = [["read", "Read", "Search and read notes and sources"],
+  ["write", "Edit", "Create and change notes (never delete). Needs Read."],
+  ["ingest", "Send items", "Push items from a collector or agent"]];
+const TOKEN_ACTIONS = { "note.create": "created note", "note.update": "changed note", "note.append": "added to note",
+  "note.replace": "changed a passage in", "note.attach": "attached a file to", "note.delete": "deleted note",
+  "items.upsert": "sent items to", "items.delete": "deleted items from", "token.create": "made token",
+  "token.revoke": "revoked token" };
+
+async function tokensCards() {
+  let data;
+  try { data = await api(`${HUB}/tokens`); } catch (err) { return [card("Access tokens", "", h("div", { class: "error" }, err.message))]; }
+  const changes = h("div");
+  const showChanges = async (token) => {
+    loading(changes);
+    try {
+      const r = await api(token ? `${HUB}/tokens/${token.id}/changes` : `${HUB}/changes`, { limit: 100 });
+      changes.replaceChildren(changesCard(r.changes, r.names, token));
+    } catch (err) { changes.replaceChildren(h("div", { class: "error" }, err.message)); }
+  };
+
+  // making a token
+  const name = h("input", { type: "text", maxlength: 60, placeholder: "e.g. Work PC collector, Claude Desktop" });
+  const boxes = Object.fromEntries(TOKEN_PERMS.map(([k]) => [k, h("input", { type: "checkbox", checked: k === "read" })]));
+  boxes.write.addEventListener("change", () => { if (boxes.write.checked) boxes.read.checked = true; });
+  boxes.read.addEventListener("change", () => { if (!boxes.read.checked) boxes.write.checked = false; });
+  const expires = h("select", null, [[0, "Never expires"], [30, "30 days"], [90, "90 days"], [365, "1 year"]].map(([v, l]) => h("option", { value: v }, l)));
+  const note = h("span", { class: "save-note" });
+  const made = h("div");
+  const create = async () => {
+    const permissions = TOKEN_PERMS.map(([k]) => k).filter(k => boxes[k].checked);
+    try {
+      const t = await send("POST", `${HUB}/tokens`, { name: name.value.trim(), permissions, expires_days: +expires.value });
+      const field = h("input", { type: "text", readonly: true, value: t.token, class: "token-secret", onclick: e => e.target.select() });
+      const copied = h("span", { class: "save-note" });
+      made.replaceChildren(h("div", { class: "alert token-made" },
+        h("p", null, h("b", null, `Token "${t.name}" made.`), " Copy it now: it won't be shown again. Treat it like a password."),
+        h("div", { class: "row" }, field, h("button", { class: "btn", onclick: async () => flash(copied, await copyText(t.token) ? "Copied" : "Select it and copy", true) }, "Copy"), copied),
+        h("p", { class: "muted" }, "Use it as 'Authorization: Bearer <token>'.")));
+      name.value = "";
+      list.replaceChildren(tokenTable((await api(`${HUB}/tokens`)).tokens));
+    } catch (err) { flash(note, err.message, false); }
+  };
+
+  const tokenTable = (tokens) => tokens.length ? h("table", { class: "grid" },
+    h("thead", null, h("tr", null, ["Name", "May", "Made", "Last used", "Status", ""].map(t => h("th", null, t)))),
+    h("tbody", null, tokens.map(t => h("tr", { class: t.status === "active" ? "" : "muted" },
+      h("td", null, t.name, t.source !== "created" ? h("span", { class: "badge", title: "Moved in from the server's .env" }, " from .env") : null),
+      h("td", null, t.permissions.map(k => (TOKEN_PERMS.find(p => p[0] === k) || [k, k])[1]).join(", ")),
+      h("td", null, fmtDateTime(t.created)),
+      h("td", null, t.last_used ? fmtDateTime(t.last_used) : "never"),
+      h("td", null, t.status === "active" && t.expires ? `active, until ${fmtDateTime(t.expires)}` : t.status),
+      h("td", { class: "n" },
+        h("button", { class: "btn small", onclick: () => showChanges(t) }, "Changes"),
+        t.status === "active" ? h("button", { class: "btn small danger", onclick: async e => {
+          if (!confirm(`Revoke "${t.name}"? Anything using it stops working within a minute.`)) return;
+          try { await send("POST", `${HUB}/tokens/${t.id}/revoke`); list.replaceChildren(tokenTable((await api(`${HUB}/tokens`)).tokens)); }
+          catch (err) { e.target.textContent = err.message; }
+        } }, "Revoke") : null))))) : h("p", { class: "muted" }, "No tokens yet.");
+  const list = h("div", null, tokenTable(data.tokens));
+
+  showChanges(null);
+  return [
+    card("Access tokens", "Tokens let your agents and integrations (Claude, collectors, scripts) act for you. Each says what it may do, and every change made with one is recorded with it, so you can see what it did and revoke it.",
+      list,
+      h("h3", null, "Make a token"),
+      h("div", { class: "row" }, h("label", null, "Name", name), h("label", null, "Expires", expires)),
+      h("div", { class: "row token-perms" }, TOKEN_PERMS.map(([k, label, tip]) => h("label", { class: "inline", title: tip }, boxes[k], ` ${label}`))),
+      h("div", { class: "row" }, h("button", { class: "btn primary", onclick: create }, "Make token"), note),
+      made),
+    changes,
+  ];
+}
+
+function changesCard(rows, names, token) {
+  const what = c => {
+    const verb = TOKEN_ACTIONS[c.action] || c.action;
+    const target = c.target && c.target.startsWith("n_")
+      ? h("a", { href: `#/notes?id=${encodeURIComponent(c.target)}` }, c.detail || c.target)
+      : (c.action.startsWith("token.") ? (names[c.target] || c.target) : c.target);
+    return h("td", null, `${verb} `, target, c.detail && !c.target.startsWith("n_") && !c.action.startsWith("token.") ? h("span", { class: "muted" }, ` (${c.detail})`) : null);
+  };
+  const how = c => c.token_id ? (names[c.token_id] || c.token_id) : ({ web: "web page", ingest: "INGEST_TOKEN (.env)", mcp: "MCP_TOKEN (.env)", api: "API" }[c.via] || c.via);
+  return card(token ? `Changes made with "${token.name}"` : "Recent changes",
+    token ? "Newest first." : "Every change to your notes and sources, and which token or page made it. Newest first.",
+    rows.length ? h("table", { class: "grid" },
+      h("thead", null, h("tr", null, ["When", "By", "What"].map(t => h("th", null, t)))),
+      h("tbody", null, rows.map(c => h("tr", null, h("td", null, fmtDateTime(c.at)), h("td", null, how(c)), what(c))))) :
+      h("p", { class: "muted" }, "No changes recorded yet."));
 }
 
 // Copy text, also on a plain-http page (where the Clipboard API isn't available)
@@ -2004,7 +2097,8 @@ async function showHistory(main, id, body, changed) {
     view.replaceChildren(h("div", { class: "row-btns" },
       h("button", { class: "btn primary small", onclick: () => { body.value = ver.body; changed(); box.remove(); } }, "Restore this version")),
       ...renderMarkdown(ver.body, id));
-  } }, fmtDateTime(v.saved), v.by === "claude" ? h("span", { class: "badge", title: "Saved by Claude through the MCP tools" }, " by Claude") : null)));
+  } }, fmtDateTime(v.saved), v.by === "claude" ? h("span", { class: "badge", title: "Saved by Claude through the MCP tools" }, " by Claude") : null,
+    v.token ? h("span", { class: "badge", title: `Saved with the access token ${v.token} (Settings › Tokens)` }, v.token_name || v.token) : null)));
   box.append(h("div", { class: "history-panel" }, h("div", { class: "history-cols" }, list, view)));
   document.body.append(box);
 }

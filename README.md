@@ -122,7 +122,7 @@ Clone or copy this repository to a folder on the NAS, for example `/volume1/dock
 In that folder, create `.env` with long random values (32+ characters each; for example `openssl rand -hex 24`):
 
 ```
-MCP_TOKEN=...          # Claude's bearer token for /mcp
+MCP_TOKEN=...          # Claude's first token for /mcp (moved into Settings › Tokens on start; optional after)
 ADMIN_TOKEN=...        # between the server, enricher and hub; never sent to the browser
 INGEST_TOKEN=...       # collectors and push agents
 AGENT_TOKEN=...        # GPU offload agents (leave empty to turn them off)
@@ -167,7 +167,9 @@ Or create a project in Container Manager pointing at the folder. Then:
 
 ### 6. Connect Claude
 
-The MCP endpoint is `http://<nas>:8765/mcp` with `Authorization: Bearer <MCP_TOKEN>`. For Claude Code:
+The MCP endpoint is `http://<nas>:8765/mcp` with `Authorization: Bearer <token>`: MCP_TOKEN at first, or a token
+made in **Settings › Tokens**, where each token says what it may do (Read, Edit, Send items), can be revoked, and
+shows every change made with it. For Claude Code:
 
 ```sh
 claude mcp add --transport http notes http://<nas>:8765/mcp --header "Authorization: Bearer <MCP_TOKEN>"

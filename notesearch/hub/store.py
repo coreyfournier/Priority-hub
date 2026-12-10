@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS items (
     modified    REAL NOT NULL,
     metadata    TEXT NOT NULL DEFAULT '{}',
     hash        TEXT NOT NULL,
-    received    REAL NOT NULL
+    received    REAL NOT NULL,
+    token_id    TEXT NOT NULL DEFAULT ''   -- the access token that last sent it (hub/tokens.py); '' for .env's
 );
 CREATE INDEX IF NOT EXISTS items_connector ON items (user_id, connector, occurred);
 CREATE TABLE IF NOT EXISTS connectors (
@@ -263,6 +264,7 @@ class HubDB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
         converted = migrate.add_users(self.conn, SCHEMA, USER_TABLES)
+        migrate.add_columns(self.conn, {"items": {"token_id": "TEXT NOT NULL DEFAULT ''"}})
         if "settings" in converted:  # shared settings move to user 0
             keys = sorted(SYSTEM_SETTINGS)
             self.conn.execute(f"UPDATE settings SET user_id = ? WHERE key IN ({','.join('?' * len(keys))})",
@@ -587,7 +589,7 @@ class HubDB:
 
     # ------------------------------------------------------------ items
 
-    def upsert(self, connector: str, items: list[dict], user: int = OWNER) -> dict:
+    def upsert(self, connector: str, items: list[dict], user: int = OWNER, token_id: str = "") -> dict:
         added = updated = unchanged = 0
         now = time.time()
         with self.lock:
@@ -598,14 +600,17 @@ class HubDB:
                     unchanged += 1
                     continue
                 self.conn.execute(
-                    "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id) DO "
+                    "INSERT INTO items (item_id, user_id, connector, kind, external_id, title, body, format, url, "
+                    "container, people, occurred, modified, metadata, hash, received, token_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (item_id) DO "
                     "UPDATE SET kind = excluded.kind, title = excluded.title, body = excluded.body, "
                     "format = excluded.format, url = excluded.url, container = excluded.container, "
                     "people = excluded.people, occurred = excluded.occurred, modified = excluded.modified, "
-                    "metadata = excluded.metadata, hash = excluded.hash, received = excluded.received",
+                    "metadata = excluded.metadata, hash = excluded.hash, received = excluded.received, "
+                    "token_id = excluded.token_id",
                     (iid, user, connector, it["kind"], it["external_id"], it["title"], it["body"], it["format"], it["url"],
                      it["container"], json.dumps(it["people"]), it["occurred"], it["modified"],
-                     json.dumps(it["metadata"]), it["hash"], now))
+                     json.dumps(it["metadata"]), it["hash"], now, token_id))
                 if row:
                     updated += 1
                 else:

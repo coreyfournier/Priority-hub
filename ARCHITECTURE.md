@@ -86,6 +86,33 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
   rows become the owner's and shared settings move to user 0, in one transaction per module. The search index is
   rebuilt from scratch instead (its schema version changed); enrichment results are kept, so nothing is recomputed.
 
+## Access tokens and the change log
+
+Each person makes tokens for their agents and integrations in Settings › Tokens (`notesearch/hub/tokens.py`, tables
+`api_tokens` and `changes` in hub.db).
+
+- **What a token may do** is chosen per token: **Read** (search and read: `/mcp`, `/api/v1`), **Edit** (Claude's
+  note tools: create and change notes, never delete; needs Read) and **Send items** (`/ingest/v1/*`, for collectors
+  and push agents). A token is its person's: everything it does is on their behalf. It can expire after 30, 90 or
+  365 days, and be revoked.
+- **Only a hash is kept.** A token is `ph_` + 43 random characters, shown once when it is made; the hub keeps its
+  SHA-256. "Last used" is written at most once a minute per token.
+- **Checking.** The hub checks tokens on `/ingest/`. The search/MCP server asks the hub (`POST /tokens/check`, with
+  `ADMIN_TOKEN`) and remembers each answer for a minute, so a revoked token stops working within a minute; if the hub
+  can't be reached, a token it said was good in the last ten minutes still works.
+- **MCP_TOKEN moves in.** On start, the server gives the hub MCP_TOKEN's hash (`POST /tokens/import`) as the owner's
+  token "Claude (MCP_TOKEN from .env)" with Read and Edit. From then on it is checked by the hub like any token, so it
+  shows in Settings and can be revoked there; doing it again changes nothing and never un-revokes. MCP_TOKEN can then
+  be left out of `.env`. INGEST_TOKEN still works from `.env` (as the owner's, with no token id).
+- **Through the web proxy**, a request made with a token can't reach tokens, the change log, settings or the
+  enricher's admin, and changes things only with Edit: a token can't make itself a stronger one.
+- **Tracing.** The token goes with the change: the server sends `X-Token-Id` and `X-Via` (web, mcp, api) to the hub,
+  trusted only with `ADMIN_TOKEN` like `X-User-Id`. Each note version keeps `edited_token` in its front matter (the
+  history shows the token's name), ingested items keep `token_id`, and every change goes into `changes`: time,
+  person, token, way, action (`note.create`, `note.append`, `items.upsert`, `token.revoke`, …) and record. Triggers
+  refuse updates and deletes on `changes`, so the log can't be rewritten. Settings › Tokens shows each token's
+  changes, and everyone's recent ones.
+
 ## Live updates
 
 An open page learns that something changed without reloading, through Server-Sent Events. An event names only what
@@ -309,7 +336,7 @@ One container (`notesearch-mcp`, port 8765) serves three front doors over the sa
 
 | Path | What | Auth |
 |---|---|---|
-| `/mcp` | MCP over streamable HTTP, for Claude | always `Authorization: Bearer <MCP_TOKEN>` |
+| `/mcp` | MCP over streamable HTTP, for Claude | always `Authorization: Bearer <token>`: a person's token with Read (Settings › Tokens; MCP_TOKEN is one, moved in from `.env`) |
 | `/api/v1/...` | REST API, JSON, read-only | open when `WEB_OPEN=1` (LAN/VPN use), otherwise the same bearer token |
 | `/` | search web UI (static files in `notesearch/ui/`, no build step) | as `/api/v1` |
 | `/health` | liveness | open |

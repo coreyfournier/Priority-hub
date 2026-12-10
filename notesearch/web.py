@@ -287,7 +287,14 @@ HUB_ALLOWED = [
     ("POST", re.compile(r"notes/n_\w+/files")),
     ("GET", re.compile(r"notes/n_\w+/files/[^/]+")),
     ("GET", re.compile(r"notes-preview(/n_\w+(/files/[^/]+)?)?")),
+    ("GET", re.compile(r"tokens")),
+    ("POST", re.compile(r"tokens")),
+    ("POST", re.compile(r"tokens/tk_[0-9a-f]{12}/revoke")),
+    ("GET", re.compile(r"tokens/tk_[0-9a-f]{12}/changes")),
+    ("GET", re.compile(r"changes")),
 ]
+# What a request made with a person's access token may not reach through here (the web page's own business)
+TOKEN_BLOCKED = {"tokens", "changes", "admin", "me"}
 
 
 async def _forward(request: Request, url_env: str, allowed: list, what: str):
@@ -300,8 +307,19 @@ async def _forward(request: Request, url_env: str, allowed: list, what: str):
     path = request.path_params["path"]
     if not any(m == request.method and rx.fullmatch(path) for m, rx in allowed):
         return JSONResponse({"error": f"{request.method} {path} is not available here"}, 404)
+    person_token = request.scope.get(users.TOKEN_KEY)  # a person's access token, when the request came with one
+    if person_token is not None:
+        # tokens are for agents and integrations: they never manage tokens or settings (so a token can't make itself
+        # a stronger one), and change things only with the Edit permission
+        if url_env != "HUB_URL" or path.split("/")[0] in TOKEN_BLOCKED:
+            return JSONResponse({"error": "an access token can't manage tokens or settings; use the web page"}, 403)
+        if request.method != "GET" and "write" not in person_token.get("permissions", []):
+            return JSONResponse({"error": f"the token '{person_token.get('name', '')}' may only read"}, 403)
     headers = {**users.headers(_u(request), token),  # the service trusts X-User-Id only with this token
-               "Content-Type": request.headers.get("content-type", "application/json")}
+               "Content-Type": request.headers.get("content-type", "application/json"),
+               "X-Via": "api" if person_token is not None else "web"}
+    if person_token is not None and person_token.get("token_id"):
+        headers["X-Token-Id"] = person_token["token_id"]  # so the change is traced to the token
     if request.headers.get("x-client-id"):  # the page that makes a change (its live updates skip that change)
         headers["X-Client-Id"] = request.headers["x-client-id"][:64]
     try:

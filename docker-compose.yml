@@ -50,7 +50,7 @@ services:
       MCP_TRANSPORT: http
       MCP_PORT: "8765"
       WEB_OPEN: "1"  # web UI and REST API without a token (LAN/VPN only); /mcp still needs MCP_TOKEN
-      MCP_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
+      MCP_TOKEN: ${MCP_TOKEN:-}   # Claude's first token; moved into Settings › Tokens on start, optional after
       ENRICHER_URL: http://notesearch-enricher:8766   # the UI's Admin page, forwarded with ADMIN_TOKEN
       HUB_URL: http://notesearch-hub:8767             # the UI's Notes tab and Sources admin, same way
       OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: which meeting next steps are yours

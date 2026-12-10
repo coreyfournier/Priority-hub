@@ -22,9 +22,10 @@ MAX_NOTE_CHARS = 2_000_000
 MAX_FILE_BYTES = 25_000_000
 # source: where an imported note came from; day and sections: a daily note (its date, and which section is which meeting)
 # edited_by: who made the change that saved this version ("claude" through the MCP tools; empty for you), so a
-# note's history shows which versions came from Claude
-FIELDS = ("title", "notebook", "tags", "created", "modified", "source", "day", "sections", "edited_by")
-OPTIONAL = {"source", "day", "sections", "edited_by"}  # written only when set
+# note's history shows which versions came from Claude; edited_token: the access token that made it (see
+# hub/tokens.py), so a change can be traced to the agent or integration that made it
+FIELDS = ("title", "notebook", "tags", "created", "modified", "source", "day", "sections", "edited_by", "edited_token")
+OPTIONAL = {"source", "day", "sections", "edited_by", "edited_token"}  # written only when set
 _ID = re.compile(r"n_[0-9]{8}_[a-z0-9]{6}")
 _FILE = re.compile(r"[\w][\w.\- ]{0,120}")
 
@@ -83,7 +84,7 @@ class NoteStore:
         return {"id": note_id, "title": meta.get("title", ""), "notebook": meta.get("notebook", ""),
                 "tags": meta.get("tags", []), "created": meta.get("created", 0), "modified": meta.get("modified", 0),
                 "source": meta.get("source", ""), "day": meta.get("day", ""), "sections": meta.get("sections") or {},
-                "edited_by": meta.get("edited_by", ""), "body": body}
+                "edited_by": meta.get("edited_by", ""), "edited_token": meta.get("edited_token", ""), "body": body}
 
     def list(self) -> list[dict]:
         """Every note's summary, newest first. A file is parsed again only when its size or time changed."""
@@ -118,10 +119,11 @@ class NoteStore:
             if (self.root / "files" / note_id).exists() else []
         return n
 
-    def create(self, data: dict, by: str = "") -> dict:
+    def create(self, data: dict, by: str = "", token: str = "") -> dict:
         now = time.time()
         note_id = f"n_{datetime.now(self.tz):%Y%m%d}_{secrets.token_hex(3)}"
-        meta = {"title": "", "notebook": "", "tags": [], "created": now, "modified": now, "edited_by": by}
+        meta = {"title": "", "notebook": "", "tags": [], "created": now, "modified": now, "edited_by": by,
+                "edited_token": token}
         meta.update(self._clean(data))
         with self.lock:
             self._path(note_id).write_text(_front(meta, data.get("body") or ""), encoding="utf-8")
@@ -148,7 +150,7 @@ class NoteStore:
             raise NoteError("body must be text of at most 2,000,000 characters")
         return out
 
-    def update(self, note_id: str, data: dict, by: str = "") -> dict:
+    def update(self, note_id: str, data: dict, by: str = "", token: str = "") -> dict:
         """Save changes. base_modified (the version the editor started from) must match, so two editors can't
         silently overwrite each other. The version before goes into the history."""
         with self.lock:
@@ -167,6 +169,7 @@ class NoteStore:
             meta.update(self._clean(data))
             meta["modified"] = max(time.time(), float(current["modified"]) + 0.001)
             meta["edited_by"] = by
+            meta["edited_token"] = token
             body = data["body"] if "body" in data else current["body"]
             tmp = path.with_suffix(".tmp")
             tmp.write_text(_front(meta, body), encoding="utf-8")
@@ -174,7 +177,7 @@ class NoteStore:
         self.on_change()
         return self.get(note_id)
 
-    def append(self, note_id: str, text: str, heading: str = "", by: str = "") -> dict:
+    def append(self, note_id: str, text: str, heading: str = "", by: str = "", token: str = "") -> dict:
         """Add text at the end of the note, or at the end of the section under heading (a new "## heading" at the
         end when the note has none). Nothing already in the note changes."""
         if not isinstance(text, str) or not text.strip():
@@ -202,9 +205,9 @@ class NoteStore:
                 if lines and lines[-1].strip():
                     lines.append("")
                 lines += new
-            return self.update(note_id, {"body": "\n".join(lines) + "\n"}, by=by)
+            return self.update(note_id, {"body": "\n".join(lines) + "\n"}, by=by, token=token)
 
-    def replace_text(self, note_id: str, old: str, new: str, by: str = "") -> dict:
+    def replace_text(self, note_id: str, old: str, new: str, by: str = "", token: str = "") -> dict:
         """Change one exact passage. It must occur exactly once, so an edit made from an old copy of the note, or
         one that could land in two places, fails instead of changing the wrong text."""
         if not isinstance(old, str) or not old or not isinstance(new, str):
@@ -215,7 +218,7 @@ class NoteStore:
             if count != 1:
                 raise NoteError("old_text is not in the note; read it again" if not count else
                                 f"old_text is in the note {count} times; include more text around it", 409)
-            return self.update(note_id, {"body": body.replace(old, new, 1)}, by=by)
+            return self.update(note_id, {"body": body.replace(old, new, 1)}, by=by, token=token)
 
     def delete(self, note_id: str) -> None:
         with self.lock:
@@ -232,7 +235,7 @@ class NoteStore:
         for p in sorted(hist.glob("*.md"), reverse=True) if hist.exists() else []:
             meta, _ = _parse(p.read_text(encoding="utf-8", errors="replace"))
             out.append({"version": p.stem, "saved": float(p.stem), "chars": p.stat().st_size,
-                        "by": meta.get("edited_by", "")})
+                        "by": meta.get("edited_by", ""), "token": meta.get("edited_token", "")})
         return out
 
     def version(self, note_id: str, version: str) -> dict:

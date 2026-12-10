@@ -841,3 +841,10 @@ details.repo summary > * { min-width: 0; }
 .spend-breakdown .spend-detail{flex:1;min-width:220px}
 tr.clickable{cursor:pointer}
 tr.clickable:hover td{background:var(--hover, rgba(127,127,127,.08))}
+
+/* access tokens */
+.token-secret{flex:1;min-width:280px;font-family:ui-monospace,monospace}
+.token-made p{margin:4px 0}
+.token-perms label{margin-right:14px}
+.btn.danger{color:#b42318;border-color:#f3b8b2}
+.btn.danger:hover{background:rgba(180,35,24,.08)}
