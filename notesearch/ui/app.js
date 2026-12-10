@@ -998,7 +998,7 @@ async function viewAdmin() {
     const hubCard = await hubAiCard(endpoints.endpoints, cloudList);
     root.replaceChildren(nav, modelsCard(config, status, cloudEp, cloudList), hubCard, endpointsCard(endpoints.endpoints, cloudList));
   }
-  else root.replaceChildren(nav, spendCard(cloud), pricesCard(cloud, cloudEp, cloudList));
+  else root.replaceChildren(nav, spendCard(cloud), await monthlySpendCard(), pricesCard(cloud, cloudEp, cloudList));
 }
 
 // Copy text, also on a plain-http page (where the Clipboard API isn't available)
@@ -1239,6 +1239,46 @@ function spendCard(c) {
         h("td", { class: "n" }, num(r.requests)), h("td", { class: "n" }, num(r.input_tokens)),
         h("td", { class: "n" }, num(r.output_tokens)), h("td", { class: "n" }, usd(r.cost_usd)))))) :
       h("p", { class: "muted" }, "No cloud requests this month."));
+}
+
+// Spending by month: the month as a whole, then each person's part; a person opens to their models and operations.
+async function monthlySpendCard() {
+  const title = "Spending by month and person";
+  const sub = "Each person's AI spending, including background work on their own documents. \"Everyone\" is work that isn't one person's, such as following links.";
+  let data, people = [];
+  try {
+    [data, people] = await Promise.all([api("/admin/cloud/monthly?months=12"),
+      api(`${HUB}/admin`).then(a => a.users || []).catch(() => [])]);
+  } catch (err) { return card(title, sub, h("div", { class: "error" }, err.message)); }
+  if (!data.months.length) return card(title, sub, h("p", { class: "muted" }, "No cloud spending in the last 12 months."));
+  const names = Object.fromEntries(people.filter(Boolean).map(u => [u.id, u.name || `Person ${u.id}`]));
+  const who = id => id === 0 ? "Everyone (background)" : (names[id] || `Person ${id}`);
+  const label = op => SPEND_LABELS[op] || (OPS.find(o => o[0] === op) || [0, op])[1];
+  const monthName = m => new Date(`${m}-01T12:00:00`).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const maxMonth = Math.max(0.0001, ...data.months.map(m => m.cost_usd));
+  const breakdown = (rows, name) => h("table", { class: "grid spend-detail" },
+    h("thead", null, h("tr", null, [name, "Requests", "Cost"].map(t => h("th", null, t)))),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", null, name === "Operation" ? label(r.name) : r.name),
+      h("td", { class: "n" }, num(r.requests)), h("td", { class: "n" }, usd(r.cost_usd))))));
+  const person = (m, p) => {
+    const detail = h("tr", { hidden: true }, h("td", { colspan: 5 },
+      h("div", { class: "spend-breakdown" }, breakdown(p.by_model, "Model"), breakdown(p.by_operation, "Operation"))));
+    const row = h("tr", { class: "clickable", title: "Show models and operations", onclick: () => { detail.hidden = !detail.hidden; } },
+      h("td", null, who(p.user_id)),
+      h("td", { class: "n" }, m.cost_usd > 0 ? `${Math.round((p.cost_usd / m.cost_usd) * 100)}%` : "–"),
+      h("td", { class: "n" }, num(p.requests)),
+      h("td", { class: "n" }, num(p.input_tokens + p.output_tokens)),
+      h("td", { class: "n" }, usd(p.cost_usd)));
+    return [row, detail];
+  };
+  return card(title, sub,
+    h("div", { class: "bars", title: "Spending per month" }, [...data.months].reverse().map(m =>
+      h("div", { class: "bar", style: `height:${Math.max(2, (m.cost_usd / maxMonth) * 48)}px`, title: `${monthName(m.month)}: ${usd(m.cost_usd)}` }))),
+    ...data.months.map(m => h("div", { class: "spend-month" },
+      h("h3", null, monthName(m.month), h("span", { class: "muted" }, ` · ${usd(m.cost_usd)} · ${num(m.requests)} requests`)),
+      h("table", { class: "grid" },
+        h("thead", null, h("tr", null, ["Person", "Share", "Requests", "Tokens", "Cost"].map(t => h("th", null, t)))),
+        h("tbody", null, m.people.flatMap(p => person(m, p)))))));
 }
 
 function modelSelect(value, list, defaultLabel) {

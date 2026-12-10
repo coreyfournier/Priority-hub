@@ -834,3 +834,10 @@ details.repo summary > * { min-width: 0; }
 .sys-wake .row { margin: 6px 0; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .sys-queue { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
 .sys-queue .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* spending by month and person */
+.spend-month h3{margin:14px 0 6px;font-size:15px}
+.spend-breakdown{display:flex;gap:16px;flex-wrap:wrap;padding:4px 0 8px}
+.spend-breakdown .spend-detail{flex:1;min-width:220px}
+tr.clickable{cursor:pointer}
+tr.clickable:hover td{background:var(--hover, rgba(127,127,127,.08))}

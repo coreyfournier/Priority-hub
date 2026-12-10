@@ -221,6 +221,7 @@ ADMIN_ALLOWED = [
     ("GET", re.compile(r"cloud")),
     ("PATCH", re.compile(r"cloud")),
     ("GET", re.compile(r"cloud/models")),
+    ("GET", re.compile(r"cloud/monthly")),
     ("GET", re.compile(r"storage")),
     ("POST", re.compile(r"enrichers/[a-z_]+/reprocess")),
     ("GET", re.compile(r"config/wake")),

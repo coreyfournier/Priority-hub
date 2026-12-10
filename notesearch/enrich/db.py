@@ -283,6 +283,17 @@ class EnrichDB:
         s = self.cloud_settings()
         return s["model_limits"].get(model) or s["other_model_limit"]
 
+    def usage_by_month(self, since_day: str) -> list[dict]:
+        """Spending per month, person, model and operation since a day (YYYY-MM-DD), newest month first. Added up
+        from the daily rows when asked: nothing shared is updated on every call, so people never wait on each other."""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT substr(day, 1, 7) AS month, user_id, model, operation, sum(requests) AS requests, "
+                "sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens, sum(cost_usd) AS cost_usd "
+                "FROM usage WHERE day >= ? GROUP BY month, user_id, model, operation "
+                "ORDER BY month DESC, cost_usd DESC", (since_day,)).fetchall()
+        return [dict(r) for r in rows]
+
     def usage_rows(self, since_day: str) -> list[dict]:
         with self.lock:
             rows = self.conn.execute("SELECT * FROM usage WHERE day >= ? ORDER BY day DESC, cost_usd DESC",

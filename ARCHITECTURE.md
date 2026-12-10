@@ -76,8 +76,12 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
   first needed, and runs their background work (watching PRs, reading reports, Focus notifications) for each. The
   owner's new notes stay in `hub-data/notes`; everyone else's go in `hub-data/users/<id>/notes`. Transcripts are
   linked only to their owner's notes, and people found in one person's notes never tag another's.
-- **Spending:** the enricher records whose request each metered call was (`usage.user_id`; 0 for its own
-  enrichment work). The limits are shared.
+- **Spending:** the enricher records whose each metered call was (`usage.user_id`): the person who asked, and for
+  background enrichment the owner of the document (the worker sets the person around each batch, and a batch is one
+  person's; images go to the first document that has them). 0 is work that isn't one person's, such as following
+  links. Usage is one row per day, person, endpoint, model and operation, each call adding to its own row; months are
+  added up when read (`GET /cloud/monthly`), so no shared running total is updated on every call. The limits are
+  shared.
 - **Converting:** on start-up, each table from before users is rebuilt with `user_id` (`notesearch/migrate.py`): its
   rows become the owner's and shared settings move to user 0, in one transaction per module. The search index is
   rebuilt from scratch instead (its schema version changed); enrichment results are kept, so nothing is recomputed.
@@ -361,7 +365,8 @@ Web UI views (each is a shareable URL such as `#/search?q=...&note=<id>&s=<secti
 - **People:** everyone mentioned, by number of sections.
 - **Admin:** the model used for each operation (local Ollama model, plus an optional cloud model per operation), the
   AI endpoints in priority order with live health, the cloud model and API key (write-only), and cloud spend: today,
-  this month, by operation and model, with daily and monthly limits and editable prices. The server forwards a fixed
+  this month, by operation and model, with daily and monthly limits and editable prices; and spending by month
+  and person for the last 12 months (each person opens to their models and operations). The server forwards a fixed
   allow-list of admin calls to the enricher (`/api/v1/admin/...`), adding `ADMIN_TOKEN` itself over a private
   `admin` network; the browser never sees the token.
 

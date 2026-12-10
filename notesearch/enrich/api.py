@@ -242,6 +242,39 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             "by_model": by_model,
         })
 
+    async def get_cloud_monthly(request: Request):
+        """Spending by month: the month as a whole and each person's part (user 0: work for everyone, such as links),
+        with each person's models and operations. ?months=1..24 (default 12), counting this month."""
+        try:
+            months = max(1, min(24, int(request.query_params.get("months") or 12)))
+        except ValueError:
+            return JSONResponse({"error": "months must be a number from 1 to 24"}, 400)
+        first = _month_start()
+        for _ in range(months - 1):
+            first = (first - timedelta(days=1)).replace(day=1)
+        out: dict[str, dict] = {}
+        for r in edb.usage_by_month(first.isoformat()):
+            m = out.setdefault(r["month"], {"month": r["month"], "cost_usd": 0.0, "requests": 0, "people": {}})
+            p = m["people"].setdefault(r["user_id"], {"user_id": r["user_id"], "cost_usd": 0.0, "requests": 0,
+                                                      "input_tokens": 0, "output_tokens": 0, "by_model": {},
+                                                      "by_operation": {}})
+            m["cost_usd"] += r["cost_usd"]
+            m["requests"] += r["requests"]
+            for f in ("cost_usd", "requests", "input_tokens", "output_tokens"):
+                p[f] += r[f]
+            for group, name in (("by_model", r["model"]), ("by_operation", r["operation"])):
+                g = p[group].setdefault(name, {"name": name, "cost_usd": 0.0, "requests": 0})
+                g["cost_usd"] += r["cost_usd"]
+                g["requests"] += r["requests"]
+        result = []
+        for m in sorted(out.values(), key=lambda m: m["month"], reverse=True):
+            people = sorted(m["people"].values(), key=lambda p: -p["cost_usd"])
+            for p in people:
+                for group in ("by_model", "by_operation"):
+                    p[group] = sorted(p[group].values(), key=lambda g: -g["cost_usd"])
+            result.append({**m, "people": people})
+        return JSONResponse({"months": result, "since": first.isoformat()})
+
     async def patch_cloud(request: Request):
         try:
             body = await request.json()
@@ -510,6 +543,7 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         Route("/storage", get_storage, methods=["GET"]),
         Route("/cloud", patch_cloud, methods=["PATCH"]),
         Route("/cloud/models", cloud_models, methods=["GET"]),
+        Route("/cloud/monthly", get_cloud_monthly, methods=["GET"]),
         Route("/llm/generate", llm_generate, methods=["POST"]),
         Route("/status", status),
         Route("/enrichers/{name}/reprocess", reprocess, methods=["POST"]),

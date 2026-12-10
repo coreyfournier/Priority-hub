@@ -510,7 +510,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                        for k, v in CONNECTOR_TYPES.items()},
                              "notes": len(S(request).notes.list()), "snapshot": publisher.published is not None,
                              "ingest_enabled": bool(ingest_token) and user == OWNER,
-                             "user": db.user(user), "system_settings": sorted(SYSTEM_SETTINGS)})
+                             "user": db.user(user), "system_settings": sorted(SYSTEM_SETTINGS),
+                             # everyone's names, for the admin's spending by person
+                             "users": db.users() if user == OWNER else [db.user(user)]})
 
     async def admin_settings(request: Request):
         try:

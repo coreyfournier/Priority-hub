@@ -1,4 +1,5 @@
 """The enrichment worker: finds pending inputs, runs enabled enrichers and publishes enrichment snapshots."""
+import json
 import logging
 import os
 import shutil
@@ -11,7 +12,8 @@ from pathlib import Path
 from ..searchindex import SnapshotReader, _prune
 from .db import MAX_ATTEMPTS, EnrichDB, fingerprint
 from .enrichers import Enricher, Input
-from .ollama import FALLBACK, Ollama
+from .ollama import FALLBACK, Ollama, as_user
+from .. import users
 
 log = logging.getLogger("notesearch.enricher")
 
@@ -27,6 +29,24 @@ LANES = {
     "links": ["links"],
     "ai": ["sensitivity", "summaries", "image_descriptions", "next_steps"],
 }
+
+
+def owners(db) -> dict[str, int]:
+    """Whose each enrichment input is: sections and documents by id, images by their md5 (the first document that
+    has the image, when several people have the same one)."""
+    out: dict[str, int] = {}
+    for doc_id, user, attachments in db.execute("SELECT doc_id, user_id, attachments FROM documents"):
+        out[doc_id] = user
+        if attachments and attachments != "{}":
+            try:
+                for att in json.loads(attachments).values():
+                    if att.get("md5"):
+                        out.setdefault(att["md5"], user)
+            except (ValueError, AttributeError):
+                pass  # an unreadable attachments list: its images stay everyone's
+    for section_id, user in db.execute("SELECT section_id, user_id FROM sections"):
+        out[section_id] = user
+    return out
 
 
 class _Wake:
@@ -58,6 +78,7 @@ class Worker:
         self.status = {name: {"pending": None, "current": None, "last_error": None, "waiting": None}
                        for name in enrichers}
         self._inputs: dict[str, list[Input]] = {}
+        self._owners: dict[str, int] = {}  # input key -> whose document it is, so its AI cost is theirs
         self._inputs_key = None
         self._inputs_lock = threading.Lock()
         self._dirty = True  # publish once at start so the indexer sees the enabled set
@@ -76,6 +97,11 @@ class Worker:
             if key == self._inputs_key:
                 return True
             with snap.db() as db:
+                try:
+                    self._owners = owners(db)
+                except Exception:
+                    log.exception("listing whose documents are whose failed: AI costs go to everyone (user 0)")
+                    self._owners = {}
                 for name, enricher in self.enrichers.items():
                     try:
                         self._inputs[name] = enricher.inputs(db, self.edb.settings(name), self.blobs)
@@ -186,10 +212,15 @@ class Worker:
             settings = self.edb.settings(name)
             if not settings["enabled"]:
                 break  # turned off: stop right away
-            batch, todo = todo[:enricher.batch], todo[enricher.batch:]
+            # a batch is one person's documents, so the AI cost of it is theirs (0: not one person's, e.g. a link)
+            owner = self._owners.get(todo[0][0].key, users.SYSTEM)
+            n = 1
+            while n < min(enricher.batch, len(todo)) and self._owners.get(todo[n][0].key, users.SYSTEM) == owner:
+                n += 1
+            batch, todo = todo[:n], todo[n:]
             self.status[name]["current"] = batch[0][0].key
             try:
-                results = enricher.process_batch([item for item, _ in batch], settings)
+                results = as_user(owner, enricher.process_batch, [item for item, _ in batch], settings)
             except Exception as e:
                 log.exception("%s failed on a batch", name)
                 self.status[name]["last_error"] = f"{type(e).__name__}: {e}"[:300]
