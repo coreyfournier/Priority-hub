@@ -19,8 +19,8 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 
 - **One place to find anything I wrote or was told.** Notes, transcripts, chats, email, pages, PRs and code, searched
   together, by words and by meaning, with filters for people, dates and notebooks.
-- **Know what needs me next.** One ranked list of open to-dos, next steps from meetings and notes, messages waiting on a reply, PRs
-  waiting on my review and automated reports that changed, with the reason each item is there.
+- **Know what needs me next.** One ranked list of open to-dos, next steps from meetings and notes, messages waiting
+  on a reply, PRs waiting on my review and automated reports that changed, with the reason each item is there.
 - **Answers with sources.** Questions answered by an agent that searches step by step and cites the exact note
   section, message or file it used.
 - **Private by default.** Data stays on the NAS. Note files are read-only to Priority Hub. Local models do most AI work;
