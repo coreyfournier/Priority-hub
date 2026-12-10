@@ -238,7 +238,7 @@ class Day:
         if self.priorities:
             with self.db.lock:
                 done = self.db.conn.execute("SELECT key, title, done_at FROM priority_state WHERE user_id = ? AND done = 1 "
-                                            "AND done_at >= ? AND done_at < ?", (self.user, t0, t1)).fetchall()
+                                            "AND closed_as = '' AND done_at >= ? AND done_at < ?", (self.user, t0, t1)).fetchall()
                 acts = self.db.conn.execute("SELECT id, key, title, text, created FROM priority_notes WHERE user_id = ? "
                                             "AND created >= ? AND created < ?", (self.user, t0, t1)).fetchall()
             entries += [{"type": "done", "time": datetime.fromtimestamp(r["done_at"], self.tz).strftime("%H:%M"),

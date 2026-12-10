@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS priority_state (
     snoozed_until  REAL,
     done           INTEGER NOT NULL DEFAULT 0,
     done_at        REAL,
+    closed_as      TEXT NOT NULL DEFAULT '',  -- why it left Focus when done: '' (done) or 'duplicate' (nothing done)
     note           TEXT NOT NULL DEFAULT '',
     title          TEXT NOT NULL DEFAULT '',   -- kept for the history of done items
     updated        REAL NOT NULL,
@@ -258,6 +259,7 @@ class Priorities:
         self.reports = None  # automated reports in chats (reports.Reports), set by the app
         with db.lock:
             migrate.add_users(db.conn, SCHEMA, TABLES)
+            migrate.add_columns(db.conn, {"priority_state": {"closed_as": "TEXT NOT NULL DEFAULT ''"}})
             db.conn.commit()
 
     def _search_headers(self) -> dict:
@@ -881,7 +883,8 @@ class Priorities:
             score, reasons, due = self._score(c, s, cache.get(self._hash(c)))
             st = states.get(c["key"], {})
             if not st.get("done"):  # a duplicate next step you marked done counts for the merged item
-                st = next((states[k] for k in c["extra"].get("same_as", []) if states.get(k, {}).get("done")), st)
+                st = next((states[k] for k in c["extra"].get("same_as", []) if states.get(k, {}).get("done")
+                           and states[k].get("closed_as") != "duplicate"), st)
             effective = st.get("override_score")
             if effective is None and st.get("band"):
                 effective = BAND_SCORE[st["band"]]
@@ -896,6 +899,7 @@ class Priorities:
             item.update(score=round(score, 1), effective=round(effective, 1), band=st.get("band") or band(effective),
                         reasons=reasons, due=due, pinned=bool(st.get("pinned")), status=status,
                         snoozed_until=st.get("snoozed_until"), note=st.get("note", ""),
+                        closed_as=st.get("closed_as") or "" if status == "done" else "",
                         manual=st.get("override_score") is not None or bool(st.get("band")))
             out.append(item)
         counts = self._note_counts()
@@ -923,6 +927,7 @@ class Priorities:
             out = out[:limit]
         if show == "done":
             out += [{"key": k, "kind": "done", "title": st["title"], "status": "done", "done_at": st["done_at"],
+                     "closed_as": st.get("closed_as") or "",
                      "notes": ({"count": counts[k][0], "last": counts[k][1], "last_at": counts[k][2]} if k in counts else None)}
                     for k, st in states.items() if st.get("done") and k not in {i["key"] for i in out}][:50]
         return {"items": out, "ai": use_ai, "generated": now, "total": total, "matching": matching}
@@ -1026,7 +1031,7 @@ class Priorities:
             raise KeyError(note_id)
 
     def set_state(self, key: str, changes: dict, title: str = "") -> None:
-        allowed = {"override_score", "band", "pinned", "snoozed_until", "done", "note"}
+        allowed = {"override_score", "band", "pinned", "snoozed_until", "done", "duplicate", "note"}
         if not key or not isinstance(key, str) or len(key) > 300:
             raise ValueError("key is required")
         unknown = set(changes) - allowed
@@ -1037,9 +1042,16 @@ class Priorities:
         if changes.get("band"):
             changes["override_score"] = None  # a chosen priority replaces an earlier manual position
         fields = dict(changes)
+        if "duplicate" in fields:  # closed as a duplicate: it leaves Focus like done, but nothing was done
+            if fields.pop("duplicate"):
+                fields["done"], fields["closed_as"] = True, "duplicate"
+            elif "done" not in fields:
+                fields["done"] = False
         for f in ("pinned", "done"):
             if f in fields:
                 fields[f] = int(bool(fields[f]))
+        if "done" in fields:
+            fields.setdefault("closed_as", "")
         if fields.get("done"):
             fields["done_at"] = time.time()
         fields["updated"] = time.time()

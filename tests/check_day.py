@@ -60,8 +60,9 @@ pr.next_steps = lambda days=30, mine_only=False: {"items": [
      "quote": "I'll file that ticket today."}]}
 pr.set_state("item:x", {"done": True}, "Reply to Dana")
 pr.add_note("item:x", "Replied with the release date", "Reply to Dana")
+pr.set_state("item:y", {"duplicate": True}, "Reply to Dana again")  # closed as a duplicate: not work done that day
 with db.lock:  # as if done and noted that afternoon
-    db.conn.execute("UPDATE priority_state SET done_at = ? WHERE key = 'item:x'", (at(16, 45).timestamp(),))
+    db.conn.execute("UPDATE priority_state SET done_at = ? WHERE key IN ('item:x', 'item:y')", (at(16, 45).timestamp(),))
     db.conn.execute("UPDATE priority_notes SET created = ? WHERE key = 'item:x'", (at(16, 44).timestamp(),))
     db.conn.commit()
 dayp = Day(db, notes, pr, TZ)  # no search server here: Note Station notes are left out
@@ -90,6 +91,7 @@ assert chat["title"] == "Chat with Dana" and chat["time"] == "10:05" and chat["d
 assert [e["time"] for e in r["timeline"] if e.get("time")] == sorted(e["time"] for e in r["timeline"] if e.get("time")), "in time order"
 kinds = {e["type"] for e in r["timeline"]}
 assert {"event", "recording", "chat", "email", "pull_request", "done", "action"} <= kinds, kinds
+assert [e["title"] for e in r["timeline"] if e["type"] == "done"] == ["Reply to Dana"], "a duplicate isn't logged as done"
 assert r["daily_note"] is None and r["counts"]["events"] == 2 and r["counts"]["recordings"] == 2, r["counts"]
 
 # notes on a meeting: the daily note is made on the first write, with a section per meeting
