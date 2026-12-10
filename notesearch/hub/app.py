@@ -49,6 +49,7 @@ PUBLISH_EVERY = 5          # seconds between checks for changes to publish
 KEEP_SNAPSHOTS = 3
 MIN_SNAPSHOT_AGE_TO_DELETE = 600
 MAX_ITEMS_PER_POST = 500
+DOCUMENT_TEXT = "full1"     # what a document's search text is made of: summary + full text (part of its signature)
 MCP_WRITES_PER_HOUR = 60   # note changes Claude may make through the MCP tools, per person
 TOKEN_KEY = "notesearch.token"  # ASGI scope: the access token a request (or the change it forwards) came through
 VIA_KEY = "notesearch.via"      # and how: web, mcp, ingest or service
@@ -200,10 +201,12 @@ class Publisher:
                                   n["body"], "markdown", "", n["notebook"], json.dumps([]), float(n["created"] or 0),
                                   float(n["modified"] or 0), sig))
             for d in documents_for_snapshot(self.db, user):
+                # the signature carries what the text is made of (DOCUMENT_TEXT), so the indexer reads every document
+                # again when that changes, not only ones updated since
                 conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                              (scoped_id(user, f"doc:{d['id']}"), user, "documents", "documents", "ai_document",
                               d["title"], d["text"], "markdown", "", "Documents", json.dumps([]),
-                              float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}"))
+                              float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}|{DOCUMENT_TEXT}"))
         conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?, ?)", self.db.link_overrides())
         conn.executemany("INSERT INTO sensitivity_marks VALUES (?, ?, ?)", self.db.sensitivity_marks())
         conn.commit()

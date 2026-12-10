@@ -198,6 +198,8 @@ snap = pub.publish()
 con = sqlite3.connect(tmp / "pub" / "snapshots" / snap / "sources.db")
 body = con.execute("SELECT body FROM docs WHERE doc_id = ?", (f"doc:{doc_id}",)).fetchone()[0]
 ok("Zanzibar shortlist" in body and body.count("| North |") == 1, "a new version replaces the old text in search")
+sig = con.execute("SELECT signature FROM docs WHERE doc_id = ?", (f"doc:{doc_id}",)).fetchone()[0]
+ok(sig.endswith("|full1"), "the signature says what the text is made of, so existing documents are read again", sig)
 ok(c.delete(f"/documents/{doc_id}", headers=A).json()["ok"] and c.get(f"/documents/{doc_id}", headers=A).status_code == 404, "deleted")
 
 print(f"{n_ok} checks: ALL DOCUMENT CHECKS PASSED")
