@@ -10,13 +10,15 @@ starts with = + - @ is prefixed with ' so a spreadsheet never runs it as a formu
 nosniff and a CSP that allows nothing, so a browser never runs one as a page. PDF is the browser's Print on the
 preview.
 
-Only each document's summary (written by Ask from the conversation that made it) goes into search.
+Search gets each document's summary (written by Ask from the conversation that made it) followed by the current
+version's full text.
 """
 from __future__ import annotations
 
 import csv
 import io
 import re
+import sqlite3
 import time
 import unicodedata
 import uuid
@@ -367,10 +369,16 @@ class Documents:
 
 
 def for_snapshot(db, user: int) -> list[dict]:
-    """The searchable part of each of the person's documents: title and summary."""
+    """Each of the person's documents for search: title, and as text the summary (what it is and why) followed by
+    the current version's full text, so both what it's about and what it says are found."""
     with db.lock:
         try:
-            return [dict(r) for r in db.conn.execute(
-                "SELECT id, title, summary, created, updated FROM documents WHERE user_id = ?", (user,))]
-        except Exception:  # no documents table yet
+            rows = [dict(r) for r in db.conn.execute(
+                "SELECT d.id, d.title, d.summary, d.created, d.updated, coalesce(v.body, '') AS body "
+                "FROM documents d LEFT JOIN document_versions v "
+                "ON v.user_id = d.user_id AND v.doc_id = d.id AND v.version = d.version WHERE d.user_id = ?", (user,))]
+        except sqlite3.OperationalError:  # no documents table yet
             return []
+    for r in rows:
+        r["text"] = "\n\n".join(t for t in (r["summary"].strip(), r.pop("body").strip()) if t) or r["title"]
+    return rows

@@ -185,13 +185,19 @@ ok(c.get("/documents/000000000000", headers=A).status_code == 404, "unknown docu
 ok(c.patch(f"/documents/{doc_id}", headers=A, json={"title": "Vendors <i>2027</i>"}).json()["title"] == "Vendors 2027", "rename cleaned")
 ok(c.post(f"/documents/{doc_id}/restore", headers=A, json={"version": 1}).json()["version"] == 3, "restore through the hub")
 
-# search: the summary, not the text
+# search: the summary, then the current version's full text
 snap = pub.publish()
 con = sqlite3.connect(tmp / "pub" / "snapshots" / snap / "sources.db")
 rows = con.execute("SELECT doc_id, kind, title, body FROM docs WHERE source = 'documents'").fetchall()
 mine = [r for r in rows if r[0] == f"doc:{doc_id}"]
-ok(len(mine) == 1 and mine[0][1] == "ai_document" and "payments migration" in mine[0][3] and "North" not in mine[0][3],
-   "search gets the summary only", rows)
+current = docs.get(doc_id)["body"]
+ok(len(mine) == 1 and mine[0][1] == "ai_document" and mine[0][3].startswith("Compares two vendors for the payments")
+   and mine[0][3].endswith(current.strip()) and "| North |" in mine[0][3], "search gets the summary and the full text", rows)
+docs.revise(doc_id, append="Zanzibar shortlist.", note="a word only in the body")
+snap = pub.publish()
+con = sqlite3.connect(tmp / "pub" / "snapshots" / snap / "sources.db")
+body = con.execute("SELECT body FROM docs WHERE doc_id = ?", (f"doc:{doc_id}",)).fetchone()[0]
+ok("Zanzibar shortlist" in body and body.count("| North |") == 1, "a new version replaces the old text in search")
 ok(c.delete(f"/documents/{doc_id}", headers=A).json()["ok"] and c.get(f"/documents/{doc_id}", headers=A).status_code == 404, "deleted")
 
 print(f"{n_ok} checks: ALL DOCUMENT CHECKS PASSED")

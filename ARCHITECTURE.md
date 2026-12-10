@@ -157,7 +157,7 @@ flowchart LR
     C --> D[(documents + document_versions<br/>hub.db, per person)]
     D --> P[Documents page<br/>DOM-built preview, Print / PDF]
     D --> X[Downloads<br/>.md .txt .csv as inert attachments]
-    D -->|title + summary only| S[Search snapshot<br/>kind ai_document]
+    D -->|title, summary + current text| S[Search snapshot<br/>kind ai_document]
 ```
 
 - **Tools:** `write_document` (title, Markdown, a summary of what it is and why, from the conversation),
@@ -170,7 +170,9 @@ flowchart LR
 - **Downloads:** made from the cleaned text, sent with `Content-Disposition: attachment`, `nosniff` and
   `Content-Security-Policy: default-src 'none'; sandbox`. CSV cells starting with `= + - @` get a leading `'` so a
   spreadsheet doesn't run them as formulas.
-- **Search:** only the title and summary are published (as `ai_document`); a hit links to the document.
+- **Search:** the title, then the summary followed by the current version's full text, are published (as
+  `ai_document`), so both what a document is about and what it says are found; a new version replaces the old text.
+  A hit links to the document.
 
 ## Chat summaries (Today)
 

@@ -202,7 +202,7 @@ class Publisher:
             for d in documents_for_snapshot(self.db, user):
                 conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                              (scoped_id(user, f"doc:{d['id']}"), user, "documents", "documents", "ai_document",
-                              d["title"], d["summary"] or d["title"], "markdown", "", "Documents", json.dumps([]),
+                              d["title"], d["text"], "markdown", "", "Documents", json.dumps([]),
                               float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}"))
         conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?, ?)", self.db.link_overrides())
         conn.executemany("INSERT INTO sensitivity_marks VALUES (?, ?, ?)", self.db.sensitivity_marks())
