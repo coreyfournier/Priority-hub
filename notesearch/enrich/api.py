@@ -328,6 +328,24 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             return JSONResponse({"error": str(e)[:500]}, 503)
         return JSONResponse({"text": text})
 
+    async def llm_web_search(request: Request):
+        """A web search for the hub's Ask (Gemini's Google Search tool), on a named endpoint, metered."""
+        try:
+            b = await request.json()
+            if not isinstance(b, dict) or not isinstance(b.get("query"), str) or not b["query"].strip():
+                raise ValueError("query is required")
+            if len(b["query"]) > 2000:
+                raise ValueError("query is too long")
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        user = users.parse(request.headers.get(users.HEADER)) or 0
+        try:
+            r = await run_in_threadpool(as_user, user, worker.ollama.web_search_on, str(b.get("endpoint") or "cloud"),
+                                        b["query"].strip(), str(b.get("model") or ""))
+        except Exception as e:  # unavailable endpoint, not Gemini, spending limit, provider error
+            return JSONResponse({"error": str(e)[:500]}, 503)
+        return JSONResponse(r)
+
     async def agent_claim(request: Request):
         """Long poll for remote agents: returns the next AI job, or 204 when none arrived within ~25 seconds."""
         try:
@@ -545,6 +563,7 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         Route("/cloud/models", cloud_models, methods=["GET"]),
         Route("/cloud/monthly", get_cloud_monthly, methods=["GET"]),
         Route("/llm/generate", llm_generate, methods=["POST"]),
+        Route("/llm/web_search", llm_web_search, methods=["POST"]),
         Route("/status", status),
         Route("/enrichers/{name}/reprocess", reprocess, methods=["POST"]),
         Route("/enrichers/{name}/purge", purge, methods=["POST"]),

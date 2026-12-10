@@ -470,6 +470,13 @@ class AnthropicEndpoint(BaseEndpoint):
 
 # ---------------------------------------------------------------- OpenAI-compatible cloud APIs
 
+# Grounding with Google Search on Gemini 3 and later: billed per search the model runs, $14 per 1,000 after a monthly
+# free allowance. The free allowance is not counted here, so the spending limits err on the safe side.
+SEARCH_USD = 0.014
+WEB_SEARCH_SYSTEM = ("Search the web and report what reliable sources say about the request: facts, product features, "
+                     "documentation, versions and dates. Prefer official documentation. Be concise and factual; say "
+                     "plainly when the sources don't settle it.")
+
 class OpenAICompatEndpoint(BaseEndpoint):
     """Any provider with an OpenAI-style /chat/completions API (Gemini, DeepSeek, Mistral, OpenAI, OpenRouter...).
 
@@ -522,11 +529,41 @@ class OpenAICompatEndpoint(BaseEndpoint):
             body["response_format"] = {"type": "json_object"}
         if self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
-        # brief throttling (429) or overload (503) is common: wait and retry here, honouring Retry-After, rather
-        # than failing the request and taking the endpoint out of service
+        resp = self._post(f"{self.base_url}/chat/completions", body)
+        try:
+            data = resp.json()
+            choice = data["choices"][0]
+        except (ValueError, KeyError, IndexError) as e:
+            raise OllamaError(f"{self.name}: unexpected response: {resp.text[:200]}") from e
+        if self.meter:
+            usage = data.get("usage") or {}
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            # thinking tokens are billed as output; total - prompt covers them where completion_tokens may not
+            output_tokens = max(int(usage.get("completion_tokens") or 0),
+                                int(usage.get("total_tokens") or 0) - prompt_tokens)
+            self.meter.record(self.name, use_model, purpose, prompt_tokens, output_tokens)
+        if choice.get("finish_reason") == "content_filter":
+            raise OllamaError(f"{self.name}: declined by the provider's content filter")
+        message = choice.get("message") or {}
+        text = message.get("content") or ""
+        if isinstance(text, list):  # some providers return content parts
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+        self.requests += 1
+        return text.strip()
+
+    def _post(self, url: str, body: dict, headers: dict | None = None) -> httpx.Response:
+        """POST, retrying brief throttling (429) or overload (503) with Retry-After, rather than failing the request and
+        taking the endpoint out of service. Raises on any other failure; returns a 200 response. A header given as
+        empty is left out (Gemini's native API takes its key in x-goog-api-key, not as a Bearer token)."""
         for attempt in range(len(self.RETRY_WAITS) + 1):
             try:
-                resp = self.client.post(f"{self.base_url}/chat/completions", json=body)
+                req = self.client.build_request("POST", url, json=body)
+                for k, v in (headers or {}).items():
+                    if v:
+                        req.headers[k] = v
+                    else:
+                        req.headers.pop(k, None)
+                resp = self.client.send(req)
             except httpx.HTTPError as e:
                 raise Unreachable(f"{self.name}: {type(e).__name__}") from e
             if resp.status_code not in (429, 503) or attempt == len(self.RETRY_WAITS):
@@ -548,26 +585,48 @@ class OpenAICompatEndpoint(BaseEndpoint):
             raise Unreachable(f"{self.name}: HTTP {resp.status_code}")
         if resp.status_code != 200:
             raise OllamaError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:200]}")
+        return resp
+
+    def web_search(self, query: str, model: str = "", purpose: str = "web_search") -> dict:
+        """Search the public web with Gemini's Google Search tool: {"text": what the pages say, "sources": [{title,
+        url}], "queries": [what was searched]}. Only on Google's Gemini API (its native API: the OpenAI-compatible one
+        can't search). Metered: the model's tokens plus SEARCH_USD for each search it ran."""
+        if not self.client:
+            raise OllamaError(f"{self.name}: no API key configured")
+        if not self.base_url.startswith("https://generativelanguage.googleapis.com/"):
+            raise OllamaError(f"{self.name}: web search needs Google's Gemini API")
+        use_model = model or self.model
+        if self.meter and (reason := self.meter.blocked() or self.meter.model_blocked(use_model)):
+            raise OllamaError(reason)
+        native = self.base_url.removesuffix("/openai")
+        body = {"contents": [{"role": "user", "parts": [{"text": query}]}], "tools": [{"google_search": {}}],
+                "systemInstruction": {"parts": [{"text": WEB_SEARCH_SYSTEM}]},
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 3000}}
+        resp = self._post(f"{native}/models/{use_model}:generateContent", body,
+                          headers={"x-goog-api-key": self.api_key, "Authorization": ""})
         try:
             data = resp.json()
-            choice = data["choices"][0]
+            cand = data["candidates"][0]
         except (ValueError, KeyError, IndexError) as e:
             raise OllamaError(f"{self.name}: unexpected response: {resp.text[:200]}") from e
+        grounding = cand.get("groundingMetadata") or {}
+        queries = [q for q in grounding.get("webSearchQueries") or [] if isinstance(q, str) and q.strip()]
         if self.meter:
-            usage = data.get("usage") or {}
-            prompt_tokens = int(usage.get("prompt_tokens") or 0)
-            # thinking tokens are billed as output; total - prompt covers them where completion_tokens may not
-            output_tokens = max(int(usage.get("completion_tokens") or 0),
-                                int(usage.get("total_tokens") or 0) - prompt_tokens)
-            self.meter.record(self.name, use_model, purpose, prompt_tokens, output_tokens)
-        if choice.get("finish_reason") == "content_filter":
-            raise OllamaError(f"{self.name}: declined by the provider's content filter")
-        message = choice.get("message") or {}
-        text = message.get("content") or ""
-        if isinstance(text, list):  # some providers return content parts
-            text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+            u = data.get("usageMetadata") or {}
+            self.meter.record(self.name, use_model, purpose,
+                              int(u.get("promptTokenCount") or 0) + int(u.get("toolUsePromptTokenCount") or 0),
+                              int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0),
+                              extra_usd=len(queries) * SEARCH_USD)
+        text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or []
+                       if isinstance(p, dict) and not p.get("thought"))
+        sources, seen = [], set()
+        for ch in grounding.get("groundingChunks") or []:
+            web = ch.get("web") if isinstance(ch, dict) else None
+            if isinstance(web, dict) and str(web.get("uri", "")).startswith("https://") and web["uri"] not in seen:
+                seen.add(web["uri"])
+                sources.append({"title": str(web.get("title") or web["uri"])[:200], "url": web["uri"]})
         self.requests += 1
-        return text.strip()
+        return {"text": text.strip(), "sources": sources[:10], "queries": queries}
 
     def close(self) -> None:
         if self.client:
@@ -631,10 +690,11 @@ class Meter:
         self.edb = edb
         self.today = today  # () -> date in the local time zone
 
-    def record(self, endpoint: str, model: str, operation: str, input_tokens: int, output_tokens: int) -> None:
+    def record(self, endpoint: str, model: str, operation: str, input_tokens: int, output_tokens: int,
+               extra_usd: float = 0.0) -> None:
         try:
             self.edb.record_usage(self.today().isoformat(), endpoint, model, operation, input_tokens, output_tokens,
-                                  CURRENT_USER.get())
+                                  CURRENT_USER.get(), extra_usd=extra_usd)
         except Exception:
             log.exception("could not record cloud usage")
 
@@ -748,6 +808,17 @@ class Ollama:
         if e.kind == "openai":
             kwargs["json_mode"] = json_mode
         return e.generate(model, prompt, system, None, max_tokens, 32768, **kwargs)
+
+    def web_search_on(self, endpoint: str, query: str, model: str = "") -> dict:
+        """Search the web on one named endpoint (Gemini only), within the spending limits."""
+        e = next((x for x in self.endpoints if x.name == endpoint), None)
+        if e is None:
+            raise OllamaError(f"no AI endpoint named {endpoint}")
+        if not hasattr(e, "web_search"):
+            raise OllamaError(f"{endpoint} can't search the web (it needs Google's Gemini API)")
+        if not e.check():
+            raise Unreachable(f"{endpoint} is unavailable: {e.last_error or 'not ready'}")
+        return e.web_search(query, model)
 
     def describe(self) -> list[dict]:
         return [e.describe() for e in self.endpoints]

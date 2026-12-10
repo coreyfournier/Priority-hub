@@ -255,9 +255,10 @@ class EnrichDB:
         return self.cloud_settings()["prices"].get(model, FALLBACK_PRICE)
 
     def record_usage(self, day: str, endpoint: str, model: str, operation: str, input_tokens: int,
-                     output_tokens: int, user: int = 0) -> float:
+                     output_tokens: int, user: int = 0, extra_usd: float = 0.0) -> float:
+        """extra_usd: charges not priced by tokens, such as web searches."""
         price_in, price_out = self.price(model)
-        cost = (input_tokens * price_in + output_tokens * price_out) / 1_000_000
+        cost = (input_tokens * price_in + output_tokens * price_out) / 1_000_000 + max(0.0, extra_usd)
         with self.lock:
             self.conn.execute(
                 "INSERT INTO usage (user_id, day, endpoint, model, operation, requests, input_tokens, output_tokens, "

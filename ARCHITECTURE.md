@@ -711,6 +711,8 @@ computed score:
 - choosing a priority
 - dragging or moving an item, which stores a score between its new neighbours
 - pinning, snoozing until a date, or marking done
+- closing as a duplicate (`closed_as = 'duplicate'`): it leaves Focus like a done item, but the Done tab labels it
+  and the day's log doesn't count it as done; a duplicate doesn't close the item it was merged into (`same_as`)
 
 ## Next steps from meetings and notes
 
@@ -759,6 +761,7 @@ as "next_steps". The step is redone only when the transcript or note text, or th
   - `search_notes`, `read_note`, `notes_on_date`
   - `open_todos`, `meeting_next_steps`, `whats_next`
   - `search_code`, `read_code_file`, `list_repos`, `list_people`
+  - `web_search`, only for people who turned on `ask_web_search` (default off; Settings › AI models). See below.
 - **Citations:** every item a tool returns is labelled `[S#]` and recorded as a source (note and section, or code
   file). The answer must cite labels; only labels that were given are kept, and the UI turns them into links to the
   exact section or file.
@@ -767,7 +770,17 @@ as "next_steps". The step is redone only when the transcript or note text, or th
   (`msg:<key>`) or one Focus item (`task:<key>`). A scope adds its context to the system prompt. The **💡 Suggest**
   button on a Focus item starts a `task:` question ("How do I get this done?"). The model researches the item first,
   then gives the next step, a short plan, what is unclear and, when someone is waiting, a draft reply. The item is
-  source S1. If the item already has a suggestion, the button opens it instead of asking again.
+  source S1. If the item already has a suggestion, the button opens it instead of asking again. The **Ask** button
+  next to it opens the same `task:` conversation with an empty question box, for any question about the item.
+- **Web search** (`web_search`): for what isn't in the user's data, such as a vendor's features or public
+  documentation. The hub calls the enricher's `/llm/web_search`, which calls Gemini's native `generateContent` with
+  the Google Search tool on the cloud endpoint, using `ask_model`. The OpenAI-compatible API can't search, and other
+  providers aren't supported.
+  - **What comes back:** a short summary of the pages, plus each page as a `web` source the answer cites like a note.
+  - **Privacy:** the tool's description tells the model to write queries about the public topic only, never with
+    names or details from the notes.
+  - **Cost:** metered as operation "web_search": the model's tokens plus `SEARCH_USD` ($0.014) per search the model
+    ran. Google's monthly free allowance isn't subtracted, so the spending limits err on the safe side.
 - **Kept for improvement:** questions, steps, answers, sources, ratings and notes, downloadable as JSON lines from
   `/ask/export`.
 

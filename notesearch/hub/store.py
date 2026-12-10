@@ -99,6 +99,7 @@ HUB_DEFAULTS = {
     "report_week_pct": 20,         # ... or this much vs the report a week earlier
     "ask_model": "gemini-3.5-flash",   # the Ask agent's model (on review_endpoint; metered)
     "ask_max_steps": 8,                # tool calls per question before it must answer
+    "ask_web_search": False,           # let Ask search the public web (Gemini's Google Search; metered per search)
     "agent_hub_url": "",           # the hub's address as the push agents' computer reaches it (filled into their prompts)
     "teams_channels": [],          # Teams channels the Teams agent copies (alert channels: only alerts count in Focus)
     "my_names": [],                # names meetings use for you (next steps owned by these are yours); empty: OWNER_NAMES
@@ -343,7 +344,7 @@ class HubDB:
             if key in ("vip_people", "urgent_words", "my_names", "report_watch") and (
                     not isinstance(value, list) or not all(isinstance(v, str) and len(v) <= 80 for v in value)):
                 raise ValueError(f"{key} must be a list of short texts")
-            if key in ("priority_ai", "priority_summary") and not isinstance(value, bool):
+            if key in ("priority_ai", "priority_summary", "ask_web_search") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
             if key == "review_sources":
                 if not isinstance(value, dict) or not set(value) <= set(HUB_DEFAULTS["review_sources"]) or \

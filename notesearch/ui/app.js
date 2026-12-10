@@ -1423,6 +1423,7 @@ async function hubAiCard(endpoints, cloudList) {
   const steps = h("input", { type: "number", min: 1, max: 20, value: s.ask_max_steps, style: "width:4em" });
   const assess = h("input", { type: "checkbox", checked: !!s.priority_ai });
   const summ = h("input", { type: "checkbox", checked: s.priority_summary !== false });
+  const web = h("input", { type: "checkbox", checked: !!s.ask_web_search });
   const endpoint = h("select", null, [...new Set([s.review_endpoint, ...endpoints.map(e => e.name)])].map(n => h("option", { value: n, selected: n === s.review_endpoint }, n)));
   const watched = (s.report_watch || []).length;
   const row = (what, detail, model, on, cost) => h("tr", null,
@@ -1441,13 +1442,15 @@ async function hubAiCard(endpoints, cloudList) {
         row("Focus: automated reports", watched ? `Reads each watched report (${s.report_watch.join(", ")}) once into its status and numbers. Which reports, and the change thresholds: Focus › How priority is decided.` : "No reports are watched (Focus › How priority is decided).", same(),
           h("span", { class: "muted small" }, watched ? `${watched} watched` : "none watched"), "one call per report"),
         row("Ask", "The agent that searches your notes, chats and code to answer a question.", h("span", null, ask, h("label", { class: "inline muted small" }, " steps ", steps)), null, "several calls per question"),
+        row("Ask: web search", "Lets Ask search the public web (Google Search through Gemini) for what isn't in your data, such as a vendor's features, and cite the pages. Ask is told to keep names and internal details out of the searches. Your own setting.",
+          h("span", { class: "muted small" }, "Ask's model"), web, "$0.014 per search, plus the model"),
         row("PR reviews", "The review itself, checking each finding, and judging replies to your comments.", review, null, "the largest calls; per review")),
     ),
     h("div", { class: "row" }, h("label", null, "Endpoint for all of these", endpoint),
       h("button", { class: "btn primary small", onclick: async () => {
         try {
           await send("PATCH", `${HUB}/admin/settings`, { planner_model: planner.value.trim(), review_model: review.value.trim(), ask_model: ask.value.trim(),
-            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, review_endpoint: endpoint.value });
+            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, ask_web_search: web.checked, review_endpoint: endpoint.value });
           flash(note, "Saved"); lastListKey = null;
         } catch (err) { flash(note, err.message, false); }
       } }, "Save"), note));
@@ -3455,7 +3458,8 @@ async function viewFocus(params) {
     parts.push(h("ul", { class: "results" }, items.map(i => h("li", { class: "card" },
       h("div", { class: "card-title" }, veil(i.title || i.key, itemDocs(i), true)),
       i.notes ? veil(notesLine(i), itemDocs(i)) : null,
-      h("div", { class: "row" }, h("span", { class: "muted small" }, i.done_at ? `done ${ago(i.done_at)}` : "done"),
+      h("div", { class: "row" }, i.closed_as === "duplicate" ? h("span", { class: "badge", title: "Closed as a duplicate: nothing was done for this one" }, "duplicate") : null,
+        h("span", { class: "muted small" }, (i.closed_as === "duplicate" ? "closed " : "done ") + (i.done_at ? ago(i.done_at) : "")),
         h("button", { class: "btn small", onclick: () => setPrio(i, { done: false }) }, "Reopen"),
         notesToggle(i))))));
   } else {
@@ -3529,8 +3533,10 @@ function prioRow(it, idx, items, show) {
         snooze,
         notesToggle(it),
         suggestBtn(it),
+        askBtn(it),
+        dupBtn(it),
         h("button", { class: "btn small primary", title: "Done: remove from Focus", onclick: () => setPrio(it, { done: true }) }, "Done")]
-        : [notesToggle(it), suggestBtn(it), h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")]));
+        : [notesToggle(it), suggestBtn(it), askBtn(it), h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")]));
   row.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", it.key); row.classList.add("dragging"); });
   row.addEventListener("dragend", () => row.classList.remove("dragging"));
   row.addEventListener("dragover", e => { e.preventDefault(); row.classList.add("drop-target"); });
@@ -3544,13 +3550,21 @@ function prioRow(it, idx, items, show) {
   return row;
 }
 
+// Close a Focus item as a duplicate of another: it leaves Focus like Done, but the Done tab and the day's log show that
+// nothing was done for it.
+const dupBtn = it => h("button", { class: "btn small", title: "Duplicate: remove from Focus without marking it done",
+  onclick: e => { e.stopPropagation(); setPrio(it, { duplicate: true }); } }, "Duplicate");
+
 // Suggest how to get a Focus item done: Ask researches the item (its note, related chats, work items, code) and proposes
 // the next step and a plan. Opens the item's last suggestion if there is one; "New question" asks again.
 const SUGGEST_Q = "How do I get this done? Suggest the next step and a short plan.";
 const suggestBtn = it => h("button", { class: "btn small", title: "Suggest how to get this done (Ask researches it)",
   onclick: e => { e.stopPropagation(); showSuggest(it); } }, "💡 Suggest");
+// Ask your own question with the item as its context (the note or meeting it came from, its action notes)
+const askBtn = it => h("button", { class: "btn small", title: "Ask your own question about this item; Ask starts from the item and where it came from",
+  onclick: e => { e.stopPropagation(); showSuggest(it, true); } }, "Ask");
 
-function showSuggest(it) {
+function showSuggest(it, own = false) {
   document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
   document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`)?.classList.add("selected");
   openPeek();
@@ -3561,16 +3575,19 @@ function showSuggest(it) {
     h("div", { class: "note-tools" },
       h("button", { class: "btn small", type: "button", onclick: closeNote, title: "Close (Esc)" }, "✕ Close"),
       h("button", { class: "btn small", onclick: () => openFocusItem(it) }, "Open the item"),
-      h("button", { class: "btn small", onclick: () => { closeNote(); setPrio(it, { done: true }); } }, "Done")),
+      dupBtn(it),
+      h("button", { class: "btn small", onclick: () => setPrio(it, { done: true }) }, "Done")),
     h("header", { class: "note-head" }, h("h1", null, veil(inline(it.title), itemDocs(it), true)),
       h("div", { class: "note-meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), veil(h("span", null, it.detail), itemDocs(it), true, true),
         it.due ? h("span", null, `due ${fmtDate(it.due, false)}`) : null, h("span", { class: "badge" }, it.band)),
       it.reasons && it.reasons.length ? veil(h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))), itemDocs(it), false, true) : null),
-    askPanel({ title: "Suggestion", open: true, auto: SUGGEST_Q, extra: { scope }, history: { scope },
-      note: "researches the item, its notes, chats, work items and code",
-      placeholder: "e.g. \"Who should I involve?\"",
-      examples: [SUGGEST_Q, "Draft a short reply or update I could send.", "Break this into steps I can do today."] }));
+    askPanel({ title: own ? "Ask about this item" : "Suggestion", open: true, auto: own ? null : SUGGEST_Q, extra: { scope }, history: { scope },
+      note: "starts from the item and where it came from, and searches your notes, chats, work items and code",
+      placeholder: own ? "e.g. \"What did we already decide about this?\"" : "e.g. \"Who should I involve?\"",
+      examples: own ? ["What was said about this, and by whom?", "What's already been done about this?", SUGGEST_Q]
+        : [SUGGEST_Q, "Draft a short reply or update I could send.", "Break this into steps I can do today."] }));
   notePane.scrollTop = 0;
+  if (own) notePane.querySelector(".ask-form textarea")?.focus();
 }
 
 // A chat or email from Focus: show the conversation, why it's here and what's asked, before opening it in Teams/Outlook
@@ -3613,7 +3630,8 @@ async function showFocusContext(it) {
     h("div", { class: "note-tools" },
       h("button", { class: "btn small", type: "button", onclick: closeNote, title: "Close (Esc)" }, "✕ Close"),
       c.url ? h("a", { class: "btn small primary", href: c.url, target: "_blank", rel: "noopener noreferrer" }, `Open in ${app} ↗`) : null,
-      h("button", { class: "btn small", onclick: () => { closeNote(); setPrio(it, { done: true }); } }, "Done")),
+      dupBtn(it),
+      h("button", { class: "btn small", onclick: () => setPrio(it, { done: true }) }, "Done")),
     h("header", { class: "note-head" }, h("h1", null, veil(c.title || "(untitled)", itemDocs(it), true)),
       h("div", { class: "note-meta" }, veil(h("span", null, it.detail), itemDocs(it), true, true), h("span", null, c.container || ""),
         h("span", null, fmtDateTime(c.occurred)), h("span", { class: "badge" }, it.band)),
@@ -4139,7 +4157,9 @@ async function move(it, items, to) {
 
 async function setPrio(it, changes) {
   const row = document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`);
-  const leaves = changes.done === true || !!changes.snoozed_until;
+  const leaves = changes.done === true || changes.duplicate === true || !!changes.snoozed_until;
+  // the item leaves Focus: so does what the side panel shows about it
+  if (leaves && !notePane.hidden && (!row || row.classList.contains("selected"))) closeNote();
   if (row && leaves) { row.style.maxHeight = row.offsetHeight + "px"; void row.offsetHeight; row.classList.add("leaving"); row.style.maxHeight = "0px"; }
   try { await send("POST", `${HUB}/priorities/state`, { key: it.key, changes, title: it.title || "" }); refresh(); }
   catch (err) { if (row) { row.classList.remove("leaving"); row.style.maxHeight = ""; } alert(err.message); }

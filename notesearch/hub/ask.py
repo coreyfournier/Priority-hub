@@ -98,6 +98,13 @@ REVIEW_TOOLS = {
     "finding": "One finding of the review in full: comment, private reasoning, impact, evidence, the check against "
                "the code and any duplicate. args: n (the finding's number, F1, F2, …)",
 }
+WEB_TOOLS = {
+    "web_search": "Search the public web (Google) for what isn't in the user's data: a vendor's or product's features, "
+                  "documentation, standards, versions, public facts. Returns what the pages say, with the pages as "
+                  "sources. The query goes to Google: write it about the public topic only (e.g. \"CDN bot "
+                  "detection features\"), never with people's names, internal systems, customers or anything else "
+                  "from the user's notes. args: query",
+}
 DOC_TOOLS = {
     "write_document": "Write a new document for the user (a plan, report, brief, list, comparison, draft). It is saved in "
                       "their Documents, where they can preview it, print it to PDF and download it as Markdown, text "
@@ -148,7 +155,8 @@ or get it done, research it first: read the note or meeting it came from (read_n
 chats, emails, work items and PRs, read code when it's technical, and check action_notes for what they've already done.
 Then suggest, grounded in what you found: the one next step they can take now; a short plan (steps, who to involve, what
 to decide); what is unclear or blocking and who could answer it; and, when someone is waiting on a reply, a short draft
-in their voice for them to send themselves. Be concrete and brief. Say what you couldn't find rather than guess. Cite the
+in their voice for them to send themselves. Any other question, answer it with the item as the context: what it is
+about, where it came from and what was said. Be concrete and brief. Say what you couldn't find rather than guess. Cite the
 item itself as [S1]. The item:
 %s"""
 REVIEW_GUIDE = """
@@ -389,7 +397,8 @@ class Ask:
         run = run or self.mode()
         extra, guide = {"review": (REVIEW_TOOLS, REVIEW_GUIDE), "focus": (FOCUS_TOOLS, FOCUS_GUIDE),
                         "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE), "task": ({}, TASK_GUIDE)}.get(kind, ({}, ""))
-        tools = {**TOOLS, **extra, **(DOC_TOOLS if self.documents else {})}
+        tools = {**TOOLS, **extra, **(WEB_TOOLS if s.get("ask_web_search") else {}),
+                 **(DOC_TOOLS if self.documents else {})}
         system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
                            run["steps"]) + (DOC_GUIDE if self.documents else "") + \
             (guide % brief if guide else "")
@@ -853,6 +862,31 @@ class Ask:
                 lines.append(f"[{lab}] {i['text']} | owner {i['owner'] or 'unassigned'}" +
                              (f" | due {i['due']}" if i.get("due") else "") + f" | {i['meeting']} ({i['date']})")
             return _fmt_list(lines, str, 60), f"{len(lines)} next step(s) from meetings"
+        if tool == "web_search":
+            s = self.settings_fn()
+            if not s.get("ask_web_search"):
+                raise RuntimeError("web search is turned off (Settings › AI models)")
+            query = " ".join(str(a.get("query") or "").split())[:300]
+            if not query:
+                raise RuntimeError("give a query")
+            r = client.post(f"{self.enricher_url}/llm/web_search", headers=users.headers(self.user, self.admin_token),
+                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("ask_model", ""),
+                                  "query": query}, timeout=180)
+            if r.status_code >= 400:
+                try:
+                    msg = r.json().get("error", r.text)
+                except ValueError:
+                    msg = r.text
+                raise RuntimeError(f"web search failed: {str(msg)[:300]}")
+            w = r.json()
+            labels = [f"[{self._label(sources, {'type': 'web', 'title': p['title'], 'url': p['url'], 'date': ''})}] "
+                      f"{p['title']} {p['url']}" for p in w.get("sources", [])]
+            if not labels:
+                return (f"Web search for “{query}” found no pages to cite. What it said (uncited, use with care):\n"
+                        f"{w.get('text', '')[:3000]}"), f"searched the web for “{query}”: no pages"
+            return (f"Web search for “{query}”. What the pages say (cite the pages below for it):\n"
+                    f"{w.get('text', '')[:4000]}\nPages:\n" + "\n".join(labels)), \
+                f"searched the web for “{query}”: {len(labels)} page(s)"
         if tool == "whats_next":
             if not self.priorities:
                 raise RuntimeError("Focus is not available")
