@@ -77,8 +77,45 @@ def _path_filter(path: str | None):
     return lambda p: rx.search(p) is not None
 
 
+def _boundaries(text: str) -> set[int]:
+    """Where words start and end inside identifiers: camelCase, PascalCase, snake_case, kebab-case, digits, and
+    acronyms (XMLParser: XML | Parser). className is class + Name; EmployeeSsn is Employee + Ssn."""
+    out = {0, len(text)}
+    for i in range(1, len(text)):
+        a, b = text[i - 1], text[i]
+        if a.isalnum() != b.isalnum() or a.isdigit() != b.isdigit():
+            out.add(i)
+        elif a.islower() and b.isupper():
+            out.add(i)
+        elif a.isupper() and b.isupper() and i + 1 < len(text) and text[i + 1].islower():
+            out.add(i)
+    return out
+
+
+def word_match(term: str, text: str) -> bool:
+    """term is one or more whole words of an identifier in text (case-insensitive): SSN in EmployeeSsn, ssn_last4 or
+    SSN, UserBy in getUserById; not SSN in className, which is class + Name."""
+    t, low = term.lower(), text.lower()
+    start = low.find(t)
+    if start < 0:
+        return False
+    bounds = None
+    while start >= 0:
+        if bounds is None:
+            bounds = _boundaries(text)
+        if start in bounds and start + len(t) in bounds:
+            return True
+        start = low.find(t, start + 1)
+    return False
+
+
+def _whole_words(row: dict, terms: list[str]) -> bool:
+    """Every term is a whole word somewhere in the file (or its path)."""
+    return all(word_match(t, row["path"]) or word_match(t, row["content"]) for t in terms)
+
+
 def _matching_files(user: int, terms: list[str], repos: list[str], path: str | None, language: str | None,
-                    need: int) -> list[dict]:
+                    need: int, accept=None) -> list[dict]:
     """Up to need files that really contain every term (in the path or the content), best first. The index finds
     candidates by trigrams, which can come from different places in a file: each is confirmed here."""
     search, code = _search_index(), _db()
@@ -93,7 +130,7 @@ def _matching_files(user: int, terms: list[str], repos: list[str], path: str | N
             if not f or not in_path(f["path"]):
                 continue
             text, where = f["content"].lower(), f["path"].lower()
-            if all(t in text or t in where for t in lowered):
+            if all(t in text or t in where for t in lowered) and (accept is None or accept(f)):
                 out.append({**f, "score": score})
                 if len(out) >= need:
                     break
@@ -165,11 +202,13 @@ def _file_url(r: dict, path: str, line: int | None) -> str:
 FACET_FILES = 300  # facets count at most this many matching files ("300+")
 
 
-def _facets(user: int, terms: list[str], catalog: dict, path: str | None) -> dict:
+def _facets(user: int, terms: list[str], catalog: dict, path: str | None, words_only: bool = False) -> dict:
     """Matching files counted per repository and per language, most first, over every searchable repository and
     language (so another one can be picked): {"repo": [[key, label, files]], "language": [[name, files]],
     "capped": bool}."""
-    rows = _matching_files(user, [t for t in terms if len(t) >= 3], list(catalog), path, None, FACET_FILES)
+    long_terms = [t for t in terms if len(t) >= 3]
+    rows = _matching_files(user, long_terms, list(catalog), path, None, FACET_FILES,
+                           (lambda f: _whole_words(f, long_terms)) if words_only else None)
     short = [t.lower() for t in terms if len(t) < 3]
     by_repo, by_lang = {}, {}
     for r in rows:
@@ -184,9 +223,11 @@ def _facets(user: int, terms: list[str], catalog: dict, path: str | None) -> dic
 
 
 def search(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
-           limit: int = 20, context: int = 2, *, user: int, facets: bool = False) -> dict:
-    """Files containing every term (substring match, case-insensitive; terms need 3+ characters), best first,
-    with the matching lines. facets: also {"facets": ...} (see _facets)."""
+           limit: int = 20, context: int = 2, *, user: int, facets: bool = False, whole_words: bool = False) -> dict:
+    """Files containing every term (case-insensitive; terms need 3+ characters), best first, with the matching
+    lines. Files where each term is a whole word of an identifier (SSN in EmployeeSsn) come before files where it is
+    only part of one (SSN in className), which are marked match: "partial"; whole_words leaves those out.
+    facets: also {"facets": ...} (see _facets)."""
     terms = _terms(query)
     long_terms = [t for t in terms if len(t) >= 3]
     if not long_terms:
@@ -198,16 +239,29 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     extra = {}
     if facets and catalog:
         with _lock:
-            extra["facets"] = _facets(user, terms, catalog, path)
+            extra["facets"] = _facets(user, terms, catalog, path, whole_words)
     if not allowed:
         return {"results": [], "total": 0, **extra}
+    whole = lambda f: _whole_words(f, long_terms)
     with _lock:
-        rows = _matching_files(user, long_terms, allowed, path, language, limit * 3)
+        # whole-word files first, looked for on their own: files that only hold the term inside other words
+        # (className for SSN) can be far more common and would crowd them out
+        rows = _matching_files(user, long_terms, allowed, path, language, limit * 3, whole)
+        for row in rows:
+            row["whole"] = True
+        if not whole_words and len(rows) < limit * 3:
+            seen = {r["id"] for r in rows}
+            rows += [{**r, "whole": False} for r in _matching_files(
+                user, long_terms, allowed, path, language, limit * 3 - len(rows), lambda f: not whole(f))
+                if r["id"] not in seen]
     lowered = [t.lower() for t in terms]
     results = []
     for row in rows:
         lines = row["content"].splitlines()
-        hits = [i for i, line in enumerate(lines) if any(t in line.lower() for t in lowered)]
+        if row["whole"]:  # the lines where a term is a whole word (not the className lines in a file with an ssn)
+            hits = [i for i, line in enumerate(lines) if any(word_match(t, line) for t in long_terms)]
+        else:
+            hits = [i for i, line in enumerate(lines) if any(t in line.lower() for t in lowered)]
         if short := [t for t in lowered if len(t) < 3]:  # short terms are checked here, not by the index
             if not all(t in row["content"].lower() for t in short):
                 continue
@@ -226,7 +280,7 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
             "repo": r["key"], "repo_label": r["label"], "project": r["project"], "version": r["version"],
             "status": r["status"], "path": row["path"], "language": row["language"],
             "url": _file_url(r, row["path"], hits[0] + 1 if hits else None),
-            "matches": len(hits),
+            "matches": len(hits), "match": "word" if row["whole"] else "partial",
             "snippets": [{"line": w["start"] + 1, "text": "\n".join(lines[w["start"]:w["end"]])} for w in windows],
         })
         if len(results) >= limit:

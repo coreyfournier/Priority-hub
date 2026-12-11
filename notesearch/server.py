@@ -414,10 +414,12 @@ def list_repos(ctx: Context = None) -> str:
 
 @server.tool()
 def search_code(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
-                limit: int = 10, ctx: Context = None) -> str:
+                limit: int = 10, whole_words: bool = False, ctx: Context = None) -> str:
     """Search the indexed code of the user's repositories for files containing all the given terms (exact
     substrings, case-insensitive; each term needs 3+ characters; "quote phrases"). Good for identifiers, config keys,
-    error messages and SQL. Returns files with matching lines and links.
+    error messages and SQL. Returns files with matching lines and links. Files where each term is a whole word of an
+    identifier (SSN in EmployeeSsn or ssn_last4) come first; files where it is only inside a word (SSN in className)
+    are marked "partial match".
 
     Args:
         query: Terms that must all appear in a file, e.g. "TransferService FailOpen".
@@ -425,8 +427,9 @@ def search_code(query: str, repo: str | None = None, path: str | None = None, la
         path: Optional part of the file path, e.g. "src/Payments" or ".sql".
         language: Optional language, e.g. C#, TypeScript, Python, SQL.
         limit: Maximum number of files (1-50).
+        whole_words: Only files where each term is a whole word of an identifier (leave out partial matches).
     """
-    r = _call(codesearch.search, query, repo, path, language, limit, user=_user(ctx))
+    r = _call(codesearch.search, query, repo, path, language, limit, user=_user(ctx), whole_words=whole_words)
     if not r["results"]:
         return "No files matched. Try fewer terms, a different spelling of the identifier, or no repository filter."
     out = []
@@ -434,7 +437,8 @@ def search_code(query: str, repo: str | None = None, path: str | None = None, la
         meta = ", ".join(x for x in (h["project"] and f"{h['project']} {h['version']}".strip(),
                                      h["status"] != "active" and h["status"], h["language"]) if x)
         out.append(f"## {h['repo_label']}: {h['path']}" + (f" ({meta})" if meta else "")
-                   + f"\n{h['matches']} matching line(s) | {h['url']}")
+                   + f"\n{h['matches']} matching line(s){' (partial match: inside a word)' if h.get('match') == 'partial' else ''}"
+                   f" | {h['url']}")
         for sn in h["snippets"]:
             numbered = "\n".join(f"{sn['line'] + i:>5}  {t}" for i, t in enumerate(sn["text"].split("\n")))
             out.append("```\n" + numbered + "\n```")

@@ -13,7 +13,7 @@ GET /api/v1/notebooks
 GET /api/v1/sensitive                         documents the web UI blurs (may be sensitive), and ones you cleared
 GET /api/v1/action-items?days=&owner=&note_id=   next steps extracted from meetings, with owners
 GET /api/v1/repos                             searchable code repositories with aliases, project, version, status
-GET /api/v1/code/search?q=&repo=&path=&language=&facets=1&limit=
+GET /api/v1/code/search?q=&repo=&path=&language=&words=1&facets=1&limit=
 GET /api/v1/code/file?repo=&path=&start=&end=
 GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher admin (forwarded; see ADMIN_ALLOWED)
 GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
@@ -144,7 +144,8 @@ def _link_candidates(request):
 def _code_search(request):
     p = request.query_params
     return codesearch.search(p.get("q", ""), p.get("repo") or None, p.get("path") or None, p.get("language") or None,
-                             _int(p.get("limit"), "limit", 20), user=_u(request), facets=_flag(p.get("facets")))
+                             _int(p.get("limit"), "limit", 20), user=_u(request), facets=_flag(p.get("facets")),
+                             whole_words=_flag(p.get("words")))
 
 
 def _code_file(request):

@@ -2661,6 +2661,7 @@ let repoCache = null;
 
 async function viewCode(params) {
   const q = params.get("q") || "", repo = params.get("repo") || "", path = params.get("path") || "", language = params.get("lang") || "";
+  const wholeWords = params.get("words") === "1";
   if (!repoCache) repoCache = await api("/repos").then(r => r.repos).catch(() => []);
   const input = h("input", { type: "search", name: "q", value: q, placeholder: "Identifiers or text, e.g. TransferService FailOpen", autocomplete: "off", "aria-label": "Search code" });
   const groups = {};
@@ -2673,7 +2674,9 @@ async function viewCode(params) {
     h("div", { class: "filters" },
       h("label", null, "Repository", repoSel),
       h("label", null, "Path contains", h("input", { name: "path", value: path, placeholder: "e.g. src/Payments or .sql" })),
-      h("label", null, "Language", h("input", { name: "lang", value: language, placeholder: "e.g. C#", size: 10 }))));
+      h("label", null, "Language", h("input", { name: "lang", value: language, placeholder: "e.g. C#", size: 10 })),
+      h("label", { class: "check", title: "Only files where each term is a whole word of a name: SSN in EmployeeSsn or ssn_last4, not in className" },
+        h("input", { type: "checkbox", name: "words", value: "1", checked: wholeWords, onchange: () => q && form.requestSubmit() }), " Whole words")));
   repoSel.addEventListener("change", () => q && form.requestSubmit());
   const out = h("div");
   mount(h("div", { class: "list-inner" }, form, out));
@@ -2695,8 +2698,8 @@ async function viewCode(params) {
   }
   loading(out, "Searching code…");
   try {
-    const r = await api("/code/search", { q, repo, path, language, limit: 30, facets: 1 });
-    const facets = codeFacets(r.facets, { q, repo, path, lang: language });
+    const r = await api("/code/search", { q, repo, path, language, limit: 30, facets: 1, words: wholeWords ? 1 : "" });
+    const facets = codeFacets(r.facets, { q, repo, path, lang: language, words: wholeWords ? "1" : "" });
     if (!r.results.length) return out.replaceChildren(facets || "", h("div", { class: "empty" }, "No files matched. Each term must appear in the file (3+ characters)."));
     const words = q.toLowerCase().match(/"[^"]+"|\S+/g).map(w => w.replace(/"/g, "")).filter(w => w.length > 1);
     out.replaceChildren(h("div", { class: "summary-line" }, `${r.total} file${r.total === 1 ? "" : "s"}, best first`),
@@ -2707,6 +2710,7 @@ async function viewCode(params) {
           f.project ? h("span", null, `${f.project} ${f.version}`.trim()) : null,
           f.status !== "active" ? h("span", { class: "badge warn" }, f.status) : null,
           f.language ? h("span", null, f.language) : null, h("span", null, `${f.matches} matching lines`),
+          f.match === "partial" ? h("span", { class: "badge", title: "The term is only inside another word here (like SSN in className). Tick Whole words to leave these out." }, "partial") : null,
           f.url ? h("a", { href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open ↗") : null),
         f.snippets.map(sn => codeBlock(sn.text, sn.line, words))))));
   } catch (err) { failed(out, err); }

@@ -138,4 +138,23 @@ ok(sorted(r["facets"]["language"]) == [["C#", 1], ["Python", 1]], "per language 
 r = codesearch.search("UserBy", repo="lib", user=1, facets=True)
 ok(len(r["results"]) == 1 and len(r["facets"]["repo"]) == 2, "counts ignore the repository filter", r)
 ok("facets" not in codesearch.search("UserBy", user=1), "only when asked")
+# whole words inside identifiers: SSN is a word in EmployeeSsn and ssn_last4, only part of one in className
+from notesearch.codesearch import word_match  # noqa: E402
+for term, text, want in [("SSN", "EmployeeSsn", True), ("SSN", "ssn_last4 = 1", True), ("SSN", "SSN_KEY", True),
+                         ("ssn", "const SSN = 1", True), ("SSN", 'className="x"', False), ("SSN", "lessNumber", False),
+                         ("UserBy", "getUserById", True), ("Parser", "XMLParser", True), ("XML", "XMLParser", True),
+                         ("Repay", "Repayments", False), ("by", "getUserById", True)]:
+    ok(word_match(term, text) == want, f"{term} in {text}", word_match(term, text))
+classy = [{"path": f"ui/View{i}.tsx", "language": "TypeScript",
+           "content": "".join(f'<div className="row{j}">x</div>\n' for j in range(40))} for i in range(30)]
+sync(code, "github:acme/app", classy + [
+    {"path": "src/Employee.cs", "language": "C#", "content": "class Employee {\n  string Ssn;\n}\n"}])
+publish(code)
+r = codesearch.search("SSN", user=1, limit=5)["results"]
+ok(r[0]["path"] == "src/Employee.cs" and r[0]["match"] == "word", "a whole-word file first, though many files hold className",
+   [x["path"] for x in r])
+ok(all(x["match"] == "partial" for x in r[1:]), "the className files after it, marked partial", r[1:])
+ok([x["path"] for x in codesearch.search("SSN", user=1, whole_words=True)["results"]] == ["src/Employee.cs"],
+   "whole words only")
+ok(codesearch.search("SSN", user=1)["results"][0]["snippets"][0]["text"].count("Ssn") == 1, "the snippet shows the word")
 print(f"{checks} checks: ALL CODE SEARCH CHECKS PASSED")
