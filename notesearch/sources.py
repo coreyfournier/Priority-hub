@@ -5,11 +5,11 @@ each document into notes.db rows: a document plus sections, like a Note Station 
 """
 import json
 import re
-import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 from . import textproc
+from .repos import sources_snapshot
 
 PART_CHARS = 3000
 KIND_LABELS = {"email": "Email", "chat": "Teams chat", "meeting": "Meeting", "transcript": "Transcript",
@@ -30,51 +30,22 @@ def snapshot_id(hub_dir: Path) -> str:
         return ""
 
 
-def load(hub_dir: Path, snap_id: str) -> dict[str, sqlite3.Row]:
-    if not snap_id:
-        return {}
-    path = hub_dir / "snapshots" / snap_id / "sources.db"
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        return {r["doc_id"]: r for r in conn.execute("SELECT * FROM docs")}
-    finally:
-        conn.close()
+def _path(hub_dir: Path, snap_id: str) -> Path:
+    return hub_dir / "snapshots" / snap_id / "sources.db"
+
+
+def load(hub_dir: Path, snap_id: str) -> dict[str, dict]:
+    return sources_snapshot.docs(_path(hub_dir, snap_id)) if snap_id else {}
 
 
 def load_overrides(hub_dir: Path, snap_id: str) -> list[dict]:
     """The user's transcript-link decisions (confirm / reject), published by the hub."""
-    if not snap_id:
-        return []
-    path = hub_dir / "snapshots" / snap_id / "sources.db"
-    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-    try:
-        try:
-            rows = conn.execute("SELECT user_id, transcript_id, section_id, action FROM link_overrides").fetchall()
-        except sqlite3.OperationalError:  # a snapshot from before users: they're the owner's
-            rows = conn.execute("SELECT 1, transcript_id, section_id, action FROM link_overrides").fetchall()
-        return [{"user_id": r[0], "transcript_id": r[1], "section_id": r[2], "action": r[3]} for r in rows]
-    except sqlite3.Error:
-        return []  # a snapshot from before link decisions existed
-    finally:
-        conn.close()
+    return sources_snapshot.link_overrides(_path(hub_dir, snap_id)) if snap_id else []
 
 
 def load_marks(hub_dir: Path, snap_id: str) -> dict[tuple[int, str], str]:
     """The user's sensitivity marks, published by the hub: (user_id, doc_id) -> sensitive or clear."""
-    if not snap_id:
-        return {}
-    path = hub_dir / "snapshots" / snap_id / "sources.db"
-    try:
-        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-    except sqlite3.Error:
-        return {}
-    try:
-        return {(r[0], r[1]): r[2] for r in conn.execute("SELECT user_id, doc_id, mark FROM sensitivity_marks")}
-    except sqlite3.Error:
-        return {}  # a snapshot from before marks existed
-    finally:
-        conn.close()
+    return sources_snapshot.marks(_path(hub_dir, snap_id)) if snap_id else {}
 
 
 # ---------------------------------------------------------------- formats to text

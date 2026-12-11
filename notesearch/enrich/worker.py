@@ -3,12 +3,12 @@ import json
 import logging
 import os
 import shutil
-import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..repos import enrich_snapshot
 from ..searchindex import SnapshotReader, _prune
 from .db import MAX_ATTEMPTS, EnrichDB, fingerprint
 from .enrichers import Enricher, Input
@@ -33,9 +33,9 @@ LANES = {
 
 def owners(db) -> dict[str, int]:
     """Whose each enrichment input is: sections and documents by id, images by their md5 (the first document that
-    has the image, when several people have the same one)."""
+    has the image, when several people have the same one). db: the snapshot's notes (repos/notes_snapshot.py)."""
     out: dict[str, int] = {}
-    for doc_id, user, attachments in db.execute("SELECT doc_id, user_id, attachments FROM documents"):
+    for doc_id, user, attachments in db.input_owners():
         out[doc_id] = user
         if attachments and attachments != "{}":
             try:
@@ -44,8 +44,6 @@ def owners(db) -> dict[str, int]:
                         out.setdefault(att["md5"], user)
             except (ValueError, AttributeError):
                 pass  # an unreadable attachments list: its images stay everyone's
-    for section_id, user in db.execute("SELECT section_id, user_id FROM sections"):
-        out[section_id] = user
     return out
 
 
@@ -96,7 +94,7 @@ class Worker:
             key = (snap.id, self.edb.config_version)
             if key == self._inputs_key:
                 return True
-            with snap.db() as db:
+            with snap.notes() as db:
                 try:
                     self._owners = owners(db)
                 except Exception:
@@ -255,33 +253,18 @@ class Worker:
         snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         tmp = snaps / f".tmp-{snap_id}"
         tmp.mkdir()
-        out = sqlite3.connect(tmp / "annotations.db")
-        out.executescript("""
-            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE annotations (enricher TEXT, key TEXT, text TEXT, data TEXT, model_id INTEGER,
-                                      endpoint_id INTEGER, PRIMARY KEY (enricher, key));
-            CREATE TABLE models (id INTEGER PRIMARY KEY, name TEXT);
-            CREATE TABLE endpoints (id INTEGER PRIMARY KEY, name TEXT, local INTEGER);
-            CREATE TABLE vectors (key TEXT PRIMARY KEY, model TEXT, vector BLOB);
-        """)
-        import json
-        out.execute("INSERT INTO meta VALUES ('enabled', ?)", (json.dumps(enabled),))
-        with self.edb.lock:
-            out.executemany("INSERT INTO models VALUES (?, ?)", [(m["id"], m["name"]) for m in self.edb.models()])
-            out.executemany("INSERT INTO endpoints VALUES (?, ?, ?)",
-                            [(e["id"], e["name"], e["local"]) for e in self.edb.endpoints()])
-            for name in enabled:
-                rows = self.edb.conn.execute("SELECT key, text, data, vector, model_id, endpoint_id FROM results WHERE enricher = ? AND "
-                                             "status = 'done'", (name,)).fetchall()
-                if name == "embeddings":
-                    model = self.edb.settings(name)["model"]
-                    out.executemany("INSERT INTO vectors VALUES (?, ?, ?)",
-                                    [(r["key"], model, r["vector"]) for r in rows if r["vector"]])
-                else:
-                    out.executemany("INSERT INTO annotations VALUES (?, ?, ?, ?, ?, ?)",
-                                    [(name, r["key"], r["text"], r["data"], r["model_id"], r["endpoint_id"])
+        out = enrich_snapshot.SqliteEnrichSnapshotWriter(tmp / "annotations.db")
+        out.set_enabled(enabled)
+        out.add_models([(m["id"], m["name"]) for m in self.edb.models()])
+        out.add_endpoints([(e["id"], e["name"], e["local"]) for e in self.edb.endpoints()])
+        for name in enabled:
+            rows = self.edb.done_results(name)
+            if name == "embeddings":
+                model = self.edb.settings(name)["model"]
+                out.add_vectors([(r["key"], model, r["vector"]) for r in rows if r["vector"]])
+            else:
+                out.add_annotations([(name, r["key"], r["text"], r["data"], r["model_id"], r["endpoint_id"])
                                      for r in rows if r["text"]])
-        out.commit()
         out.close()
         for root, dirs, files in os.walk(tmp):
             os.chmod(root, 0o755)

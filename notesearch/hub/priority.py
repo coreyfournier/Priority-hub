@@ -22,14 +22,13 @@ import html
 import json
 import logging
 import re
-import sqlite3
 import threading
 import time
 from datetime import date, datetime, timedelta
 
 import httpx
 
-from .. import migrate, users
+from .. import users
 from ..users import OWNER
 
 log = logging.getLogger("notesearch.hub")
@@ -94,58 +93,6 @@ REQUEST = re.compile(r"\b(can you|could you|would you|please|need you|need your|
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS priority_state (
-    user_id        INTEGER NOT NULL,
-    key            TEXT NOT NULL,
-    override_score REAL,              -- set by reordering
-    band           TEXT,              -- set by hand: P1..P4
-    pinned         INTEGER NOT NULL DEFAULT 0,
-    snoozed_until  REAL,
-    done           INTEGER NOT NULL DEFAULT 0,
-    done_at        REAL,
-    closed_as      TEXT NOT NULL DEFAULT '',  -- why it left Focus when done: '' (done) or 'duplicate' (nothing done)
-    note           TEXT NOT NULL DEFAULT '',
-    title          TEXT NOT NULL DEFAULT '',   -- kept for the history of done items
-    updated        REAL NOT NULL,
-    PRIMARY KEY (user_id, key)
-);
-CREATE TABLE IF NOT EXISTS priority_ai (
-    user_id INTEGER NOT NULL,
-    hash    TEXT NOT NULL,
-    result  TEXT NOT NULL,
-    created REAL NOT NULL,
-    PRIMARY KEY (user_id, hash)
-);
--- when each Focus item first appeared (for "new" markers and notifications)
-CREATE TABLE IF NOT EXISTS priority_seen (
-    user_id    INTEGER NOT NULL,
-    key        TEXT NOT NULL,
-    first_seen REAL NOT NULL,
-    band       TEXT NOT NULL DEFAULT '',
-    notified   REAL,
-    PRIMARY KEY (user_id, key)
-);
--- what you did about an item: a dated log, kept after the item leaves Focus (with its title, for recall)
-CREATE TABLE IF NOT EXISTS priority_notes (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    key     TEXT NOT NULL,
-    title   TEXT NOT NULL DEFAULT '',
-    text    TEXT NOT NULL,
-    created REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS priority_notes_key ON priority_notes (user_id, key, created);
--- short summaries of chats and emails, made when you open one in Focus (keyed by a hash of its text)
-CREATE TABLE IF NOT EXISTS priority_summary (
-    user_id INTEGER NOT NULL,
-    hash    TEXT NOT NULL,
-    result  TEXT NOT NULL,
-    created REAL NOT NULL,
-    PRIMARY KEY (user_id, hash)
-);
-"""
-TABLES = ("priority_state", "priority_ai", "priority_seen", "priority_notes", "priority_summary")
 SUMMARY_SYSTEM = ("You help a busy engineering leader decide whether to open a message now. Say briefly what the other "
                   "people want from them, if anything, and any deadline. Be concrete and use names. Return JSON only.")
 CHAT_LINE = re.compile(r"^(\d\d:\d\d) ([^:]{1,80}): (.*)$")
@@ -258,10 +205,7 @@ class Priorities:
         self._ai_running = threading.Lock()
         self._ai_last = 0.0  # at most one assessment call every AI_EVERY seconds, so page loads don't add cost
         self.reports = None  # automated reports in chats (reports.Reports), set by the app
-        with db.lock:
-            migrate.add_users(db.conn, SCHEMA, TABLES)
-            migrate.add_columns(db.conn, {"priority_state": {"closed_as": "TEXT NOT NULL DEFAULT ''"}})
-            db.conn.commit()
+        self.focus, self.items, self.review_data = db.repo("focus"), db.repo("items"), db.repo("reviews")
 
     def _search_headers(self) -> dict:
         return users.headers(self.user, self.search_token) if self.search_token else {}
@@ -361,16 +305,8 @@ class Priorities:
         """PR review threads that need you (a reply, or checking a change), and other new comments on watched PRs."""
         if not self.reviews:
             return []
-        with self.db.lock:
-            threads = self.db.conn.execute(
-                "SELECT t.review_id, t.thread, t.path, t.line, t.comments, t.verdict, t.reason, t.last_activity, "
-                "r.title, r.pr_url FROM review_threads t JOIN reviews r ON r.id = t.review_id "
-                "WHERE r.user_id = ? AND r.watch = 1", (self.user,)).fetchall()
-            rows = self.db.conn.execute(
-                "SELECT e.review_id, e.event_id, e.kind, e.author, e.body, e.url, e.created, e.data, r.title, r.pr_url "
-                "FROM review_events e JOIN reviews r ON r.id = e.review_id WHERE r.user_id = ? AND e.kind IN ('reply', "
-                "'comment') AND NOT EXISTS (SELECT 1 FROM review_events m WHERE m.review_id = e.review_id AND "
-                "m.kind = 'my_reply' AND m.data LIKE '%' || e.event_id || '%')", (self.user,)).fetchall()
+        threads = self.review_data.watched_threads(self.user)
+        rows = self.review_data.unanswered_comments(self.user)
         out, tracked = [], set()
         for t in threads:
             tracked.add((t["review_id"], t["thread"]))
@@ -432,9 +368,7 @@ class Priorities:
     CLOSED = {"closed", "done", "removed", "resolved", "completed", "cut", "won't fix", "wontfix", "rejected"}
 
     def _tickets(self) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT item_id, title, body, url, container, occurred, metadata FROM items "
-                                        "WHERE user_id = ? AND kind = 'work_item'", (self.user,)).fetchall()
+        rows = self.items.of_kind(self.user, "work_item")
         out = []
         for r in rows:
             meta = json.loads(r["metadata"] or "{}")
@@ -457,11 +391,7 @@ class Priorities:
     def _requests(self) -> list[dict]:
         days = int(self.settings_fn().get("priority_request_days", 7))
         since = time.time() - days * 86400
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT item_id, kind, title, body, url, people, occurred, container FROM items WHERE user_id = ? AND "
-                "kind IN ('email', 'chat') AND occurred >= ? ORDER BY occurred DESC LIMIT 400",
-                (self.user, since)).fetchall()
+        rows = self.items.messages_since(self.user, ("email", "chat"), since, 400)
         out = []
         chat_name = lambda title: re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", title or "")
         chat_day = lambda title: (re.search(r"\((\d{4}-\d\d-\d\d)\)$", title or "") or [None, ""])[1]
@@ -681,10 +611,7 @@ class Priorities:
     def _ai_cache(self, hashes: list[str]) -> dict[str, dict]:
         if not hashes:
             return {}
-        with self.db.lock:
-            rows = self.db.conn.execute(f"SELECT hash, result FROM priority_ai WHERE user_id = ? AND hash IN "
-                                        f"({','.join('?' * len(hashes))})", [self.user, *hashes]).fetchall()
-        return {r[0]: json.loads(r[1]) for r in rows}
+        return self.focus.ratings(self.user, hashes)
 
     @staticmethod
     def _hash(c: dict) -> str:
@@ -719,19 +646,17 @@ class Priorities:
                     items.append(obj)
             if not items:
                 log.warning("priority assessment: no ratings in the reply")
-            now = time.time()
-            with self.db.lock:
-                for it in items:
-                    n = it.get("n")
-                    if not isinstance(n, int) or not 1 <= n <= len(batch):
-                        continue
-                    res = {"urgency": min(5, max(1, int(it.get("urgency") or 3))),
-                           "importance": min(5, max(1, int(it.get("importance") or 3))),
-                           "due": it.get("due") if isinstance(it.get("due"), str) and re.match(r"\d{4}-\d\d-\d\d", it.get("due") or "") else None,
-                           "reason": str(it.get("reason") or "")[:160]}
-                    self.db.conn.execute("INSERT OR REPLACE INTO priority_ai VALUES (?, ?, ?, ?)",
-                                         (self.user, self._hash(batch[n - 1]), json.dumps(res), now))
-                self.db.conn.commit()
+            now, rated = time.time(), {}
+            for it in items:
+                n = it.get("n")
+                if not isinstance(n, int) or not 1 <= n <= len(batch):
+                    continue
+                rated[self._hash(batch[n - 1])] = {
+                    "urgency": min(5, max(1, int(it.get("urgency") or 3))),
+                    "importance": min(5, max(1, int(it.get("importance") or 3))),
+                    "due": it.get("due") if isinstance(it.get("due"), str) and re.match(r"\d{4}-\d\d-\d\d", it.get("due") or "") else None,
+                    "reason": str(it.get("reason") or "")[:160]}
+            self.focus.save_ratings(self.user, rated, now)
         except Exception:
             log.exception("priority assessment failed")
         finally:
@@ -750,10 +675,8 @@ class Priorities:
     def _message(self, key: str):
         if not key.startswith("item:"):
             raise KeyError(key)
-        with self.db.lock:  # item:<id>, or item:<id>#HH:MM for one message of a chat day (an automated report)
-            r = self.db.conn.execute("SELECT item_id, kind, title, body, format, url, people, occurred, container "
-                                     "FROM items WHERE user_id = ? AND item_id = ?",
-                                     (self.user, key[5:].split("#")[0])).fetchone()
+        # item:<id>, or item:<id>#HH:MM for one message of a chat day (an automated report)
+        r = self.items.get(self.user, key[5:].split("#")[0])
         if not r or r["kind"] not in ("chat", "email"):
             raise KeyError(key)
         body = r["body"]
@@ -801,10 +724,7 @@ class Priorities:
 
     def _summary_cache(self, body: str) -> dict | None:
         h = hashlib.sha1(body.encode()).hexdigest()[:20]
-        with self.db.lock:
-            row = self.db.conn.execute("SELECT result FROM priority_summary WHERE user_id = ? AND hash = ?",
-                                       (self.user, h)).fetchone()
-        return json.loads(row[0]) if row else None
+        return self.focus.summary(self.user, h)
 
     def summarize(self, key: str) -> dict:
         """What the chat or email asks of you, in a sentence or two (cached; uses the planner model, metered)."""
@@ -847,18 +767,13 @@ class Priorities:
         res = {"summary": str(got.get("summary") or "")[:600],
                "ask": str(got["ask"])[:300] if got.get("ask") not in (None, "", "null") else None,
                "due": got.get("due") if isinstance(got.get("due"), str) and re.match(r"\d{4}-\d\d-\d\d", got.get("due") or "") else None}
-        with self.db.lock:
-            self.db.conn.execute("INSERT OR REPLACE INTO priority_summary VALUES (?, ?, ?, ?)",
-                                 (self.user, hashlib.sha1(body.encode()).hexdigest()[:20], json.dumps(res), time.time()))
-            self.db.conn.commit()
+        self.focus.save_summary(self.user, hashlib.sha1(body.encode()).hexdigest()[:20], res, time.time())
         return res
 
     # ------------------------------------------------------------ the list
 
     def _states(self) -> dict[str, dict]:
-        with self.db.lock:
-            return {r["key"]: dict(r) for r in self.db.conn.execute("SELECT * FROM priority_state WHERE user_id = ?",
-                                                                    (self.user,))}
+        return self.focus.states(self.user)
 
     def list(self, show: str = "open", bands: set[str] | None = None, days: int | None = None,
              kinds: set[str] | None = None, limit: int | None = None) -> dict:
@@ -936,25 +851,17 @@ class Priorities:
     # ------------------------------------------------------------ new items: first seen, and announced
 
     def _seen(self) -> dict[str, float]:
-        with self.db.lock:
-            return dict(self.db.conn.execute("SELECT key, first_seen FROM priority_seen WHERE user_id = ?",
-                                             (self.user,)).fetchall())
+        return self.focus.seen(self.user)
 
     def check_new(self, notify=None) -> list[dict]:
         """Record items that appeared since the last check; announce the new ones in the chosen bands (notify(items)).
         The first check only records what's there, so a fresh start doesn't announce everything."""
         items = [i for i in self.list("open")["items"] if i["status"] == "open"]
         now = time.time()
-        with self.db.lock:
-            known = dict(self.db.conn.execute("SELECT key, first_seen FROM priority_seen WHERE user_id = ?",
-                                              (self.user,)).fetchall())
-            first_run = not known
-            fresh = [i for i in items if i["key"] not in known]
-            for i in fresh:
-                self.db.conn.execute("INSERT OR IGNORE INTO priority_seen (user_id, key, first_seen, band, notified) "
-                                     "VALUES (?, ?, ?, ?, ?)", (self.user, i["key"], now, i["band"],
-                                                                now if first_run else None))
-            self.db.conn.commit()
+        known = self.focus.seen(self.user)
+        first_run = not known
+        fresh = [i for i in items if i["key"] not in known]
+        self.focus.add_seen(self.user, [(i["key"], i["band"]) for i in fresh], now, now if first_run else None)
         if first_run:
             return []
         if fresh:
@@ -964,10 +871,7 @@ class Priorities:
         if news and notify:
             try:
                 notify(news)
-                with self.db.lock:
-                    self.db.conn.executemany("UPDATE priority_seen SET notified = ? WHERE user_id = ? AND key = ?",
-                                             [(now, self.user, i["key"]) for i in news])
-                    self.db.conn.commit()
+                self.focus.mark_notified(self.user, [i["key"] for i in news], now)
             except Exception:
                 log.exception("Focus notification failed")
         return news
@@ -976,21 +880,13 @@ class Priorities:
         """Told when new items appear in this person's Focus (the hub sends it to their open pages)."""
 
     def new_since(self, since: float) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT key, first_seen, band FROM priority_seen WHERE user_id = ? AND "
-                                        "first_seen > ? ORDER BY first_seen DESC LIMIT 100", (self.user, since)).fetchall()
-        return [dict(r) for r in rows]
+        return self.focus.seen_since(self.user, since, 100)
 
     # ------------------------------------------------------------ action notes
 
     def _note_counts(self) -> dict[str, tuple[int, str, float]]:
         """key -> (number of notes, the latest note's text, when)."""
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT key, count(*), (SELECT text FROM priority_notes p2 WHERE p2.user_id = p.user_id AND p2.key = p.key "
-                "ORDER BY created DESC, id DESC LIMIT 1), max(created) FROM priority_notes p WHERE user_id = ? GROUP BY key",
-                (self.user,)).fetchall()
-        return {r[0]: (r[1], r[2], r[3]) for r in rows}
+        return self.focus.note_counts(self.user)
 
     def add_note(self, key: str, text: str, title: str = "") -> dict:
         text = (text or "").strip()
@@ -1001,35 +897,17 @@ class Priorities:
         if len(text) > 4000:
             raise ValueError("a note can be at most 4,000 characters")
         now = time.time()
-        with self.db.lock:
-            cur = self.db.conn.execute("INSERT INTO priority_notes (user_id, key, title, text, created) VALUES "
-                                       "(?, ?, ?, ?, ?)", (self.user, key, (title or "")[:300], text, now))
-            self.db.conn.commit()
+        note_id = self.focus.add_note(self.user, key, (title or "")[:300], text, now)
         self.db._changed()  # notes are in the search snapshot
-        return {"id": cur.lastrowid, "key": key, "title": (title or "")[:300], "text": text, "created": now}
+        return {"id": note_id, "key": key, "title": (title or "")[:300], "text": text, "created": now}
 
     def notes(self, key: str = "", q: str = "", limit: int = 100, offset: int = 0) -> dict:
         """Action notes, newest first: one item's (key), or all, optionally matching words in the note or the title."""
-        where, args = ["user_id = ?"], [self.user]
-        if key:
-            where.append("key = ?")
-            args.append(key)
-        for w in (q or "").split()[:8]:
-            where.append("(text LIKE ? OR title LIKE ?)")
-            args += [f"%{w}%", f"%{w}%"]
-        sql = " WHERE " + " AND ".join(where)
-        with self.db.lock:
-            total = self.db.conn.execute(f"SELECT count(*) FROM priority_notes{sql}", args).fetchone()[0]
-            rows = self.db.conn.execute(f"SELECT id, key, title, text, created FROM priority_notes{sql} ORDER BY created DESC, "
-                                        f"id DESC LIMIT ? OFFSET ?", args + [max(1, min(limit, 500)), max(0, offset)]).fetchall()
-        return {"notes": [dict(r) for r in rows], "total": total}
+        rows, total = self.focus.notes(self.user, key, (q or "").split()[:8], max(1, min(limit, 500)), max(0, offset))
+        return {"notes": rows, "total": total}
 
     def delete_note(self, note_id: int) -> None:
-        with self.db.lock:
-            n = self.db.conn.execute("DELETE FROM priority_notes WHERE user_id = ? AND id = ?",
-                                     (self.user, note_id)).rowcount
-            self.db.conn.commit()
-        if not n:
+        if not self.focus.delete_note(self.user, note_id):
             raise KeyError(note_id)
         self.db._changed()
 
@@ -1060,12 +938,7 @@ class Priorities:
         fields["updated"] = time.time()
         if title:
             fields["title"] = title[:300]
-        with self.db.lock:
-            self.db.conn.execute("INSERT OR IGNORE INTO priority_state (user_id, key, updated) VALUES (?, ?, ?)",
-                                 (self.user, key, time.time()))
-            self.db.conn.execute(f"UPDATE priority_state SET {', '.join(f'{k} = ?' for k in fields)} WHERE user_id = ? "
-                                 f"AND key = ?", (*fields.values(), self.user, key))
-            self.db.conn.commit()
+        self.focus.set_state(self.user, key, fields, time.time())
 
     def reorder(self, key: str, above: str | None, below: str | None) -> float:
         """Place key between two neighbours (by their current scores). Returns its new score."""
@@ -1083,10 +956,4 @@ class Priorities:
 def notes_for_snapshot(db, user: int) -> list[dict]:
     """A person's Focus notes (what they did about an item), for the search snapshot. Notes are never edited, only
     deleted, so a note's id and time identify its text."""
-    try:
-        with db.lock:
-            rows = db.conn.execute("SELECT id, key, title, text, created FROM priority_notes WHERE user_id = ? "
-                                   "ORDER BY id", (user,)).fetchall()
-    except sqlite3.OperationalError:
-        return []  # Focus has never run here: no table yet
-    return [dict(r) for r in rows]
+    return db.repo("focus").all_notes(user)

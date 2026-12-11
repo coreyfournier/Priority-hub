@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from html import unescape
 
@@ -96,9 +95,8 @@ def _vector_matrix(snap, user: int):
     v = _vectors.get(user)
     if v is None or v["snapshot"] != snap.id:
         import numpy as np
-        with snap.db() as db:
-            rows = db.execute("SELECT v.section_id, v.model, v.vector FROM vectors v JOIN sections s "
-                              "USING (section_id) WHERE s.user_id = ?", (user,)).fetchall()
+        with snap.notes() as db:
+            rows = db.vectors(user)
         v = _vectors[user] = {"snapshot": snap.id, "ids": [r[0] for r in rows], "model": rows[0][1] if rows else None,
                               "matrix": np.vstack([np.frombuffer(r[2], dtype=np.float32) for r in rows]) if rows else None}
     if v["matrix"] is None:
@@ -225,9 +223,8 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
     offset = max(0, int(offset))
     filters = _filters(index, person, on, after, before, notebook, kind, user)
     if thread:
-        with snap.db() as db:
-            days = [r[0] for r in db.execute("SELECT doc_id FROM documents WHERE user_id = ? AND thread = ?",
-                                             (user, thread))]
+        with snap.notes() as db:
+            days = db.thread_docs(user, thread)
         # a chat is one document per day: its days are its documents (none: nothing matches)
         filters.append(tantivy.Query.term_set_query(SCHEMA, "doc_id", days or ["(no such chat)"]))
     text = (query or "").strip()
@@ -292,22 +289,18 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
         want *= 4
     page = hits[offset:offset + limit]
     results = []
-    with snap.db() as db:
+    with snap.notes() as db:
         for doc, match, more in page:
             g = lambda f: doc[f][0] if doc[f] else ""
-            summary = db.execute("SELECT e.text, m.name, p.local FROM section_enrichment e LEFT JOIN ai_models m "
-                                 "USING (model_id) LEFT JOIN ai_endpoints p USING (endpoint_id) WHERE e.section_id = ? "
-                                 "AND e.enricher = 'summaries'",
-                                 (g("section_id"),)).fetchone()
+            summary = db.summary(g("section_id"))
             snippet, source = _snippet(searcher, q, doc)
-            in_thread = db.execute("SELECT thread FROM documents WHERE doc_id = ?", (g("doc_id"),)).fetchone()
             results.append({
                 "note_id": g("doc_id"), "section_id": g("section_id"), "title": g("title"), "heading": g("heading"),
                 "date": f"{g('date'):%Y-%m-%d}", "notebook": g("notebook"), "kind": g("kind"),
                 "people": _people_list(g("people")), "snippet": snippet, "snippet_source": source, "match": match,
-                "more_parts": more, "summary": " ".join(summary[0].split()) if summary else "",
+                "more_parts": more, "summary": " ".join(summary["text"].split()) if summary else "",
                 "summary_model": _model(summary["name"], summary["local"]) if summary else None,
-                "thread": in_thread[0] if in_thread else "",
+                "thread": db.thread_of(g("doc_id")),
             })
     return {"total": total, "offset": offset, "limit": limit, "results": results,
             "more": len(hits) > offset + limit}
@@ -323,23 +316,17 @@ def _model(name, local) -> dict | None:
 def note(note_id: str, *, user: int) -> dict:
     """A whole note: metadata, full text, sections, attachments, links and enrichment."""
     snap = snapshot()
-    with snap.db() as db:
-        doc = db.execute("SELECT * FROM documents WHERE doc_id = ? AND user_id = ?", (note_id, user)).fetchone()
+    with snap.notes() as db:
+        doc = db.document(note_id, user)
         if not doc:
             raise QueryError(f"No note with id {note_id}.", 404)
-        sections = db.execute("SELECT * FROM sections WHERE doc_id = ? ORDER BY seq", (note_id,)).fetchall()
-        links = db.execute("SELECT DISTINCT l.url, l.label FROM links l JOIN sections s USING (section_id) "
-                           "WHERE s.doc_id = ?", (note_id,)).fetchall()
-        enrich = db.execute("SELECT e.section_id, e.enricher, e.label, e.text, s.heading, m.name AS model, p.local "
-                            "FROM section_enrichment e JOIN sections s USING (section_id) LEFT JOIN ai_models m "
-                            "USING (model_id) LEFT JOIN ai_endpoints p USING (endpoint_id) WHERE s.doc_id = ? "
-                            "ORDER BY s.seq, e.seq",
-                            (note_id,)).fetchall()
+        sections = db.sections(note_id)
+        links = db.links(note_id)
+        enrich = db.enrichment(note_id)
         todo = json.loads(doc["todo"])
         linked_note = None
         if todo.get("note_id"):
-            row = db.execute("SELECT doc_id, title FROM documents WHERE doc_id = ? AND user_id = ?",
-                             (todo["note_id"], user)).fetchone()
+            row = db.document(todo["note_id"], user)
             linked_note = {"note_id": row["doc_id"], "title": row["title"]} if row else None
     encrypted = bool(doc["encrypted"])
     due = todo.get("due_date")
@@ -372,12 +359,8 @@ def notes_on(on: str, *, user: int) -> dict:
     d = parse_date(on, "on")
     if d is None:
         raise QueryError("on is required (YYYY-MM-DD).")
-    with snapshot().db() as db:
-        rows = db.execute(
-            "SELECT d.doc_id, d.title, d.notebook, s.section_id, s.heading, s.kind, s.people FROM sections s "
-            "JOIN documents d USING (doc_id) WHERE d.user_id = ? AND s.meeting_date = ? ORDER BY d.title, s.seq",
-            (user, d.isoformat())
-        ).fetchall()
+    with snapshot().notes() as db:
+        rows = db.sections_on(user, d.isoformat())
     notes, by_id = [], {}
     for r in rows:
         if r["doc_id"] not in by_id:
@@ -391,12 +374,8 @@ def notes_on(on: str, *, user: int) -> dict:
 
 def sensitive(*, user: int) -> dict:
     """What the web UI blurs: {"docs": {doc id: {category, reason, by}}, "cleared": [doc ids you said aren't]}."""
-    try:
-        with snapshot().db() as db:
-            rows = db.execute("SELECT doc_id, state, category, reason, by FROM sensitive WHERE user_id = ?",
-                              (user,)).fetchall()
-    except sqlite3.OperationalError:
-        return {"docs": {}, "cleared": []}  # a snapshot from before sensitivity
+    with snapshot().notes() as db:
+        rows = db.sensitive(user)
     return {"docs": {r["doc_id"]: {"category": r["category"], "reason": r["reason"], "by": r["by"]}
                      for r in rows if r["state"] == "sensitive"},
             "cleared": [r["doc_id"] for r in rows if r["state"] == "clear"]}
@@ -404,35 +383,29 @@ def sensitive(*, user: int) -> dict:
 
 def recent(limit: int = 10, offset: int = 0, *, user: int) -> list[dict]:
     limit = max(1, min(int(limit), 50))
-    with snapshot().db() as db:
-        rows = db.execute("SELECT doc_id, title, notebook, modified, meeting_date, category, substr(text, 1, 200) AS "
-                          "preview FROM documents WHERE user_id = ? ORDER BY modified DESC LIMIT ? OFFSET ?",
-                          (user, limit, max(0, int(offset)))).fetchall()
+    with snapshot().notes() as db:
+        rows = db.recent(user, limit, max(0, int(offset)))
     return [{"note_id": r["doc_id"], "title": r["title"] or "", "notebook": r["notebook"] or "",
              "kind": r["category"], "date": r["meeting_date"], "modified": fmt_time(r["modified"]),
              "preview": " ".join(r["preview"].split())} for r in rows]
 
 
 def people(limit: int = 100, *, user: int) -> list[dict]:
-    with snapshot().db() as db:
-        rows = db.execute("SELECT name, sections FROM people WHERE user_id = ? ORDER BY sections DESC, name LIMIT ?",
-                          (user, max(1, min(int(limit), 500)))).fetchall()
+    with snapshot().notes() as db:
+        rows = db.people(user, max(1, min(int(limit), 500)))
     return [{"name": r["name"], "sections": r["sections"]} for r in rows]
 
 
 def notebooks(*, user: int) -> list[dict]:
-    with snapshot().db() as db:
-        rows = db.execute("SELECT n.name, count(d.doc_id) AS notes FROM notebooks n LEFT JOIN documents d "
-                          "ON d.notebook_id = n.notebook_id AND d.user_id = n.user_id WHERE n.user_id = ? "
-                          "GROUP BY n.notebook_id ORDER BY lower(n.name)", (user,)).fetchall()
+    with snapshot().notes() as db:
+        rows = db.notebooks(user)
     return [{"name": r["name"], "notes": r["notes"]} for r in rows]
 
 
 def image(note_id: str, attachment_id: str, full_size: bool = False, *, user: int) -> tuple[bytes, str]:
     """(image bytes, file extension) of an image attached to a note; a reduced-size copy unless full_size."""
-    with snapshot().db() as db:
-        row = db.execute("SELECT attachments FROM documents WHERE doc_id = ? AND user_id = ?",
-                         (note_id, user)).fetchone()
+    with snapshot().notes() as db:
+        row = db.document(note_id, user)
     if not row:
         raise QueryError(f"No note with id {note_id}.", 404)
     att = json.loads(row["attachments"]).get(attachment_id)
@@ -482,36 +455,12 @@ def open_items(days: int | None = None, person: str | None = None, after: str | 
         since = today() - timedelta(days=days - 1)
         start = max(start, since) if start else since
     end = parse_date(before, "before")
-    where, args = ["s.user_id = ?"], [user]
-    if person:
-        where.append("s.people LIKE ?")
-        args.append(f'%{person.strip()}%')
-    if notebook:
-        where.append("lower(d.notebook) = lower(?)")
-        args.append(notebook.strip())
-    with snapshot().db() as db:
+    with snapshot().notes() as db:
         # every checklist item (a few hundred at most), so ticks in later notes are seen even outside the filters
-        everything = db.execute(
-            "SELECT c.text, c.done, s.meeting_date, s.section_id FROM checklist c JOIN sections s USING (section_id) "
-            "WHERE s.user_id = ?", (user,)).fetchall()
-        candidates = db.execute(
-            f"SELECT c.text, s.meeting_date, s.heading, s.section_id, d.title, d.doc_id FROM checklist c "
-            f"JOIN sections s USING (section_id) JOIN documents d USING (doc_id) WHERE c.done = 0 AND "
-            f"{' AND '.join(where)} ORDER BY s.meeting_date DESC, s.seq, c.seq", args).fetchall()
-        todo_where, todo_args = ["d.user_id = ?", "d.category = 'todo'", "json_extract(d.todo, '$.done') = 0"], [user]
-        if person:
-            todo_where.append("s.people LIKE ?")
-            todo_args.append(f'%{person.strip()}%')
-        if start:
-            todo_where.append("d.meeting_date >= ?")
-            todo_args.append(start.isoformat())
-        if end:
-            todo_where.append("d.meeting_date < ?")
-            todo_args.append(end.isoformat())
-        todos = db.execute(
-            f"SELECT DISTINCT d.title, d.meeting_date, d.doc_id, json_extract(d.todo, '$.due_date') AS due "
-            f"FROM documents d JOIN sections s USING (doc_id) WHERE {' AND '.join(todo_where)} "
-            f"ORDER BY d.meeting_date DESC LIMIT ?", (*todo_args, limit)).fetchall()
+        everything = db.checklist(user)
+        candidates = db.open_checklist(user, person, notebook)
+        todos = db.open_todos(user, person, start.isoformat() if start else None, end.isoformat() if end else None,
+                              limit)
 
     keyed = [(_item_key(r["text"]), r) for r in everything]
     items, carried, seen = [], 0, []
@@ -576,26 +525,17 @@ def _covered(step: str, text: str) -> bool:
 def _links_for(doc_id: str, category: str, user: int) -> list[dict]:
     """For a note: its sections' transcripts. For a transcript: the note sections it belongs to. Each link lists
     the user's next steps from the transcript that the note section doesn't mention (the gap check)."""
-    with snapshot().db() as db:
+    with snapshot().notes() as db:
         try:
             if category == "transcript":
-                rows = db.execute(
-                    "SELECT l.*, s.heading, s.text AS stext, d.doc_id AS note_id, d.title AS note_title, "
-                    "s.meeting_date FROM transcript_links l JOIN sections s USING (section_id) JOIN documents d "
-                    "ON d.doc_id = s.doc_id WHERE l.transcript_id = ? AND s.user_id = ? ORDER BY l.score DESC",
-                    (doc_id, user)).fetchall()
+                rows = db.links_of_transcript(doc_id, user)
             else:
-                rows = db.execute(
-                    "SELECT l.*, s.heading, s.text AS stext, t.title AS transcript_title, t.meeting_date FROM "
-                    "transcript_links l JOIN sections s USING (section_id) JOIN documents t ON t.doc_id = "
-                    "l.transcript_id WHERE s.doc_id = ? AND t.user_id = ? ORDER BY l.score DESC", (doc_id, user)).fetchall()
+                rows = db.links_of_note(doc_id, user)
             heads = {}
             out = []
             for r in rows:
-                steps = db.execute("SELECT text, owner, due FROM action_items WHERE doc_id = ? ORDER BY seq",
-                                   (r["transcript_id"],)).fetchall()
-                checklist = " ".join(x[0] for x in db.execute("SELECT text FROM checklist WHERE section_id = ?",
-                                                                (r["section_id"],)))
+                steps = db.steps_of(r["transcript_id"])
+                checklist = db.checklist_text(r["section_id"])
                 note_text = f"{r['stext']} {checklist}"
                 missing = [{"text": s["text"], "due": s["due"]} for s in steps
                            if _mine(s["owner"], user) and not _covered(s["text"], note_text)]
@@ -603,8 +543,7 @@ def _links_for(doc_id: str, category: str, user: int) -> list[dict]:
                 alts = []
                 for a in details.get("alternatives", []):
                     if a["section_id"] not in heads:
-                        h = db.execute("SELECT s.heading, d.title FROM sections s JOIN documents d USING (doc_id) "
-                                       "WHERE s.section_id = ? AND d.user_id = ?", (a["section_id"], user)).fetchone()
+                        h = db.section_title(a["section_id"], user)
                         heads[a["section_id"]] = (h["title"], h["heading"]) if h else None
                     if heads[a["section_id"]]:
                         alts.append({"section_id": a["section_id"], "score": a["score"],
@@ -625,22 +564,16 @@ def _links_for(doc_id: str, category: str, user: int) -> list[dict]:
 
 def link_candidates(transcript_id: str, *, user: int) -> list[dict]:
     """Note sections a transcript could belong to: its own note's sections when attached, else the same day +/- 1."""
-    with snapshot().db() as db:
-        t = db.execute("SELECT meeting_date FROM documents WHERE doc_id = ? AND user_id = ?",
-                       (transcript_id, user)).fetchone()
+    with snapshot().notes() as db:
+        t = db.document(transcript_id, user)
         if not t:
             raise QueryError("No such transcript.", 404)
         if "#att:" in transcript_id:
-            rows = db.execute("SELECT s.section_id, s.heading, d.title, s.meeting_date FROM sections s JOIN documents d "
-                              "USING (doc_id) WHERE s.doc_id = ? AND d.user_id = ? ORDER BY s.seq",
-                              (transcript_id.split("#att:")[0], user)).fetchall()
+            rows = db.note_sections(transcript_id.split("#att:")[0], user)
         else:
-            d = date.fromisoformat(t[0])
-            rows = db.execute(
-                "SELECT s.section_id, s.heading, d.title, s.meeting_date FROM sections s JOIN documents d USING "
-                "(doc_id) WHERE d.user_id = ? AND d.category = 'note' AND s.meeting_date BETWEEN ? AND ? ORDER BY "
-                "s.meeting_date, d.title, s.seq",
-                (user, (d - timedelta(days=1)).isoformat(), (d + timedelta(days=1)).isoformat())).fetchall()
+            d = date.fromisoformat(t["meeting_date"])
+            rows = db.note_sections_between(user, (d - timedelta(days=1)).isoformat(),
+                                            (d + timedelta(days=1)).isoformat())
     return [{"section_id": r[0], "heading": r[1] or "", "title": r[2], "date": r[3]} for r in rows]
 
 
@@ -648,27 +581,14 @@ def link_candidates(transcript_id: str, *, user: int) -> list[dict]:
 
 def action_items(days: int | None = 30, owner: str | None = None, note_id: str | None = None, *, user: int) -> dict:
     """Next steps extracted from meeting transcripts and summaries, newest meetings first, with their owners."""
-    where, args = ["d.user_id = ?"], [user]
+    since = None
     if days:
         days = int(days)
         if days < 1:
             raise QueryError("days must be 1 or more.")
-        where.append("d.meeting_date >= ?")
-        args.append((today() - timedelta(days=days - 1)).isoformat())
-    if owner:
-        where.append("lower(a.owner) LIKE ?")
-        args.append(f"%{owner.strip().lower()}%")
-    if note_id:
-        where.append("a.doc_id = ?")
-        args.append(note_id)
-    with snapshot().db() as db:
-        try:
-            rows = db.execute(
-                f"SELECT a.doc_id, a.seq, a.text, a.owner, a.due, a.quote, a.section_id, d.title, d.meeting_date, "
-                f"d.category, d.source, d.url FROM action_items a JOIN documents d USING (doc_id) WHERE "
-                f"{' AND '.join(where)} ORDER BY d.meeting_date DESC, a.doc_id, a.seq", args).fetchall()
-        except Exception:
-            rows = []  # an index from before next steps existed
+        since = (today() - timedelta(days=days - 1)).isoformat()
+    with snapshot().notes() as db:
+        rows = db.action_items(user, since, owner, note_id)
     return {"items": [{"note_id": r["doc_id"], "seq": r["seq"], "text": r["text"], "owner": r["owner"],
                        "due": r["due"], "quote": r["quote"], "section_id": r["section_id"], "meeting": r["title"],
                        "date": r["meeting_date"], "kind": r["category"], "source": r["source"], "url": r["url"]}

@@ -49,31 +49,6 @@ DEFAULTS = {
 }
 MINUTE_KEYS = [k for k in DEFAULTS if k.endswith("_minutes")]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS activities (
-    user_id INTEGER NOT NULL,
-    id      TEXT NOT NULL,
-    day     TEXT NOT NULL,
-    kind    TEXT NOT NULL,            -- meeting, chat, pr_review, pr_own, pr_merged, pr_touched
-    item_id TEXT NOT NULL DEFAULT '',
-    start   REAL NOT NULL,
-    end     REAL NOT NULL,            -- = start when not known
-    title   TEXT NOT NULL DEFAULT '',
-    people  TEXT NOT NULL DEFAULT '[]',
-    engaged INTEGER NOT NULL DEFAULT 0,  -- you took part (wrote, voted, pushed); meetings: a sign you were there
-    counts  TEXT NOT NULL DEFAULT '{}',  -- what the minutes are worked out from
-    basis   TEXT NOT NULL DEFAULT 'estimated',  -- recorded, scheduled or estimated
-    PRIMARY KEY (user_id, id)
-);
-CREATE INDEX IF NOT EXISTS activities_day ON activities (user_id, day, start);
-CREATE TABLE IF NOT EXISTS activity_days (
-    user_id     INTEGER NOT NULL,
-    day         TEXT NOT NULL,
-    fingerprint TEXT NOT NULL,
-    built       REAL NOT NULL,
-    PRIMARY KEY (user_id, day)
-);
-"""
 VTT_TIME = re.compile(r"(\d+):(\d\d):(\d\d)(?:[.,]\d+)?\s*-->\s*(\d+):(\d\d):(\d\d)")
 
 
@@ -134,9 +109,7 @@ def _clip(blocks, lo, hi) -> list[tuple[float, float]]:
 class Metrics:
     def __init__(self, db, day, tz, user: int = OWNER, now=time.time):
         self.db, self.day, self.tz, self.user, self.now = db, day, tz, user, now
-        with db.lock:
-            db.conn.executescript(SCHEMA)
-            db.conn.commit()
+        self.activities, self.items, self.day_links = db.repo("activities"), db.repo("items"), db.repo("day_links")
 
     def settings(self) -> dict:
         s = self.db.settings(self.user)
@@ -146,11 +119,8 @@ class Metrics:
 
     def _fingerprint(self, day: str) -> str:
         s = self.db.settings(self.user)
-        with self.db.lock:
-            items = self.db.conn.execute("SELECT count(*), max(received) FROM items WHERE user_id = ?",
-                                         (self.user,)).fetchone()
-            links = self.db.conn.execute("SELECT count(*), max(created) FROM day_links WHERE user_id = ? AND day = ?",
-                                         (self.user, day)).fetchone()
+        items = self.items.stats(self.user)
+        links = self.day_links.stats(self.user, day)
         daily = self.day.daily(day) if self.day.notes else None
         return "|".join(str(x) for x in (RULES, s.get("chat_gap_minutes"), (s.get("metrics") or {}).get("pr_gap_minutes"),
                                          *items, *links, (daily or {}).get("modified"),
@@ -159,26 +129,9 @@ class Metrics:
     def rows(self, day: str) -> list[dict]:
         """The day's activities, rebuilt first if anything they come from changed."""
         fp = self._fingerprint(day)
-        with self.db.lock:
-            have = self.db.conn.execute("SELECT fingerprint FROM activity_days WHERE user_id = ? AND day = ?",
-                                        (self.user, day)).fetchone()
-        if not have or have[0] != fp:
-            built = self._build(day)
-            with self.db.lock:
-                self.db.conn.execute("DELETE FROM activities WHERE user_id = ? AND day = ?", (self.user, day))
-                self.db.conn.executemany(
-                    "INSERT OR REPLACE INTO activities (user_id, id, day, kind, item_id, start, end, title, people, "
-                    "engaged, counts, basis) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [(self.user, r["id"], day, r["kind"], r.get("item_id", ""), r["start"], r["end"], r.get("title", ""),
-                      json.dumps(r.get("people", [])), int(r.get("engaged", False)), json.dumps(r.get("counts", {})),
-                      r.get("basis", "estimated")) for r in built])
-                self.db.conn.execute("INSERT OR REPLACE INTO activity_days (user_id, day, fingerprint, built) "
-                                     "VALUES (?, ?, ?, ?)", (self.user, day, fp, time.time()))
-                self.db.conn.commit()
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM activities WHERE user_id = ? AND day = ? ORDER BY start",
-                                        (self.user, day)).fetchall()
-        return [dict(r) | {"people": json.loads(r["people"]), "counts": json.loads(r["counts"])} for r in rows]
+        if self.activities.fingerprint(self.user, day) != fp:
+            self.activities.replace_day(self.user, day, self._build(day), fp, time.time())
+        return self.activities.for_day(self.user, day)
 
     def _at(self, day: str, hm: str) -> float:
         d = date.fromisoformat(day)
@@ -199,10 +152,8 @@ class Metrics:
             recorded = None
             for rec in recs:
                 if rec.get("transcript_id"):
-                    with self.db.lock:
-                        tail = self.db.conn.execute("SELECT substr(body, -2000) FROM items WHERE user_id = ? AND "
-                                                    "item_id = ?", (self.user, rec["transcript_id"])).fetchone()
-                    recorded = _transcript_minutes(tail[0] if tail else "") or recorded
+                    tail = self.items.body_tail(self.user, rec["transcript_id"], 2000)
+                    recorded = _transcript_minutes(tail) or recorded
             if ev["type"] == "section":
                 start = self._at(day, recs[0]["time"])
                 end, basis = start, "estimated"
@@ -235,10 +186,7 @@ class Metrics:
 
     def _prs(self, day: str, t0: float, t1: float) -> list[dict]:
         gap = float(self.settings()["pr_gap_minutes"]) * 60
-        with self.db.lock:
-            prs = self.db.conn.execute("SELECT item_id, title, container, metadata, occurred FROM items WHERE "
-                                       "user_id = ? AND kind = 'pull_request' AND occurred >= ?",
-                                       (self.user, t0)).fetchall()
+        prs = self.items.of_kind_since(self.user, "pull_request", t0)
         out = []
         for pr in prs:
             meta = json.loads(pr["metadata"] or "{}")

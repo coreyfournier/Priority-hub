@@ -141,7 +141,7 @@ def run_check(keys=None):
     """The enricher's step over the current notes snapshot (what the worker does), with a stand-in model."""
     model = FakeModel()
     step = Sensitivity(model)
-    with core.snapshot().db() as sdb:  # the server's reader (one per local folder)
+    with core.snapshot().notes() as sdb:  # the server's reader (one per local folder)
         inputs = step.inputs(sdb, {}, Path("."))
     out = {i.key: step.process(i, {"model": "m"}) for i in inputs if keys is None or i.key in keys}
     return inputs, out, model

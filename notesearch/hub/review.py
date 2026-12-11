@@ -25,7 +25,7 @@ import uuid
 
 import httpx
 
-from .. import migrate, users
+from .. import users
 from ..users import OWNER
 
 log = logging.getLogger("notesearch.hub")
@@ -46,74 +46,6 @@ CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md")  # also looked for in the folders 
 ROOT_CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md")
 SEVERITIES = ("blocker", "major", "minor", "nit", "question")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS review_rules (
-    id      TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL,
-    name    TEXT NOT NULL,
-    text    TEXT NOT NULL,
-    scope   TEXT NOT NULL DEFAULT 'all',   -- all, project:<name>, repo:<key>
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS reviews (
-    id        TEXT PRIMARY KEY,
-    user_id   INTEGER NOT NULL,
-    pr_url    TEXT NOT NULL,
-    host      TEXT NOT NULL DEFAULT '',
-    repo_key  TEXT NOT NULL DEFAULT '',
-    title     TEXT NOT NULL DEFAULT '',
-    status    TEXT NOT NULL,                -- running, done, failed
-    step      TEXT NOT NULL DEFAULT '',
-    error     TEXT NOT NULL DEFAULT '',
-    focus     TEXT NOT NULL DEFAULT '',
-    pr        TEXT NOT NULL DEFAULT '{}',   -- PR facts shown in the UI (no full diff)
-    context   TEXT NOT NULL DEFAULT '[]',   -- sources used, with ids for the UI
-    result    TEXT NOT NULL DEFAULT '{}',   -- summary, risk, findings
-    posted    TEXT NOT NULL DEFAULT '[]',
-    created   REAL NOT NULL,
-    finished  REAL
-);
--- what happened on the PR after the review: replies to the reviewer's comments, new comments, resolved threads,
--- merges; and the reviewer's own replies. Used for notifications and kept as training data.
-CREATE TABLE IF NOT EXISTS review_events (
-    review_id  TEXT NOT NULL,
-    event_id   TEXT NOT NULL,          -- host-specific comment id, or state:<state>
-    kind       TEXT NOT NULL,          -- reply, comment, thread_status, state, my_reply
-    finding_id TEXT NOT NULL DEFAULT '',
-    author     TEXT NOT NULL DEFAULT '',
-    body       TEXT NOT NULL DEFAULT '',
-    url        TEXT NOT NULL DEFAULT '',
-    data       TEXT NOT NULL DEFAULT '{}',
-    created    REAL NOT NULL,
-    seen       INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (review_id, event_id)
-);
--- every thread on a watched PR that you started or took part in (posted here or by hand on the host), with the
--- latest judgment: resolved, check (they say it's fixed: verify), reply (they need an answer), waiting (on them)
-CREATE TABLE IF NOT EXISTS review_threads (
-    review_id     TEXT NOT NULL,
-    thread        TEXT NOT NULL,
-    path          TEXT NOT NULL DEFAULT '',
-    line          INTEGER,
-    status        TEXT NOT NULL DEFAULT '',
-    finding_id    TEXT NOT NULL DEFAULT '',
-    comments      TEXT NOT NULL DEFAULT '[]',  -- [{author, mine, body, created, event_id}]
-    last_activity TEXT NOT NULL DEFAULT '',     -- newest comment time or status, to know when to judge again
-    verdict       TEXT NOT NULL DEFAULT '',
-    reason        TEXT NOT NULL DEFAULT '',
-    evidence      TEXT NOT NULL DEFAULT '',
-    assessed_for  TEXT NOT NULL DEFAULT '',
-    assessed_at   REAL,
-    PRIMARY KEY (review_id, thread)
-);
-"""
-# columns added to reviews after the first version (added on start-up when missing)
-RULE_COLUMNS = {"reference": "TEXT NOT NULL DEFAULT ''",  # documents the rule cites (an imported skill's references)
-                "source": "TEXT NOT NULL DEFAULT ''"}     # where it came from, e.g. skill:my-review.zip 2026-12-07
-REVIEW_COLUMNS = {"watch": "INTEGER NOT NULL DEFAULT 0", "last_checked": "REAL", "pr_state": "TEXT NOT NULL DEFAULT ''",
-                  "context_text": "TEXT NOT NULL DEFAULT '[]'", "models": "TEXT NOT NULL DEFAULT '{}'",
-                  "me": "TEXT NOT NULL DEFAULT '{}'"}
 PROMPT_VERSION = "3"  # 3: repo conventions, severity by impact, the existing discussion used  # 2: no guessing from names, evidence quotes, findings checked against the code
 WATCH_DAYS_AFTER_CLOSE = 3
 REPLY_SYSTEM = """You help a senior engineering leader respond quickly to replies on their pull request review comments.
@@ -1032,20 +964,13 @@ class Reviews:
         self.settings_fn, self.connectors_fn = settings_fn, connectors_fn
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
-        with db.lock:
-            # review_events and review_threads belong to their review: they're only reached through one the user owns
-            migrate.add_users(db.conn, SCHEMA, ("review_rules", "reviews"),
-                              extra_columns={"reviews": REVIEW_COLUMNS, "review_rules": RULE_COLUMNS})
-            db.conn.commit()
+        self.data, self.items = db.repo("reviews"), db.repo("items")  # reviews, rules, events, threads
         self.wake = threading.Event()
 
     # ---- rules
 
     def rules(self) -> list[dict]:
-        with self.db.lock:
-            return [dict(r) | {"enabled": bool(r["enabled"])}
-                    for r in self.db.conn.execute("SELECT * FROM review_rules WHERE user_id = ? ORDER BY created",
-                                                  (self.user,))]
+        return self.data.rules(self.user)
 
     def rules_public(self) -> list[dict]:
         """The rules for the page: a reference's size and file names instead of its text."""
@@ -1123,26 +1048,16 @@ class Reviews:
         reference, source = body.get("reference"), body.get("source")
         if reference is not None and (not isinstance(reference, str) or len(reference) > MAX_REFERENCE_CHARS):
             raise ReviewError(f"a rule's reference is text of at most {MAX_REFERENCE_CHARS // 1000} KB")
-        with self.db.lock:
-            if rule_id and not self.db.conn.execute("SELECT 1 FROM review_rules WHERE id = ? AND user_id = ?",
-                                                    (rule_id, self.user)).fetchone():
-                raise ReviewError("no such rule")
-            rule_id = rule_id or uuid.uuid4().hex[:12]
-            self.db.conn.execute(
-                "INSERT INTO review_rules (id, user_id, name, text, scope, enabled, created) VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT (id) DO UPDATE SET name = excluded.name, text = excluded.text, scope = excluded.scope, "
-                "enabled = excluded.enabled",
-                (rule_id, self.user, name.strip()[:200], text.strip()[:MAX_RULE_CHARS], scope, int(enabled), time.time()))
-            if reference is not None:  # left out: the rule keeps the reference it has
-                self.db.conn.execute("UPDATE review_rules SET reference = ?, source = ? WHERE id = ? AND user_id = ?",
-                                     (reference, str(source or "")[:200], rule_id, self.user))
-            self.db.conn.commit()
+        if rule_id and not self.data.rule_exists(self.user, rule_id):
+            raise ReviewError("no such rule")
+        rule_id = rule_id or uuid.uuid4().hex[:12]
+        self.data.save_rule(self.user, {"id": rule_id, "name": name.strip()[:200], "text": text.strip()[:MAX_RULE_CHARS],
+                                        "scope": scope, "enabled": enabled, "created": time.time()},
+                            reference, str(source or "")[:200])
         return next(r for r in self.rules() if r["id"] == rule_id)
 
     def delete_rule(self, rule_id: str) -> None:
-        with self.db.lock:
-            self.db.conn.execute("DELETE FROM review_rules WHERE id = ? AND user_id = ?", (rule_id, self.user))
-            self.db.conn.commit()
+        self.data.delete_rule(self.user, rule_id)
 
     def rules_for(self, repo: dict | None) -> list[dict]:
         out = []
@@ -1194,10 +1109,7 @@ class Reviews:
         review = self.get(review_id)
         if review["status"] == "running":
             raise ReviewError("the review is still running; wait for it to finish")
-        with self.db.lock:
-            for table, col in (("review_events", "review_id"), ("review_threads", "review_id"), ("reviews", "id")):
-                self.db.conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (review_id,))
-            self.db.conn.commit()
+        self.data.delete(review_id)
 
     def my_prs(self, refresh: bool = False, max_age: float = 120) -> dict:
         """Your open PRs from every GitHub and Azure DevOps connector, with what each needs from you (cached)."""
@@ -1259,10 +1171,8 @@ class Reviews:
                 if pr:
                     prs.append(dict(pr, connector="", reason="tagged", tagged=tag))
         reviewed = {}
-        with self.db.lock:
-            for row in self.db.conn.execute("SELECT id, pr_url FROM reviews WHERE user_id = ? ORDER BY created",
-                                            (self.user,)):
-                reviewed[row[1].rstrip("/").lower()] = row[0]
+        for rid, url in self.data.urls(self.user):
+            reviewed[url.rstrip("/").lower()] = rid
         for x in prs:
             x["review_id"] = reviewed.get(x["url"].rstrip("/").lower(), "")
         prs.sort(key=lambda x: x["created"] or "")
@@ -1282,11 +1192,9 @@ class Reviews:
         if not names:
             return {}
         named = re.compile(r"(?<![\w])(" + "|".join(re.escape(n) for n in names) + r")(?![\w])", re.I)
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT title, body FROM items WHERE user_id = ? AND kind = 'chat' AND "
-                                        "occurred >= ?", (self.user, time.time() - TAG_DAYS * 86400)).fetchall()
+        rows = self.items.of_kind_since(self.user, "chat", time.time() - TAG_DAYS * 86400, with_body=True)
         found = {}
-        for title, body in rows:
+        for title, body in ((r["title"], r["body"]) for r in rows):
             msgs = []
             for line in (body or "").splitlines():
                 m = CHAT_MSG.match(line)
@@ -1305,70 +1213,39 @@ class Reviews:
         return found
 
     def list(self, limit: int = 50) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT id, pr_url, host, repo_key, title, status, step, error, created, finished, watch, pr_state, "
-                "(SELECT count(*) FROM review_events e WHERE e.review_id = reviews.id AND e.seen = 0) AS unread "
-                "FROM reviews WHERE user_id = ? ORDER BY created DESC LIMIT ?", (self.user, limit)).fetchall()
-        return [dict(r) for r in rows]
+        return self.data.recent(self.user, limit)
 
     def unread(self) -> dict:
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT e.review_id, e.kind, e.author, substr(e.body, 1, 200) AS body, e.created, r.title FROM "
-                "review_events e JOIN reviews r ON r.id = e.review_id WHERE r.user_id = ? AND e.seen = 0 AND "
-                "e.kind != 'my_reply' ORDER BY e.created DESC LIMIT 20", (self.user,)).fetchall()
-        return {"count": len(rows), "latest": [dict(r) for r in rows]}
+        rows = self.data.unread(self.user, 20)
+        return {"count": len(rows), "latest": rows}
 
     def events(self, review_id: str) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM review_events WHERE review_id = ? ORDER BY created",
-                                        (review_id,)).fetchall()
-        return [dict(r) | {"data": json.loads(r["data"] or "{}"), "seen": bool(r["seen"])} for r in rows]
+        return self.data.events(review_id)
 
     def mark_seen(self, review_id: str) -> None:
         self._own(review_id)
-        with self.db.lock:
-            self.db.conn.execute("UPDATE review_events SET seen = 1 WHERE review_id = ?", (review_id,))
-            self.db.conn.commit()
+        self.data.mark_seen(review_id)
 
     def _own(self, review_id: str) -> None:
         """Every call with a review id starts here or in get(): someone else's review is "no such review"."""
-        with self.db.lock:
-            if not self.db.conn.execute("SELECT 1 FROM reviews WHERE id = ? AND user_id = ?",
-                                        (review_id, self.user)).fetchone():
-                raise ReviewError("no such review")
+        if not self.data.exists(self.user, review_id):
+            raise ReviewError("no such review")
 
     def get(self, review_id: str) -> dict:
-        with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM reviews WHERE id = ? AND user_id = ?",
-                                     (review_id, self.user)).fetchone()
-        if not r:
+        d = self.data.get(self.user, review_id)
+        if not d:
             raise ReviewError("no such review")
-        d = dict(r)
-        d.pop("user_id", None)
-        for k in ("pr", "context", "result", "posted", "models", "me"):
-            d[k] = json.loads(d[k] or "null")
         d.pop("context_text", None)
-        d["watch"] = bool(d["watch"])
         d["events"] = self.events(review_id)
         d["threads"] = self.threads(review_id)
         return d
 
     def _context_text(self, review_id: str) -> list[dict]:
-        with self.db.lock:
-            row = self.db.conn.execute("SELECT context_text FROM reviews WHERE id = ? AND user_id = ?",
-                                       (review_id, self.user)).fetchone()
-        return json.loads(row[0] or "[]") if row else []
+        r = self.data.get(self.user, review_id)
+        return r["context_text"] if r else []
 
     def _update(self, review_id: str, **fields) -> None:
-        for k in ("pr", "context", "result", "posted", "context_text", "models", "me"):
-            if k in fields:
-                fields[k] = json.dumps(fields[k])
-        with self.db.lock:
-            self.db.conn.execute(f"UPDATE reviews SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ? AND "
-                                 f"user_id = ?", (*fields.values(), review_id, self.user))
-            self.db.conn.commit()
+        self.data.update(self.user, review_id, fields)
         if fields.keys() & {"status", "step", "result", "posted"}:  # not the watcher's last_checked
             self.on_change("reviews")
 
@@ -1388,11 +1265,9 @@ class Reviews:
         ref = parse_pr(pr_url)
         sources = self.sources_for(sources)
         review_id = uuid.uuid4().hex[:12]
-        with self.db.lock:
-            self.db.conn.execute("INSERT INTO reviews (id, user_id, pr_url, host, repo_key, status, step, focus, "
-                                 "created) VALUES (?, ?, ?, ?, ?, 'running', 'starting', ?, ?)",
-                                 (review_id, self.user, pr_url.strip(), ref["host"], ref["key"], (focus or "")[:2000], time.time()))
-            self.db.conn.commit()
+        self.data.add(self.user, {"id": review_id, "pr_url": pr_url.strip(), "host": ref["host"], "repo_key": ref["key"],
+                                  "status": "running", "step": "starting", "focus": (focus or "")[:2000],
+                                  "created": time.time()})
         threading.Thread(target=self._run, args=(review_id, ref, focus or "", sources), name=f"review-{review_id}",
                          daemon=True).start()
         return self.get(review_id)
@@ -1837,9 +1712,7 @@ class Reviews:
             self.wake.clear()
 
     def check_all(self) -> int:
-        with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE user_id = ? AND watch = 1 AND "
-                                                      "status = 'done'", (self.user,))]
+        ids = self.data.ids(self.user, watched_only=True)
         new = 0
         for review_id in ids:
             try:
@@ -1929,30 +1802,21 @@ class Reviews:
         return len(added)
 
     def _save_threads(self, review_id, threads, my_threads, statuses, mine, is_me, pr_url) -> None:
-        with self.db.lock:
-            for k in my_threads:
-                cs = threads.get(k, [])
-                t = statuses.get(k, {})
-                comments = [{"author": c["author"], "mine": bool(is_me(c)), "body": c["body"][:4000],
-                             "created": c.get("created") or "", "event_id": c["id"]} for c in cs]
-                last = max([c["created"] for c in comments] + [""]) + "|" + str(t.get("status") or "")
-                path = t.get("path") or next((c.get("path") for c in cs if c.get("path")), "") or ""
-                line = t.get("line") or next((c.get("line") for c in cs if c.get("line")), None)
-                self.db.conn.execute(
-                    "INSERT INTO review_threads (review_id, thread, path, line, status, finding_id, comments, "
-                    "last_activity) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (review_id, thread) DO UPDATE SET "
-                    "path = excluded.path, line = excluded.line, status = excluded.status, "
-                    "finding_id = excluded.finding_id, comments = excluded.comments, "
-                    "last_activity = excluded.last_activity",
-                    (review_id, k, path, line, str(t.get("status") or ""), mine.get(k, ""), json.dumps(comments),
-                     last))
-            self.db.conn.commit()
+        rows = []
+        for k in my_threads:
+            cs = threads.get(k, [])
+            t = statuses.get(k, {})
+            comments = [{"author": c["author"], "mine": bool(is_me(c)), "body": c["body"][:4000],
+                         "created": c.get("created") or "", "event_id": c["id"]} for c in cs]
+            rows.append({"thread": k, "comments": comments, "status": str(t.get("status") or ""),
+                         "last_activity": max([c["created"] for c in comments] + [""]) + "|" + str(t.get("status") or ""),
+                         "path": t.get("path") or next((c.get("path") for c in cs if c.get("path")), "") or "",
+                         "line": t.get("line") or next((c.get("line") for c in cs if c.get("line")), None),
+                         "finding_id": mine.get(k, "")})
+        self.data.save_threads(review_id, rows)
 
     def threads(self, review_id: str) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM review_threads WHERE review_id = ? ORDER BY last_activity DESC",
-                                        (review_id,)).fetchall()
-        return [dict(r) | {"comments": json.loads(r["comments"] or "[]")} for r in rows]
+        return self.data.threads(review_id)
 
     def assess_threads(self, review_id: str, ref: dict, head: str) -> int:
         """Judge each of your threads that changed since it was last judged."""
@@ -2007,29 +1871,12 @@ class Reviews:
                                "reason": str(out.get("reason") or "")[:500],
                                "evidence": (str(out["evidence"])[:600] if out.get("evidence") not in (None, "", "null")
                                             else None)}
-                with self.db.lock:
-                    self.db.conn.execute(
-                        "UPDATE review_threads SET verdict = ?, reason = ?, evidence = ?, assessed_for = ?, "
-                        "assessed_at = ? WHERE review_id = ? AND thread = ?",
-                        (verdict["verdict"], verdict["reason"], verdict["evidence"] or "", t["last_activity"],
-                         time.time(), review_id, t["thread"]))
-                    self.db.conn.commit()
+                self.data.assess_thread(review_id, t["thread"], verdict, t["last_activity"], time.time())
                 done += 1
         return done
 
     def _add_events(self, review_id: str, events: list[dict]) -> list[dict]:
-        added = []
-        with self.db.lock:
-            for e in events:
-                cur = self.db.conn.execute(
-                    "INSERT OR IGNORE INTO review_events (review_id, event_id, kind, finding_id, author, body, url, data, "
-                    "created, seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (review_id, e["event_id"], e["kind"], e["finding_id"], e["author"], e["body"], e["url"],
-                     json.dumps(e["data"]), time.time(), 1 if e["kind"] == "my_reply" else 0))
-                if cur.rowcount:
-                    added.append(e)
-            self.db.conn.commit()
-        return added
+        return self.data.add_events(review_id, events, time.time())
 
     def _notify(self, review: dict, added: list[dict]) -> None:
         url = self.settings_fn().get("notify_webhook", "")
@@ -2091,10 +1938,7 @@ class Reviews:
                                       "finding_id": e["finding_id"], "author": "", "body": text.strip(),
                                       "url": out.get("url", ""), "data": {"in_reply_to_event": event_id,
                                                                           "drafted": drafted or ""}}])
-        with self.db.lock:
-            self.db.conn.execute("UPDATE review_events SET seen = 1 WHERE review_id = ? AND event_id = ?",
-                                 (review_id, event_id))
-            self.db.conn.commit()
+        self.data.mark_seen(review_id, event_id)
         return out
 
     # ---- training data
@@ -2102,9 +1946,7 @@ class Reviews:
     def export(self):
         """One JSON line per finding: the inputs, the model's output, what the reviewer did with it, and what
         happened next on the PR. For evaluating and improving the review process later."""
-        with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE user_id = ? AND status = 'done' "
-                                                      "ORDER BY created", (self.user,))]
+        ids = self.data.ids(self.user)
         for review_id in ids:
             r = self.get(review_id)
             ctx = self._context_text(review_id)

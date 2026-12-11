@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import logging
 import os
-import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from .persistence.sqlite import copy_database
 
 log = logging.getLogger("notesearch.backup")
 
@@ -35,15 +36,7 @@ def backup_db(src: Path, dest_dir: Path) -> Path:
     dest = dest_dir / copy_name(src.stem)
     tmp = dest.with_suffix(".db.partial")
     tmp.unlink(missing_ok=True)
-    source = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
-    try:
-        target = sqlite3.connect(tmp)
-        try:
-            source.backup(target)  # one pass: in WAL mode the copy reads a snapshot and writers carry on
-        finally:
-            target.close()
-    finally:
-        source.close()
+    copy_database(src, tmp)  # one pass: in WAL mode the copy reads a snapshot and writers carry on
     os.replace(tmp, dest)
     for old in _dated(dest_dir, src.stem):
         old.unlink(missing_ok=True)

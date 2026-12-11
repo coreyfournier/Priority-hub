@@ -16,7 +16,8 @@ os.environ.update(NOTES_DIR=str(ROOT / "notes"), DATA_DIR=str(ROOT / "data"), PU
                   LOCAL_DIR=str(ROOT / "local-server"), HUB_DIR=str(ROOT / "hub"),
                   OWNER_NAMES="Jordan Lee,Jordan", TZ="Europe/London", MCP_TOKEN="x" * 40)
 
-from notesearch import config, core, indexer, store  # noqa: E402
+from notesearch import config, core, indexer  # noqa: E402
+from notesearch.repos import notes as store  # noqa: E402
 from notesearch.hub.app import Publisher, thread_of  # noqa: E402
 from notesearch.hub.store import HubDB  # noqa: E402
 from notesearch.users import OWNER  # noqa: E402

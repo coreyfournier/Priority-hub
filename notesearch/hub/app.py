@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import shutil
-import sqlite3
 import threading
 import time
 import urllib.parse
@@ -32,6 +31,7 @@ from starlette.routing import Route
 from types import SimpleNamespace
 
 from .. import config, users
+from ..repos import sources_snapshot
 from ..users import OWNER, scoped_id
 from .documents import Documents
 from .documents import for_snapshot as documents_for_snapshot
@@ -70,28 +70,6 @@ def thread_of(item) -> str:
         key = item["external_id"].rsplit("|", 1)[0]  # "<chat id>|<day>", "<team id>/<channel id>|<day>"
     return f"{item['connector']}:{key}" if key else ""
 
-
-SNAPSHOT_SCHEMA = """
-CREATE TABLE docs (
-    doc_id    TEXT PRIMARY KEY,  -- unique across people (users.scoped_id)
-    user_id   INTEGER NOT NULL,
-    source    TEXT NOT NULL,    -- connector name, or "notes" for the hub's own notes
-    source_type TEXT NOT NULL,  -- connector type, or "notes"
-    kind      TEXT NOT NULL,
-    title     TEXT NOT NULL,
-    body      TEXT NOT NULL,
-    format    TEXT NOT NULL,
-    url       TEXT NOT NULL,
-    container TEXT NOT NULL,
-    people    TEXT NOT NULL,
-    occurred  REAL NOT NULL,
-    modified  REAL NOT NULL,
-    signature TEXT NOT NULL,
-    thread    TEXT NOT NULL DEFAULT ''  -- the conversation it is a day of (a Teams chat or channel), for search
-);
-CREATE TABLE link_overrides (user_id INTEGER, transcript_id TEXT, section_id TEXT, action TEXT);
-CREATE TABLE sensitivity_marks (user_id INTEGER, doc_id TEXT, mark TEXT);
-"""
 
 
 class Publisher:
@@ -189,8 +167,7 @@ class Publisher:
         snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         tmp = snaps / f".{snap_id}"
         tmp.mkdir()
-        conn = sqlite3.connect(tmp / "sources.db")
-        conn.executescript(SNAPSHOT_SCHEMA)
+        snap = sources_snapshot.SqliteSnapshotWriter(tmp / "sources.db")
         repo_cache = {}
         for u in self.db.users():
             user = u["id"]
@@ -204,7 +181,7 @@ class Publisher:
                 body = r["body"]
                 if note:
                     body += (f"<p>{html.escape(note)}</p>" if r["format"] == "html" else f"\n\n{note}")
-                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                snap.add_doc(
                              (r["item_id"], user, r["connector"], connectors.get(r["connector"], ""), r["kind"],
                               r["title"], body, r["format"], r["url"], label or r["container"], r["people"],
                               r["occurred"], r["modified"],
@@ -214,27 +191,26 @@ class Publisher:
             if settings["index_notes"] and store:
                 for n in store.for_snapshot():
                     sig = f"{n['modified']:.3f}"
-                    conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+                    snap.add_doc(
                                  (scoped_id(user, f"hub:{n['id']}"), user, "notes", "notes", "note", n["title"],
                                   n["body"], "markdown", "", n["notebook"], json.dumps([]), float(n["created"] or 0),
                                   float(n["modified"] or 0), sig))
             for d in documents_for_snapshot(self.db, user):
                 # the signature carries what the text is made of (DOCUMENT_TEXT), so the indexer reads every document
                 # again when that changes, not only ones updated since
-                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+                snap.add_doc(
                              (scoped_id(user, f"doc:{d['id']}"), user, "documents", "documents", "ai_document",
                               d["title"], d["text"], "markdown", "", "Documents", json.dumps([]),
                               float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}|{DOCUMENT_TEXT}"))
             for n in action_notes_for_snapshot(self.db, user):
                 # a Focus note: what the person did about an item; titled with the item, so search shows which
-                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
+                snap.add_doc(
                              (scoped_id(user, f"act:{n['id']}"), user, "focus", "focus", "action_note",
                               n["title"] or " ".join(n["text"].split())[:80], n["text"], "markdown", "", "Focus notes", json.dumps([]),
                               float(n["created"]), float(n["created"]), f"{n['created']:.3f}|1"))
-        conn.executemany("INSERT INTO link_overrides VALUES (?, ?, ?, ?)", self.db.link_overrides())
-        conn.executemany("INSERT INTO sensitivity_marks VALUES (?, ?, ?)", self.db.sensitivity_marks())
-        conn.commit()
-        conn.close()
+        snap.add_link_overrides(self.db.link_overrides())
+        snap.add_marks(self.db.sensitivity_marks())
+        snap.close()
         os.chmod(tmp / "sources.db", 0o644)
         os.chmod(tmp, 0o755)
         tmp.rename(snaps / snap_id)

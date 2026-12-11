@@ -5,29 +5,27 @@ Read-only: the snapshot is opened with immutable=1, straight from the published 
 import json
 import os
 import re
-import sqlite3
 import threading
 import urllib.parse
 from pathlib import Path
 
 from .core import QueryError
+from .repos.code_snapshot import CodeSearchError, SqliteCodeSnapshot
 
 CODE_DIR = Path(os.environ.get("HUB_PUBLISHED_DIR", "/hub-published")) / "code"
 _lock = threading.RLock()  # _db() is called while the lock is held
 _open = {"id": None, "conn": None}
 
 
-def _db() -> sqlite3.Connection:
+def _db() -> SqliteCodeSnapshot:
     try:
         snap = (CODE_DIR / "CURRENT").read_text().strip()
     except (FileNotFoundError, NotADirectoryError):
         raise QueryError("No code has been indexed yet. Allow repositories in Admin > Repositories.", 503)
     with _lock:
         if _open["id"] != snap:
-            path = CODE_DIR / "snapshots" / snap / "code.db"
-            conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            old, _open["conn"], _open["id"] = _open["conn"], conn, snap
+            code = SqliteCodeSnapshot(CODE_DIR / "snapshots" / snap / "code.db")
+            old, _open["conn"], _open["id"] = _open["conn"], code, snap
             if old:
                 old.close()
         return _open["conn"]
@@ -45,8 +43,7 @@ def _repo_dict(r) -> dict:
 def repos(include_hidden: bool = False, *, user: int) -> list[dict]:
     """The user's catalog: searchable repositories (all when include_hidden), with what they said about them."""
     with _lock:
-        rows = _db().execute("SELECT * FROM repos WHERE user_id = ? ORDER BY lower(project), lower(full_name)",
-                             (user,)).fetchall()
+        rows = _db().repos(user)
     out = []
     for r in map(_repo_dict, rows):
         if not include_hidden and not r["searchable"]:
@@ -104,27 +101,13 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     limit = max(1, min(int(limit), 50))
     keys = _resolve(repo, user)
     catalog = {r["key"]: r for r in repos(user=user)}
-    match = " AND ".join('"' + t.replace('"', '""') + '"' for t in long_terms)
-    sql = ("SELECT f.id, f.repo, f.path, f.language, f.content, bm25(files_fts, 8.0, 1.0) AS score FROM files_fts "
-           "JOIN files f ON f.id = files_fts.rowid WHERE files_fts MATCH ? AND f.user_id = ?")
-    args: list = [match, user]
     allowed = [k for k in (keys or catalog) if k in catalog]
     if not allowed:
         return {"results": [], "total": 0}
-    sql += f" AND f.repo IN ({','.join('?' * len(allowed))})"
-    args += allowed
-    if path:
-        sql += " AND f.path LIKE ?"
-        args.append("%" + path.strip().replace("*", "%") + "%")
-    if language:
-        sql += " AND lower(f.language) = lower(?)"
-        args.append(language.strip())
-    sql += " ORDER BY score LIMIT ?"
-    args.append(limit * 3)
     with _lock:
         try:
-            rows = _db().execute(sql, args).fetchall()
-        except sqlite3.OperationalError as e:
+            rows = _db().search(user, long_terms, allowed, path, language, limit * 3)
+        except CodeSearchError as e:
             raise QueryError(f"Could not run that code search: {e}")
     lowered = [t.lower() for t in terms]
     results = []
@@ -162,8 +145,7 @@ def read_file(repo: str, path: str, start: int | None = None, end: int | None = 
     with _lock:
         row = None
         for k in keys:
-            row = _db().execute("SELECT repo, path, language, content FROM files WHERE user_id = ? AND repo = ? AND "
-                                "path = ?", (user, k, path.strip().lstrip("/"))).fetchone()
+            row = _db().file(user, k, path.strip().lstrip("/"))
             if row:
                 break
     if not row:

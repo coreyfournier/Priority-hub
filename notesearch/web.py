@@ -86,16 +86,8 @@ def _storage(request):
 def _status(request):
     snap = core.snapshot()
     user = _u(request)
-    with snap.db() as db:
-        count = lambda sql: db.execute(sql, (user,)).fetchone()[0]
-        return {"snapshot": snap.id, "user": user,
-                "notes": count("SELECT count(*) FROM documents WHERE user_id = ?"),
-                "sections": count("SELECT count(*) FROM sections WHERE user_id = ?"),
-                "with_meaning_search": count("SELECT count(*) FROM vectors JOIN sections USING (section_id) "
-                                             "WHERE user_id = ?"),
-                "enrichment": dict(db.execute("SELECT e.enricher, count(*) FROM section_enrichment e JOIN sections s "
-                                              "USING (section_id) WHERE s.user_id = ? GROUP BY e.enricher", (user,))
-                                   .fetchall())}
+    with snap.notes() as db:
+        return {"snapshot": snap.id, "user": user, **db.counts(user)}
 
 
 def _search(request):

@@ -8,7 +8,7 @@ one transaction: either every listed table is converted or none is.
 import logging
 import sqlite3
 
-from .users import OWNER
+from ..users import OWNER
 
 log = logging.getLogger(__name__)
 

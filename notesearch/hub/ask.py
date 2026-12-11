@@ -21,7 +21,7 @@ from datetime import datetime
 
 import httpx
 
-from .. import migrate, users
+from .. import users
 from ..users import OWNER
 
 log = logging.getLogger("notesearch.hub")
@@ -41,31 +41,6 @@ MODES = {
              "earlier_chars": 6000, "answer": 16_000},
 }
 MODEL_NAME = re.compile(r"[\w.\-:/]{1,100}")
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS asks (
-    id        TEXT PRIMARY KEY,
-    user_id   INTEGER NOT NULL,
-    parent_id TEXT NOT NULL DEFAULT '',   -- the previous question in the same conversation
-    question  TEXT NOT NULL,
-    status    TEXT NOT NULL,              -- running, done, failed
-    steps     TEXT NOT NULL DEFAULT '[]', -- [{thought, tool, args, summary}]
-    answer    TEXT NOT NULL DEFAULT '',
-    sources   TEXT NOT NULL DEFAULT '{}', -- label -> source
-    error     TEXT NOT NULL DEFAULT '',
-    model     TEXT NOT NULL DEFAULT '',
-    rating    TEXT,
-    rating_note TEXT NOT NULL DEFAULT '',
-    created   REAL NOT NULL,
-    finished  REAL
-);
-"""
-# added after the first version (added on start-up when missing)
-ASK_COLUMNS = {"review_id": "TEXT NOT NULL DEFAULT ''",  # a question about a PR review
-               "scope": "TEXT NOT NULL DEFAULT ''",      # or about the Focus list ("focus"), to-dos ("todos"),
-                                                         # a Focus chat or email ("msg:<key>") or item ("task:<key>")
-               "documents": "TEXT NOT NULL DEFAULT '[]'",  # documents this question wrote or revised
-               "mode": "TEXT NOT NULL DEFAULT ''",          # fast, balanced or deep ('' = balanced)
-               "model_choice": "TEXT NOT NULL DEFAULT ''"}  # a model the person picked ('' = the mode's default)
 SCOPES = ("focus", "todos")
 
 TOOLS = {
@@ -247,21 +222,14 @@ class Ask:
         self.today = today or (lambda: datetime.now().date())
         self.reviews = None  # set by the hub: questions about a PR review use it
         self.documents = None  # set by the hub: Ask can write and revise the user's documents
-        with db.lock:
-            migrate.add_users(db.conn, SCHEMA, ("asks",), extra_columns={"asks": ASK_COLUMNS})
-            db.conn.commit()
+        self.asks = db.repo("asks")
 
     # ------------------------------------------------------------ storage
 
     def get(self, ask_id: str) -> dict:
-        with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM asks WHERE id = ? AND user_id = ?", (ask_id, self.user)).fetchone()
-        if not r:
+        d = self.asks.get(self.user, ask_id)
+        if not d:
             raise ValueError("no such question")
-        d = dict(r)
-        d.pop("user_id", None)
-        d["steps"], d["sources"] = json.loads(d["steps"]), json.loads(d["sources"])
-        d["documents"] = json.loads(d.get("documents") or "[]")
         return d
 
     def thread(self, ask_id: str) -> list[dict]:
@@ -280,36 +248,12 @@ class Ask:
         """Saved conversations, newest first: the latest question of each (only those about one review, or one scope,
         when given). With q, every question whose question or answer contains the words. With with_total, returns
         (rows, total)."""
-        where, args = ["user_id = ?"], [self.user]
-        if review_id:
-            where.append("review_id = ?"); args.append(review_id)
-        elif scope:
-            where.append("scope = ?"); args.append(scope)
         words = [w for w in (q or "").split() if w][:8]
-        if words:
-            for w in words:
-                where.append("(question LIKE ? OR answer LIKE ?)"); args += [f"%{w}%", f"%{w}%"]
-        else:
-            where.append("id NOT IN (SELECT parent_id FROM asks WHERE user_id = ? AND parent_id != '')")
-            args.append(self.user)
-        sql_where = " WHERE " + " AND ".join(where)
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT id, parent_id, question, status, created, rating, review_id, scope, substr(answer, 1, 240) AS "
-                "preview FROM asks" + sql_where + " ORDER BY created DESC LIMIT ? OFFSET ?",
-                (*args, limit, offset)).fetchall()
-            total = self.db.conn.execute("SELECT count(*) FROM asks" + sql_where, args).fetchone()[0] if with_total else None
-        out = [dict(r) for r in rows]
+        out, total = self.asks.history(self.user, review_id, scope, words, limit, offset, with_total)
         return (out, total) if with_total else out
 
     def _update(self, ask_id: str, **fields) -> None:
-        for k in ("steps", "sources", "documents"):
-            if k in fields:
-                fields[k] = json.dumps(fields[k])
-        with self.db.lock:
-            self.db.conn.execute(f"UPDATE asks SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ? AND user_id = ?",
-                                 (*fields.values(), ask_id, self.user))
-            self.db.conn.commit()
+        self.asks.update(self.user, ask_id, fields)
 
     def rate(self, ask_id: str, rating: str | None, note: str = "") -> None:
         if rating not in ("up", "down", None):
@@ -358,20 +302,15 @@ class Ask:
         ask_id = uuid.uuid4().hex[:12]
         mode, model = mode or "", (model or "").strip()
         run = self.mode(mode, model)
-        with self.db.lock:
-            self.db.conn.execute("INSERT INTO asks (id, user_id, parent_id, question, status, model, created, review_id, "
-                                 "scope, mode, model_choice) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
-                                 (ask_id, self.user, parent_id or "", question[:4000], run["model"], time.time(),
-                                  review_id or "", "" if review_id else scope or "", mode, model))
-            self.db.conn.commit()
+        self.asks.add(self.user, {"id": ask_id, "parent_id": parent_id or "", "question": question[:4000],
+                                  "status": "running", "model": run["model"], "created": time.time(),
+                                  "review_id": review_id or "", "scope": "" if review_id else scope or "",
+                                  "mode": mode, "model_choice": model})
         threading.Thread(target=self._run, args=(ask_id,), name=f"ask-{ask_id}", daemon=True).start()
         return self.get(ask_id)
 
     def export(self):
-        with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM asks WHERE user_id = ? AND status = 'done' "
-                                                      "ORDER BY created", (self.user,))]
-        for i in ids:
+        for i in self.asks.done_ids(self.user):
             a = self.get(i)
             yield json.dumps({k: a.get(k) for k in ("id", "parent_id", "question", "steps", "answer", "sources", "model",
                                                     "rating", "rating_note", "created", "review_id", "scope", "mode")},

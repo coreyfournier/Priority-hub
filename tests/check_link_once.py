@@ -2,6 +2,8 @@
 fetched and summarized once, and found again by every section that links it."""
 import sqlite3
 
+from notesearch.repos.notes_snapshot import SqliteNotesSnapshot
+
 from notesearch.enrich.enrichers import Links
 from notesearch.textproc import Section, normalize_url, section_links
 
@@ -22,6 +24,6 @@ assert section_links(sec) == [("https://example.com/docs/page", "Docs"), ("https
 db = sqlite3.connect(":memory:")
 db.execute("CREATE TABLE links (section_id TEXT, url TEXT)")
 db.executemany("INSERT INTO links VALUES (?, ?)", [("s1", same[0]), ("s2", same[1]), ("s3", same[3]), ("s4", "https://other.org/x")])
-keys = [i.key for i in Links.__new__(Links).inputs(db, {}, None)]
+keys = [i.key for i in Links.__new__(Links).inputs(SqliteNotesSnapshot.on(db), {}, None)]
 assert keys == ["https://example.com/docs/page", "https://other.org/x"], keys
 print("links once ok")

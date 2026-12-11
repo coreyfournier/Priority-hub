@@ -21,33 +21,12 @@ from datetime import date, datetime
 
 import httpx
 
-from .. import migrate, users
+from .. import users
 from ..users import OWNER
 from .ask import _objects
 
 log = logging.getLogger("notesearch.hub")
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS chat_digests (
-    user_id  INTEGER NOT NULL,
-    id       TEXT NOT NULL,
-    day      TEXT NOT NULL,              -- YYYY-MM-DD
-    prev_id  TEXT NOT NULL DEFAULT '',   -- the summary this one updates ('' = the day's first)
-    status   TEXT NOT NULL,              -- running, done, failed
-    upto     TEXT NOT NULL DEFAULT '',   -- HH:MM: the time it was asked for (the day's end for a past day)
-    since    TEXT NOT NULL DEFAULT '',   -- HH:MM of the summary it updates
-    seen     TEXT NOT NULL DEFAULT '{}', -- chat item id -> lines read so far (this one and the ones before)
-    chats    TEXT NOT NULL DEFAULT '{}', -- label (C1, C2 ...) -> {item_id, title}
-    result   TEXT NOT NULL DEFAULT '{}', -- {headline, changes, topics}
-    new_messages INTEGER NOT NULL DEFAULT 0,
-    model    TEXT NOT NULL DEFAULT '',
-    error    TEXT NOT NULL DEFAULT '',
-    created  REAL NOT NULL,
-    finished REAL,
-    PRIMARY KEY (user_id, id)
-);
-CREATE INDEX IF NOT EXISTS chat_digests_day ON chat_digests (user_id, day, created);
-"""
 MAX_INPUT = 400_000  # characters of chat sent at once; beyond this the oldest messages are left out (and said so)
 LINE = re.compile(r"^(\d\d:\d\d) ")
 STALE = 600  # a summary still "running" after this many seconds is treated as failed
@@ -98,17 +77,11 @@ class Digests:
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
         self.owner_names = list(owner_names)
         self.on_change = None  # called with "today" when a summary finishes
-        with db.lock:
-            migrate.add_users(db.conn, SCHEMA, ())
-            db.conn.commit()
+        self.digests, self.items = db.repo("digests"), db.repo("items")
 
     # ------------------------------------------------------------ reading
 
-    def _row(self, r) -> dict:
-        d = dict(r)
-        for k in ("seen", "chats", "result"):
-            d[k] = json.loads(d[k] or "{}")
-        d.pop("user_id", None)
+    def _row(self, d) -> dict:
         if d["status"] == "running" and time.time() - d["created"] > STALE:
             d["status"], d["error"] = "failed", "it took too long; try again"
         return d
@@ -116,66 +89,44 @@ class Digests:
     def list(self, day: str) -> list[dict]:
         """The day's summaries, newest first."""
         date.fromisoformat(day)
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM chat_digests WHERE user_id = ? AND day = ? ORDER BY created DESC "
-                                        "LIMIT 30", (self.user, day)).fetchall()
-        out = [self._row(r) for r in rows]
+        out = [self._row(r) for r in self.digests.for_day(self.user, day, 30)]
         for d in out:
             d.pop("seen", None)
         return out
 
     def get(self, digest_id: str) -> dict:
-        with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM chat_digests WHERE user_id = ? AND id = ?",
-                                     (self.user, digest_id)).fetchone()
+        r = self.digests.get(self.user, digest_id)
         if not r:
             raise KeyError(digest_id)
         return self._row(r)
 
     def _latest_done(self, day: str) -> dict | None:
-        with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM chat_digests WHERE user_id = ? AND day = ? AND status = 'done' "
-                                     "ORDER BY created DESC LIMIT 1", (self.user, day)).fetchone()
+        r = self.digests.latest(self.user, day, "done")
         return self._row(r) if r else None
 
     def _chat_days(self, day: str) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT item_id, title, body, container, received FROM items WHERE user_id = ? "
-                                        "AND kind = 'chat' AND title LIKE ? ORDER BY occurred", (self.user, f"% ({day})")
-                                        ).fetchall()
-        return [dict(r) for r in rows]
+        return self.items.chat_days(self.user, day)
 
     # ------------------------------------------------------------ summarizing
 
     def start(self, day: str, fresh: bool = False) -> dict:
         """Summarize the day's chats so far: an update of the latest summary, or (fresh, or none yet) from scratch."""
         d = date.fromisoformat(day)
-        with self.db.lock:
-            running = self.db.conn.execute("SELECT * FROM chat_digests WHERE user_id = ? AND day = ? AND status = 'running' "
-                                           "AND created > ?", (self.user, day, time.time() - STALE)).fetchone()
+        running = self.digests.latest(self.user, day, "running", since=time.time() - STALE)
         if running:
             return self._row(running)  # one at a time: show the one already under way
         now = datetime.now(self.tz)
         upto = now.strftime("%H:%M") if d == now.date() else "24:00" if d < now.date() else "00:00"
         prev = None if fresh else self._latest_done(day)
         digest_id = uuid.uuid4().hex[:12]
-        with self.db.lock:
-            self.db.conn.execute("INSERT INTO chat_digests (user_id, id, day, prev_id, status, upto, since, created) "
-                                 "VALUES (?, ?, ?, ?, 'running', ?, ?, ?)",
-                                 (self.user, digest_id, day, prev["id"] if prev else "", upto,
-                                  prev["upto"] if prev else "", time.time()))
-            self.db.conn.commit()
+        self.digests.add(self.user, {"id": digest_id, "day": day, "prev_id": prev["id"] if prev else "",
+                                     "status": "running", "upto": upto, "since": prev["upto"] if prev else "",
+                                     "created": time.time()})
         threading.Thread(target=self._run, args=(digest_id, prev), name=f"digest-{digest_id}", daemon=True).start()
         return self.get(digest_id)
 
     def _update(self, digest_id: str, **fields) -> None:
-        for k in ("seen", "chats", "result"):
-            if k in fields:
-                fields[k] = json.dumps(fields[k], ensure_ascii=False)
-        with self.db.lock:
-            self.db.conn.execute(f"UPDATE chat_digests SET {', '.join(f'{k} = ?' for k in fields)} WHERE user_id = ? AND id = ?",
-                                 (*fields.values(), self.user, digest_id))
-            self.db.conn.commit()
+        self.digests.update(self.user, digest_id, fields)
 
     def _names(self) -> list[str]:
         return [n for n in self.settings_fn().get("my_names") or [] if n.strip()] or self.owner_names

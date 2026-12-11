@@ -12,7 +12,8 @@ os.environ.update(NOTES_DIR=str(ROOT / "notes"), DATA_DIR=str(ROOT / "data"), PU
                   LOCAL_DIR=str(ROOT / "local-server"), ENRICH_DIR=str(ROOT / "enrich-published"),
                   OWNER_NAMES="Jordan Lee,Jordan", TZ="Europe/London", MCP_TOKEN="x" * 40)
 
-from notesearch import config, core, indexer, store  # noqa: E402
+from notesearch import config, core, indexer  # noqa: E402
+from notesearch.repos import notes as store  # noqa: E402
 from notesearch.enrich.db import EnrichDB  # noqa: E402
 from notesearch.enrich.enrichers import Summaries  # noqa: E402
 from notesearch.enrich.ollama import BaseEndpoint, Ollama  # noqa: E402

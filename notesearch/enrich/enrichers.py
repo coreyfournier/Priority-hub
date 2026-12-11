@@ -61,15 +61,13 @@ class Enricher:
 
 
 def _sections(db, min_chars: int = 0):
-    return db.execute(
-        "SELECT s.section_id, s.heading, s.text, s.fingerprint, d.title FROM sections s JOIN documents d USING (doc_id) "
-        "WHERE length(s.text) >= ? ORDER BY d.modified DESC, s.seq", (min_chars,)).fetchall()
+    return db.sections_with_titles(min_chars)
 
 
 def _images(db, blobs: Path) -> list[Input]:
     seen = {}
-    for row in db.execute("SELECT attachments FROM documents WHERE attachments != '{}'"):
-        for att in json.loads(row[0]).values():
+    for attachments in db.all_attachments():
+        for att in attachments.values():
             md5 = att.get("md5")
             if att.get("type") == "image" and md5 and md5 not in seen and (blobs / md5).exists():
                 seen[md5] = Input(md5, md5, {"path": str(blobs / md5), "name": att.get("name", "")})
@@ -218,7 +216,7 @@ class Links(Enricher):
 
     def inputs(self, db, settings, blobs):
         # one fetch per page however it was written (links indexed before URLs were normalized included)
-        urls = sorted({normalize_url(r[0]) for r in db.execute("SELECT DISTINCT url FROM links")})
+        urls = sorted({normalize_url(u) for u in db.link_urls()})
         return [Input(u, u, {"url": u}) for u in urls]
 
     def _get_reader(self, settings):
@@ -339,8 +337,7 @@ class NextSteps(Enricher):
         return None  # runs on the named cloud endpoint, not on local Ollama
 
     def inputs(self, db, settings, blobs):
-        rows = db.execute("SELECT doc_id, title, text, category, meeting_date FROM documents WHERE category IN "
-                          "('transcript', 'meeting') AND length(text) >= 200").fetchall()
+        rows = db.meetings_with_text(200)
         out = []
         for r in rows:
             if r["category"] == "meeting" and not _NEXT_STEPS_HINT.search(r["text"]):
@@ -349,8 +346,7 @@ class NextSteps(Enricher):
             out.append(Input(r["doc_id"], fp, {"title": r["title"], "text": r["text"], "date": r["meeting_date"]}))
         # the user's own recent notes that read like a commitment ("Sam and I will name someone… by Monday")
         since = (datetime.date.today() - datetime.timedelta(days=NOTE_DAYS)).isoformat()
-        for r in db.execute("SELECT doc_id, title, text, meeting_date FROM documents WHERE category = 'note' AND "
-                            "meeting_date >= ? AND length(text) >= 20", (since,)).fetchall():
+        for r in db.notes_since(since, 20):
             if not _COMMITMENT.search(r["text"]):
                 continue
             fp = hashlib.sha256(r["text"].encode()).hexdigest()[:20]
@@ -408,8 +404,7 @@ class Sensitivity(Enricher):
 
     def inputs(self, db, settings, blobs):
         out = []
-        for r in db.execute("SELECT doc_id, title, text, category, notebook FROM documents WHERE encrypted = 0 "
-                            "ORDER BY modified DESC"):
+        for r in db.readable_documents():
             if not sensitivity.checked(r["category"], r["notebook"]) or sensitivity.credentials(r["title"], r["text"]):
                 continue  # credentials are blurred by the index without the model
             ex = sensitivity.excerpt(r["title"], r["text"])

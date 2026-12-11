@@ -26,7 +26,7 @@ import re
 from collections import Counter
 from datetime import date, timedelta
 
-from . import store
+from .repos.notes import ATTACHED
 from .users import OWNER
 
 AUTO_SCORE = 0.5
@@ -64,68 +64,64 @@ def _unit(v: list[float]) -> list[float]:
     return [x / n for x in v]
 
 
-def _vector(conn, section_ids: list[str]):
+def _vector(notes, section_ids: list[str]):
     import numpy as np
     rows = []
     for sid in section_ids:
-        r = conn.execute("SELECT vector FROM vectors WHERE section_id = ?", (sid,)).fetchone()
-        if r:
-            rows.append(np.frombuffer(r[0], dtype=np.float32))
+        v = notes.section_vector(sid)
+        if v:
+            rows.append(np.frombuffer(v, dtype=np.float32))
     if not rows:
         return None
     m = np.mean(np.vstack(rows), axis=0)
     return m / (np.linalg.norm(m) or 1.0)
 
 
-def link_all(conn, overrides: list[dict], owner_names: list[str]) -> set[str]:
+def link_all(notes, overrides: list[dict], owner_names: list[str]) -> set[str]:
     """Recompute every transcript's links. Returns the ids of documents whose links changed (transcripts and
     notes), so their search entries can be refreshed.
 
     Each person's transcripts are matched only to their own notes. owner_names are the owner's (user 1); overrides
-    carry the user_id of whoever made them."""
-    old = {(r[0], r[1]): (r[2], r[3]) for r in conn.execute(
-        "SELECT transcript_id, section_id, status, round(score, 3) FROM transcript_links")}
+    carry the user_id of whoever made them. notes: the indexer's notes.db (repos/notes.py)."""
+    old = {(r[0], r[1]): (r[2], r[3]) for r in notes.transcript_links()}
     new: dict[tuple[str, str], tuple] = {}
-    for (user,) in conn.execute("SELECT DISTINCT user_id FROM documents").fetchall():
+    for user in notes.doc_users():
         mine = [o for o in overrides if o.get("user_id", OWNER) == user]
-        new.update(_link_user(conn, user, mine, owner_names if user == OWNER else []))
-    conn.execute("DELETE FROM transcript_links")
-    conn.executemany("INSERT INTO transcript_links VALUES (?, ?, ?, ?, ?, ?)",
-                     [(k[0], k[1], round(v[0], 3), v[1], v[2], json.dumps({x: (round(y, 2) if isinstance(y, float) else y) for x, y in v[3].items()}))
-                      for k, v in new.items()])
+        new.update(_link_user(notes, user, mine, owner_names if user == OWNER else []))
+    notes.replace_transcript_links(
+        [(k[0], k[1], round(v[0], 3), v[1], v[2], json.dumps({x: (round(y, 2) if isinstance(y, float) else y) for x, y in v[3].items()}))
+         for k, v in new.items()])
     changed = set()
     for k in set(old) | set(new):
         if old.get(k) != ((new[k][2], round(new[k][0], 3)) if k in new else None):
             changed.add(k[0])
-            row = conn.execute("SELECT doc_id FROM sections WHERE section_id = ?", (k[1],)).fetchone()
-            if row:
-                changed.add(row[0])
+            doc_id = notes.doc_of_section(k[1])
+            if doc_id:
+                changed.add(doc_id)
     return changed
 
 
-def _link_user(conn, user: int, overrides: list[dict], owner_names: list[str]) -> dict[tuple[str, str], tuple]:
+def _link_user(notes, user: int, overrides: list[dict], owner_names: list[str]) -> dict[tuple[str, str], tuple]:
     """One person's transcript links: (transcript_id, section_id) -> (score, method, status, details)."""
     owners = {o.lower() for o in owner_names} | {_first(o) for o in owner_names}
     rejected = {(o["transcript_id"], o["section_id"]) for o in overrides if o["action"] == "reject"}
     confirmed = {(o["transcript_id"], o["section_id"]) for o in overrides if o["action"] == "confirm"}
     # document frequency of words over note sections, for "distinctive" terms
     df, n_sections = Counter(), 0
-    for (text,) in conn.execute("SELECT s.text FROM sections s JOIN documents d USING (doc_id) WHERE d.user_id = ? AND "
-                                "d.category = 'note'", (user,)):
+    for text in notes.note_texts(user):
         df.update(set(_words(text)))
         n_sections += 1
     # names are not topics: they label every transcript line and appear in unrelated sections
     name_words = set()
-    for (people,) in conn.execute("SELECT people FROM sections WHERE user_id = ?", (user,)):
-        for n in json.loads(people or "[]"):
+    for people in notes.people_lists(user):
+        for n in people:
             name_words |= {w.lower() for w in re.findall(r"[A-Za-z]+", n)}
     name_words |= {w.lower() for o in owner_names for w in re.findall(r"[A-Za-z]+", o)}
-    transcripts = conn.execute("SELECT doc_id, title, meeting_date FROM documents WHERE user_id = ? AND "
-                               "category = 'transcript'", (user,)).fetchall()
+    transcripts = notes.transcripts(user)
     new: dict[tuple[str, str], tuple] = {}
     for t in transcripts:
         tid, title, tdate = t[0], t[1] or "", t[2]
-        parts = conn.execute("SELECT section_id, text, people FROM sections WHERE doc_id = ? ORDER BY seq", (tid,)).fetchall()
+        parts = notes.transcript_parts(tid)
         text = "\n".join(p[1] for p in parts)
         # who actually spoke (2+ lines), not everyone mentioned
         spoke = Counter(m.group(1).strip() for line in text.splitlines() if (m := _SPEAKER.match(line)))
@@ -136,19 +132,16 @@ def _link_user(conn, user: int, overrides: list[dict], owner_names: list[str]) -
         top = sorted(((c * math.log((n_sections + 1) / (df.get(w, 0) + 1)), w) for w, c in counts.items()),
                      reverse=True)[:30]
         title_words = set(_words(title))
-        tvec = _vector(conn, [p[0] for p in parts])
-        parent = tid.split(store.ATTACHED, 1)[0] if store.ATTACHED in tid else None
+        tvec = _vector(notes, [p[0] for p in parts])
+        parent = tid.split(ATTACHED, 1)[0] if ATTACHED in tid else None
         if parent:
-            cands = conn.execute("SELECT s.section_id, s.heading, s.text, s.people, s.meeting_date, s.kind FROM sections s "
-                                 "WHERE s.user_id = ? AND s.doc_id = ? ORDER BY s.seq", (user, parent)).fetchall()
+            cands = notes.link_candidates(user, doc_id=parent)
         else:
             d = date.fromisoformat(tdate) if tdate else None
             if not d:
                 continue
-            cands = conn.execute(
-                "SELECT s.section_id, s.heading, s.text, s.people, s.meeting_date, s.kind FROM sections s JOIN documents "
-                "doc USING (doc_id) WHERE doc.user_id = ? AND doc.category = 'note' AND s.meeting_date BETWEEN ? AND ?",
-                (user, (d - timedelta(days=1)).isoformat(), (d + timedelta(days=1)).isoformat())).fetchall()
+            cands = notes.link_candidates(user, between=((d - timedelta(days=1)).isoformat(),
+                                                          (d + timedelta(days=1)).isoformat()))
         scored = []
         for c in cands:
             sid, heading, stext, speople, sdate, _kind = c
@@ -176,7 +169,7 @@ def _link_user(conn, user: int, overrides: list[dict], owner_names: list[str]) -
             backward = sum(v for w, v in sw.items() if w in counts) / (sum(sw.values()) or 1.0) if len(sw) >= 3 else 0.0
             f["terms"] = round(max(forward, backward), 3)
             if tvec is not None:
-                svec = _vector(conn, [sid])
+                svec = _vector(notes, [sid])
                 if svec is not None:
                     f["meaning"] = max(0.0, min(1.0, (float(tvec @ svec) - 0.55) / 0.3))
             weight = sum(WEIGHTS[k] for k in f)
@@ -205,8 +198,6 @@ def _link_user(conn, user: int, overrides: list[dict], owner_names: list[str]) -
                 # the user's choice replaces the automatic ones for this transcript
                 for k in [k for k in new if k[0] == tid]:
                     del new[k]
-                exists = conn.execute("SELECT 1 FROM sections WHERE user_id = ? AND section_id = ?",
-                                      (user, csid)).fetchone()
-                if exists:
+                if notes.section_exists(user, csid):
                     new[(tid, csid)] = (1.0, "user", "confirmed", {})
     return new

@@ -28,7 +28,8 @@ os.environ.update(NOTES_DIR=str(notes), DATA_DIR=str(data), PUBLISHED_DIR=str(pu
 
 from starlette.testclient import TestClient  # noqa: E402
 
-from notesearch import migrate, users  # noqa: E402
+from notesearch import users  # noqa: E402
+from notesearch.persistence import sqlite_migrate as migrate  # noqa: E402
 from notesearch.hub.app import Publisher, build_app  # noqa: E402
 from notesearch.hub.ask import Ask  # noqa: E402
 from notesearch.hub.code import CodeStore  # noqa: E402

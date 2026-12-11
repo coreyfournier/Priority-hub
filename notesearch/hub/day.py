@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from .. import migrate, users
+from .. import users
 from ..users import OWNER
 
 from .notes import NoteError, _front, _parse
@@ -68,64 +68,34 @@ def _iso(value, tz) -> datetime | None:
     return dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=tz)
 
 
-LINKS = """
-CREATE TABLE IF NOT EXISTS day_links (
-    user_id INTEGER NOT NULL,
-    item_id TEXT NOT NULL,   -- an imported item (a recording's summary or transcript, a chat day, an email, a PR ...)
-    day     TEXT NOT NULL,
-    target  TEXT NOT NULL,      -- the meeting's key, or "section:<heading>" for your own timed note, or "none"
-    created REAL NOT NULL,
-    PRIMARY KEY (user_id, item_id)
-);
-"""
-
-
 class Day:
     def __init__(self, db, notes, priorities, tz, search_url: str = "", search_token: str = "", user: int = OWNER):
         self.db, self.notes, self.priorities, self.tz, self.user = db, notes, priorities, tz, user
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
-        with db.lock:
-            migrate.add_users(db.conn, LINKS, ("day_links",))
-            db.conn.commit()
+        self.day_links, self.items, self.focus = db.repo("day_links"), db.repo("items"), db.repo("focus")
 
     def links(self, day: str) -> dict[str, str]:
-        with self.db.lock:
-            return dict(self.db.conn.execute("SELECT item_id, target FROM day_links WHERE user_id = ? AND day = ?",
-                                             (self.user, day)).fetchall())
+        return self.day_links.for_day(self.user, day)
 
     def link(self, day: str, item_id: str, target: str) -> None:
         """Put an item with a meeting (target = its key), on its own ("none"), or back to automatic ("")."""
         date.fromisoformat(day)
         if not item_id or len(item_id) > 300 or len(target or "") > 300:
             raise NoteError("an item id and a target are needed")
-        with self.db.lock:
-            if not self.db.conn.execute("SELECT 1 FROM items WHERE user_id = ? AND item_id = ?",
-                                        (self.user, item_id)).fetchone():
-                raise NoteError("no such item", 404)
-            if target:
-                self.db.conn.execute("INSERT INTO day_links (user_id, item_id, day, target, created) VALUES (?, ?, ?, ?, ?) "
-                                     "ON CONFLICT (user_id, item_id) DO UPDATE SET day = excluded.day, "
-                                     "target = excluded.target, created = excluded.created",
-                                     (self.user, item_id, day, target, time.time()))
-            else:
-                self.db.conn.execute("DELETE FROM day_links WHERE user_id = ? AND item_id = ?", (self.user, item_id))
-            self.db.conn.commit()
+        if not self.items.exists(self.user, item_id):
+            raise NoteError("no such item", 404)
+        if target:
+            self.day_links.set(self.user, item_id, day, target, time.time())
+        else:
+            self.day_links.clear(self.user, item_id)
 
     # ------------------------------------------------------------ the timeline
 
     def _items(self, start: float, end: float) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT item_id, connector, kind, title, body, format, url, container, people, occurred, metadata "
-                "FROM items WHERE user_id = ? AND occurred >= ? AND occurred < ? ORDER BY occurred",
-                (self.user, start, end)).fetchall()
-        return [dict(r) for r in rows]
+        return self.items.between(self.user, start, end)
 
     def _chat_days(self, day: str) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT item_id, title, body, url, people FROM items WHERE user_id = ? AND "
-                                        "kind = 'chat' AND title LIKE ?", (self.user, f"% ({day})")).fetchall()
-        return [dict(r) for r in rows]
+        return self.items.chat_days(self.user, day)
 
     def gather(self, day: str) -> SimpleNamespace:
         """The day's items sorted out: calendar events with their recordings matched, recordings without an event,
@@ -236,11 +206,8 @@ class Day:
 
         # Focus: items done and action notes written that day
         if self.priorities:
-            with self.db.lock:
-                done = self.db.conn.execute("SELECT key, title, done_at FROM priority_state WHERE user_id = ? AND done = 1 "
-                                            "AND closed_as = '' AND done_at >= ? AND done_at < ?", (self.user, t0, t1)).fetchall()
-                acts = self.db.conn.execute("SELECT id, key, title, text, created FROM priority_notes WHERE user_id = ? "
-                                            "AND created >= ? AND created < ?", (self.user, t0, t1)).fetchall()
+            done = self.focus.done_between(self.user, t0, t1)
+            acts = self.focus.notes_between(self.user, t0, t1)
             entries += [{"type": "done", "time": datetime.fromtimestamp(r["done_at"], self.tz).strftime("%H:%M"),
                          "title": r["title"] or r["key"], "key": r["key"]} for r in done]
             entries += [{"type": "action", "time": datetime.fromtimestamp(r["created"], self.tz).strftime("%H:%M"),

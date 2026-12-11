@@ -95,7 +95,7 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
   links. Usage is one row per day, person, endpoint, model and operation, each call adding to its own row; months are
   added up when read (`GET /cloud/monthly`), so no shared running total is updated on every call. The limits are
   shared.
-- **Converting:** on start-up, each table from before users is rebuilt with `user_id` (`notesearch/migrate.py`): its
+- **Converting:** on start-up, each table from before users is rebuilt with `user_id` (`notesearch/persistence/sqlite_migrate.py`): its
   rows become the owner's and shared settings move to user 0, in one transaction per module. The search index is
   rebuilt from scratch instead (its schema version changed); enrichment results are kept, so nothing is recomputed.
 
@@ -280,6 +280,32 @@ flowchart LR
   within them come from the same blocks.
 - **Kept current:** a day's rows are rebuilt when a fingerprint changes (the person's items, the day's links and daily
   note, the conversation and sitting gaps, the rules version `RULES`).
+
+## Data access (repositories)
+
+No feature code writes SQL. Every database read and write goes through a repository: an interface (a
+`typing.Protocol`) saying what a feature needs in its own terms, and an implementation per storage engine. Today
+every implementation is SQLite; another engine (SQL Server, say) would add its own classes for the same interfaces
+and be chosen in the one place each database picks its implementations. `tests/check_repositories.py` fails if SQL
+appears anywhere else.
+
+| Database | Interfaces and SQLite implementations | Chosen in |
+|---|---|---|
+| `hub.db` | `hub/repos/`: hub (items, connectors, settings, users), Focus, reviews, Ask, documents, tokens and the change log, chat summaries, day links, activities, reports, items (read side) | `hub/repos/__init__.py` (`HubDB.repo(name)`) |
+| `code.db` | `hub/repos/code.py` (written by the hub), `repos/code_snapshot.py` (read by code search) | `hub/code.py` |
+| `enrich.db` | `enrich/repos/enrich.py` | `enrich/db.py` |
+| `notes.db` | `repos/notes.py` (the indexer's working copy), `repos/notes_snapshot.py` (published copies) | `indexer.py`, `searchindex.py` |
+| snapshots | `repos/sources_snapshot.py` (`sources.db`), `repos/enrich_snapshot.py` (`annotations.db`) | their writers and readers |
+
+Rules: SQL, schema and engine-specific syntax (`INSERT OR ...`, `ON CONFLICT`, `PRAGMA`, `rowid`, FTS5) live only in
+implementations; repositories hand back plain values (dicts, lists, numbers), never cursors or `sqlite3.Row`; and a
+repository method commits before it returns, except the indexer's `notes.db`, which is one unit of work per sync
+(`commit()` once at the end). SQLite plumbing shared by implementations (connections, schema migration, file copies,
+table sizes) is in `notesearch/persistence/`.
+
+The published snapshots (`notes.db`, `sources.db`, `annotations.db`, `code.db`) are SQLite files by design: written
+once, then only read, by services that may have no network. They have interfaces like the rest, but a server
+database would most likely replace only the writable stores (`hub.db`, `enrich.db`).
 
 ## Snapshots
 
@@ -652,7 +678,7 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
   refused instead of overwritten (HTTP 409). The Notes (beta) tab edits it through the server, which forwards an
   allow-list of hub calls with `ADMIN_TOKEN`.
 
-**Repositories and code** (`notesearch/hub/code.py`, `notesearch/collect/code.py`, `notesearch/codesearch.py`):
+**Repositories and code** (`notesearch/hub/code.py`, `notesearch/hub/repos/code.py`, `notesearch/collect/code.py`, `notesearch/codesearch.py`):
 the hub's code.db holds the repository catalog and the code of searchable repositories.
 
 - **Catalog:** discovered by the GitHub and Azure DevOps connectors, plus your settings: searchable (shown as

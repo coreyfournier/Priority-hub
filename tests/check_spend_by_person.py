@@ -5,6 +5,8 @@ import tempfile
 import threading
 from datetime import date
 from pathlib import Path
+
+from notesearch.repos.notes_snapshot import SqliteNotesSnapshot
 from types import SimpleNamespace
 
 from starlette.testclient import TestClient
@@ -93,7 +95,7 @@ INSERT INTO documents VALUES ('d1', 1, '{"a": {"md5": "img1", "type": "image"}}'
                              ('u3.d3', 3, 'not json');
 INSERT INTO sections VALUES ('d1#1', 1), ('u2.d2#1', 2), ('u2.d2#2', 2);
 """)
-own = owners(snap)
+own = owners(SqliteNotesSnapshot.on(snap))
 ok(own["d1"] == 1 and own["u2.d2"] == 2 and own["d1#1"] == 1 and own["u2.d2#2"] == 2, "documents and sections")
 ok(own["img1"] == 1 and own["img2"] == 2, "an image is its first document's owner's")
 ok(own["u3.d3"] == 3, "a document with an unreadable attachment list is still its owner's")

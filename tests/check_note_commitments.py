@@ -5,6 +5,7 @@ import json
 import sqlite3
 
 from notesearch.enrich.enrichers import _COMMITMENT, NOTE_STEPS_SYSTEM, NEXT_STEPS_SYSTEM, NextSteps
+from notesearch.repos.notes_snapshot import SqliteNotesSnapshot
 
 DESK = "Reviewed two of Alex's PRs. Left comments on them.\nWhat can we do by Monday.\nSomeone needs to watch the desk.\n" \
        "Who owns it on our side, Sam and I will name someone."
@@ -37,7 +38,7 @@ class FakeOllama:
 
 o = FakeOllama()
 ns = NextSteps(o)
-inputs = ns.inputs(db, {}, None)
+inputs = ns.inputs(SqliteNotesSnapshot.on(db), {}, None)
 ids = sorted(i.key if hasattr(i, "key") else i[0] for i in inputs)
 assert ids == ["n1", "t1"], ids  # the old note and the plain note are not sent
 

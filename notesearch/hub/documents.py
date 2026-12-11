@@ -18,7 +18,7 @@ from __future__ import annotations
 import csv
 import io
 import re
-import sqlite3
+import threading
 import time
 import unicodedata
 import uuid
@@ -30,30 +30,6 @@ MAX_TITLE = 200
 MAX_SUMMARY = 2000
 MAX_VERSIONS = 50
 FORMATS = ("md", "txt", "csv")
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS documents (
-    user_id  INTEGER NOT NULL,
-    id       TEXT NOT NULL,
-    title    TEXT NOT NULL,
-    summary  TEXT NOT NULL DEFAULT '',   -- what it is and why, from the conversation that wrote it (searchable)
-    ask_id   TEXT NOT NULL DEFAULT '',   -- the question that wrote it
-    version  INTEGER NOT NULL,           -- the current version
-    created  REAL NOT NULL,
-    updated  REAL NOT NULL,
-    PRIMARY KEY (user_id, id)
-);
-CREATE TABLE IF NOT EXISTS document_versions (
-    user_id  INTEGER NOT NULL,
-    doc_id   TEXT NOT NULL,
-    version  INTEGER NOT NULL,
-    body     TEXT NOT NULL,
-    note     TEXT NOT NULL DEFAULT '',   -- what changed
-    ask_id   TEXT NOT NULL DEFAULT '',
-    created  REAL NOT NULL,
-    PRIMARY KEY (user_id, doc_id, version)
-);
-"""
 
 # ------------------------------------------------------------ cleaning
 
@@ -214,15 +190,14 @@ class Documents:
     def __init__(self, db, user: int = OWNER, now=time.time):
         self.db, self.user, self.now = db, user, now
         self.on_change = lambda: None  # set by the hub: the person's open pages hear about it
-        with db.lock:
-            db.conn.executescript(SCHEMA)
-            db.conn.commit()
+        self.docs = db.repo("documents")
+        self.lock = threading.RLock()  # a revision reads the current version, then writes the next one
 
     def _row(self, doc_id: str) -> dict:
-        r = self.db.conn.execute("SELECT * FROM documents WHERE user_id = ? AND id = ?", (self.user, doc_id)).fetchone()
+        r = self.docs.get(self.user, doc_id)
         if not r:
             raise ValueError(f"no such document: {doc_id}")
-        return dict(r)
+        return r
 
     def _changed(self):
         self.db._changed()  # the summary is in the search snapshot
@@ -231,30 +206,21 @@ class Documents:
         except Exception:
             pass
 
-    def _save_version(self, doc_id: str, version: int, body: str, note: str, ask_id: str, t: float):
-        self.db.conn.execute("INSERT INTO document_versions VALUES (?, ?, ?, ?, ?, ?, ?)",
-                             (self.user, doc_id, version, body, clean_text(note, 300), ask_id, t))
-        self.db.conn.execute("DELETE FROM document_versions WHERE user_id = ? AND doc_id = ? AND version <= ?",
-                             (self.user, doc_id, version - MAX_VERSIONS))
-
     def create(self, title: str, body: str, summary: str = "", ask_id: str = "") -> dict:
         title = clean_text(title, MAX_TITLE) or "Untitled document"
         body = clean_markdown(body)
         if not body:
             raise ValueError("the document is empty")
         doc_id, t = uuid.uuid4().hex[:12], self.now()
-        with self.db.lock:
-            self.db.conn.execute("INSERT INTO documents VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                                 (self.user, doc_id, title, clean_text(summary, MAX_SUMMARY), ask_id, t, t))
-            self._save_version(doc_id, 1, body, "written", ask_id, t)
-            self.db.conn.commit()
+        self.docs.add(self.user, {"id": doc_id, "title": title, "summary": clean_text(summary, MAX_SUMMARY),
+                                  "ask_id": ask_id, "created": t}, body, "written", MAX_VERSIONS)
         self._changed()
         return self.get(doc_id)
 
     def revise(self, doc_id: str, body: str | None = None, edits: list | None = None, append: str = "",
                summary: str = "", note: str = "", ask_id: str = "") -> dict:
         """A new version: the whole text, find-and-replace edits (each find must occur exactly once) or text to add."""
-        with self.db.lock:
+        with self.lock:
             d = self._row(doc_id)
             current = self._body(doc_id, d["version"])
             if body is not None and str(body).strip():
@@ -276,75 +242,54 @@ class Documents:
                 raise ValueError("the document would be empty")
             if new == current and not summary:
                 return self.get(doc_id)
-            t, v = self.now(), d["version"] + 1
-            if new != current:
-                self._save_version(doc_id, v, new, note or "revised", ask_id, t)
-            else:
-                v = d["version"]
-            self.db.conn.execute("UPDATE documents SET version = ?, updated = ?, summary = ? WHERE user_id = ? AND id = ?",
-                                 (v, t, clean_text(summary, MAX_SUMMARY) if summary else d["summary"], self.user, doc_id))
-            self.db.conn.commit()
+            t = self.now()
+            changed = new != current
+            self.docs.save(self.user, doc_id, d["version"] + 1 if changed else d["version"], t,
+                           clean_text(summary, MAX_SUMMARY) if summary else d["summary"], MAX_VERSIONS,
+                           body=new if changed else None, note=clean_text(note or "revised", 300), ask_id=ask_id)
         self._changed()
         return self.get(doc_id)
 
     def _body(self, doc_id: str, version: int) -> str:
-        r = self.db.conn.execute("SELECT body FROM document_versions WHERE user_id = ? AND doc_id = ? AND version = ?",
-                                 (self.user, doc_id, version)).fetchone()
-        if not r:
+        body = self.docs.body(self.user, doc_id, version)
+        if body is None:
             raise ValueError(f"no such version: {version}")
-        return r["body"]
+        return body
 
     def get(self, doc_id: str, version: int | None = None) -> dict:
-        with self.db.lock:
+        with self.lock:
             d = self._row(doc_id)
             v = d["version"] if version is None else int(version)
             body = self._body(doc_id, v)
-            versions = [dict(r) for r in self.db.conn.execute(
-                "SELECT version, note, ask_id, created FROM document_versions WHERE user_id = ? AND doc_id = ? "
-                "ORDER BY version DESC", (self.user, doc_id))]
+            versions = self.docs.versions(self.user, doc_id)
         return {**{k: d[k] for k in ("id", "title", "summary", "ask_id", "version", "created", "updated")},
                 "shown_version": v, "body": body, "tables": len(tables(body)), "versions": versions}
 
     def list(self, q: str = "", limit: int = 50, offset: int = 0) -> dict:
-        where, args = "WHERE d.user_id = ?", [self.user]
-        for word in q.split()[:8]:
-            like = f"%{word.replace('%', '').replace('_', '')}%"
-            where += " AND (d.title LIKE ? OR d.summary LIKE ?)"
-            args += [like, like]
-        with self.db.lock:
-            total = self.db.conn.execute(f"SELECT count(*) FROM documents d {where}", args).fetchone()[0]
-            rows = self.db.conn.execute(
-                f"SELECT d.id, d.title, d.summary, d.ask_id, d.version, d.created, d.updated, length(v.body) AS size "
-                f"FROM documents d JOIN document_versions v ON v.user_id = d.user_id AND v.doc_id = d.id "
-                f"AND v.version = d.version {where} ORDER BY d.updated DESC, d.created DESC, d.rowid DESC LIMIT ? OFFSET ?",
-                [*args, max(1, min(limit, 200)), max(0, offset)]).fetchall()
-        return {"documents": [dict(r) for r in rows], "total": total}
+        rows, total = self.docs.search(self.user, q.split()[:8], max(1, min(limit, 200)), max(0, offset))
+        return {"documents": rows, "total": total}
 
     def rename(self, doc_id: str, title: str) -> dict:
         title = clean_text(title, MAX_TITLE)
         if not title:
             raise ValueError("a title is needed")
-        with self.db.lock:
+        with self.lock:
             self._row(doc_id)
-            self.db.conn.execute("UPDATE documents SET title = ?, updated = ? WHERE user_id = ? AND id = ?",
-                                 (title, self.now(), self.user, doc_id))
-            self.db.conn.commit()
+            self.docs.rename(self.user, doc_id, title, self.now())
         self._changed()
         return self.get(doc_id)
 
     def restore(self, doc_id: str, version: int) -> dict:
         """Bring back an earlier version, as a new version (nothing is lost)."""
-        with self.db.lock:
+        with self.lock:
             self._row(doc_id)
             old = self._body(doc_id, int(version))
         return self.revise(doc_id, body=old, note=f"restored version {int(version)}")
 
     def delete(self, doc_id: str) -> None:
-        with self.db.lock:
+        with self.lock:
             self._row(doc_id)
-            self.db.conn.execute("DELETE FROM document_versions WHERE user_id = ? AND doc_id = ?", (self.user, doc_id))
-            self.db.conn.execute("DELETE FROM documents WHERE user_id = ? AND id = ?", (self.user, doc_id))
-            self.db.conn.commit()
+            self.docs.delete(self.user, doc_id)
         self._changed()
 
     def export(self, doc_id: str, fmt: str, table: int = 1, version: int | None = None) -> tuple[bytes, str, str]:
@@ -371,14 +316,7 @@ class Documents:
 def for_snapshot(db, user: int) -> list[dict]:
     """Each of the person's documents for search: title, and as text the summary (what it is and why) followed by
     the current version's full text, so both what it's about and what it says are found."""
-    with db.lock:
-        try:
-            rows = [dict(r) for r in db.conn.execute(
-                "SELECT d.id, d.title, d.summary, d.created, d.updated, coalesce(v.body, '') AS body "
-                "FROM documents d LEFT JOIN document_versions v "
-                "ON v.user_id = d.user_id AND v.doc_id = d.id AND v.version = d.version WHERE d.user_id = ?", (user,))]
-        except sqlite3.OperationalError:  # no documents table yet
-            return []
+    rows = db.repo("documents").for_snapshot(user)
     for r in rows:
         r["text"] = "\n\n".join(t for t in (r["summary"].strip(), r.pop("body").strip()) if t) or r["title"]
     return rows

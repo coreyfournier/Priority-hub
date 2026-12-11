@@ -8,11 +8,12 @@ import logging
 import os
 import re
 import shutil
-import sqlite3
 import time
 from pathlib import Path
 
-from . import config, linker, sensitivity, sources, store, textproc
+from . import config, linker, sensitivity, sources, textproc
+from .repos import enrich_snapshot
+from .repos import notes as notes_repo
 from .notestation import DEFAULT_NOTEBOOK_NAME, ROOT_SUFFIX, Item, NoteStationFiles
 from .searchindex import INDEX_VERSION, IndexBuilder, publish
 from .users import OWNER
@@ -28,10 +29,10 @@ class Indexer:
         self.db_path = cfg.data_dir / "notes.db"
         self.index_dir = cfg.data_dir / "index"
         self._reset_if_outdated()
-        self.conn = store.connect(self.db_path)
-        store.set_meta(self.conn, "schema_version", store.SCHEMA_VERSION)
-        store.set_meta(self.conn, "index_version", INDEX_VERSION)
-        self.conn.commit()
+        self.notes = notes_repo.SqliteNotesIndex(self.db_path)  # notes.db: one transaction per sync
+        self.notes.set_meta("schema_version", notes_repo.SCHEMA_VERSION)
+        self.notes.set_meta("index_version", INDEX_VERSION)
+        self.notes.commit()
         self.index = IndexBuilder(self.index_dir)
         self.blobs = cfg.published_dir / "blobs"
         self._enrichment = None  # (snapshot id, annotations by kind, vectors)
@@ -46,13 +47,10 @@ class Indexer:
         if not self.db_path.exists():
             shutil.rmtree(self.index_dir, ignore_errors=True)
             return
-        conn = store.connect(self.db_path)
-        versions = (store.get_meta(conn, "schema_version"), store.get_meta(conn, "index_version"))
-        conn.close()
-        if versions != (store.SCHEMA_VERSION, INDEX_VERSION):
+        versions = notes_repo.stored_versions(self.db_path)
+        if versions != (notes_repo.SCHEMA_VERSION, INDEX_VERSION):
             log.info("stored data is from version %s, rebuilding from scratch", versions)
-            for suffix in ("", "-wal", "-shm"):
-                Path(f"{self.db_path}{suffix}").unlink(missing_ok=True)
+            notes_repo.remove(self.db_path)
             shutil.rmtree(self.index_dir, ignore_errors=True)
 
     def _names(self, user: int) -> frozenset[str]:
@@ -66,18 +64,18 @@ class Indexer:
         started = time.monotonic()
         ids = self.files.list_ids()
         current = {i: self.files.signature(i) for i in ids}
-        known = store.item_signatures(self.conn)
+        known = self.notes.item_signatures()
         changed = {i for i, sig in current.items() if known.get(i) != sig}
         removed = set(known) - set(current)
         first_publish = not (self.cfg.published_dir / "CURRENT").exists()
         # hub documents (ingested items, new notes) are tracked in the same items table with category "hub"
-        hub_known = {i for i, c in self.conn.execute("SELECT item_id, category FROM items") if c == "hub"}
+        hub_known = self.notes.item_ids("hub")
         changed -= hub_known
         removed -= hub_known
         hub_id = sources.snapshot_id(self.hub_dir)
-        hub_changed = hub_id != store.get_meta(self.conn, "hub_snapshot", "")
+        hub_changed = hub_id != self.notes.get_meta("hub_snapshot", "")
         enrich_id = self._enrichment_snapshot_id()
-        enrichment_changed = enrich_id != store.get_meta(self.conn, "enrich_snapshot")
+        enrichment_changed = enrich_id != self.notes.get_meta("enrich_snapshot")
         if not changed and not removed and not first_publish and not enrichment_changed and not hub_changed:
             return False
 
@@ -91,51 +89,48 @@ class Indexer:
                 name = it.title or (DEFAULT_NOTEBOOK_NAME if it.preset else "(untitled notebook)")
                 user = self.cfg.note_station_user(it.id)
                 if user is None:
-                    store.set_item(self.conn, it.id, "notebook", current[it.id], "no_user")
+                    self.notes.set_item(it.id, "notebook", current[it.id], "no_user")
                     continue
-                old = self.conn.execute("SELECT name FROM notebooks WHERE notebook_id = ?", (it.id,)).fetchone()
-                if not old or old[0] != name:
+                if self.notes.notebook_name(it.id) != name:
                     renamed.add(it.id)
-                self.conn.execute("INSERT INTO notebooks VALUES (?, ?, ?) ON CONFLICT (notebook_id) DO UPDATE SET "
-                                  "name = excluded.name, user_id = excluded.user_id", (it.id, user, name))
-                store.set_item(self.conn, it.id, "notebook", current[it.id], "notebook")
+                self.notes.save_notebook(it.id, user, name)
+                self.notes.set_item(it.id, "notebook", current[it.id], "notebook")
         if renamed:
-            q = f"SELECT doc_id FROM documents WHERE notebook_id IN ({','.join('?' * len(renamed))})"
-            for (doc_id,) in self.conn.execute(q, list(renamed)).fetchall():
+            for doc_id in self.notes.docs_in_notebooks(renamed):
                 if doc_id not in items and (it := self.files.load(doc_id)):
                     items[doc_id] = it
-        notebooks = dict(self.conn.execute("SELECT notebook_id, name FROM notebooks").fetchall())
+        notebooks = self.notes.notebook_names()
 
         touched = set()
         for it in items.values():
             if it.category == "notebook":
                 continue
-            touched |= store.attached_ids(self.conn, it.id)  # attached transcripts are re-created with the note
+            touched |= self.notes.attached_ids(it.id)  # attached transcripts are re-created with the note
             if self.cfg.note_station_user(it.id) is None:  # an account no user was given (NOTE_STATION_USERS)
-                store.delete_document(self.conn, it.id)
-                store.set_item(self.conn, it.id, it.category, current.get(it.id), "no_user")
+                self.notes.delete_document(it.id)
+                self.notes.set_item(it.id, it.category, current.get(it.id), "no_user")
             elif it.recycled:
-                store.delete_document(self.conn, it.id)
-                store.set_item(self.conn, it.id, it.category, current.get(it.id), "trashed")
+                self.notes.delete_document(it.id)
+                self.notes.set_item(it.id, it.category, current.get(it.id), "trashed")
             else:
                 self._put(it, notebooks)
-                store.set_item(self.conn, it.id, it.category, current.get(it.id), "indexed")
+                self.notes.set_item(it.id, it.category, current.get(it.id), "indexed")
             touched.add(it.id)
-            touched |= store.attached_ids(self.conn, it.id)
+            touched |= self.notes.attached_ids(it.id)
         for item_id in removed:
-            touched |= store.attached_ids(self.conn, item_id)
-            store.delete_item(self.conn, item_id)
+            touched |= self.notes.attached_ids(item_id)
+            self.notes.delete_item(item_id)
         if hub_changed:
             hub_touched, hub_removed = self._sync_hub(hub_id)
             touched |= hub_touched
             removed |= hub_removed
-            store.set_meta(self.conn, "hub_snapshot", hub_id)
+            self.notes.set_meta("hub_snapshot", hub_id)
 
         # enrichment first: names read from screenshots (OCR) count as mentions in the people pass
         touched |= self._merge_enrichment(enrich_id, None if enrichment_changed else touched - removed)
         touched |= self._update_people(touched)
         try:
-            changed_links = linker.link_all(self.conn, sources.load_overrides(self.hub_dir, hub_id), self.cfg.owner_names)
+            changed_links = linker.link_all(self.notes, sources.load_overrides(self.hub_dir, hub_id), self.cfg.owner_names)
             if changed_links:
                 log.info("transcript links changed for %d documents", len(changed_links))
         except Exception:
@@ -144,13 +139,13 @@ class Indexer:
             self._update_sensitive(touched - removed, enrich_id, hub_id)
         except Exception:
             log.exception("updating sensitive documents failed; keeping the previous ones")
-        store.set_meta(self.conn, "enrich_snapshot", enrich_id)
-        self.conn.commit()
+        self.notes.set_meta("enrich_snapshot", enrich_id)
+        self.notes.commit()
 
-        self.index.update(self.conn, touched - removed, removed)
+        self.index.update(self.notes, touched - removed, removed)
         self.index.collect_garbage()
         self._copy_blobs(touched - removed)
-        snap = publish(self.index_dir, self.conn, self.cfg.published_dir)
+        snap = publish(self.index_dir, self.notes, self.cfg.published_dir)
         log.info("synced %d changed and %d removed items in %.1fs, published snapshot %s",
                  len(changed), len(removed), time.monotonic() - started, snap)
         return True
@@ -162,10 +157,10 @@ class Indexer:
         except Exception:
             log.exception("could not read hub snapshot %s; keeping the hub documents already indexed", hub_id)
             return set(), set()
-        known = {r[0]: r[1] for r in self.conn.execute("SELECT item_id, signature FROM items WHERE category = 'hub'")}
+        known = self.notes.hub_signatures()
         touched, removed = set(), set(known) - set(docs)
         for doc_id in removed:
-            store.delete_item(self.conn, doc_id)
+            self.notes.delete_item(doc_id)
         for doc_id, row in docs.items():
             # an HTML item's text depends on the converter too: a new conversion indexes it again
             sig = row["signature"] + (f"|html{textproc.HTML_TEXT_VERSION}" if row["format"] == "html" else "")
@@ -175,8 +170,8 @@ class Indexer:
                 continue
             user = row["user_id"] if "user_id" in row.keys() else OWNER
             doc, rows = sources.document(row, self.cfg.tz, self._names(user))
-            store.put_document(self.conn, doc, rows)
-            store.set_item(self.conn, doc_id, "hub", sig, "indexed")
+            self.notes.put_document(doc, rows)
+            self.notes.set_item(doc_id, "hub", sig, "indexed")
             touched.add(doc_id)
         if touched or removed:
             log.info("hub snapshot %s: %d documents added or changed, %d removed", hub_id, len(touched), len(removed))
@@ -216,7 +211,7 @@ class Indexer:
             "modified": it.mtime, "meeting_date": mdate, "encrypted": int(it.encrypted), "text": full_text,
             "attachments": it.attachments, "todo": it.todo,
         }
-        store.put_document(self.conn, doc, rows)
+        self.notes.put_document(doc, rows)
         if not it.encrypted:
             self._put_attached_transcripts(it, notebook, mdate, user)
 
@@ -246,7 +241,7 @@ class Indexer:
             if not sources.looks_like_transcript(text):
                 continue
             noon = _dt.fromisoformat(mdate).replace(hour=12, tzinfo=self.cfg.tz).timestamp()
-            row = {"doc_id": f"{it.id}{store.ATTACHED}{att_id}", "user_id": user, "source": "notestation",
+            row = {"doc_id": f"{it.id}{notes_repo.ATTACHED}{att_id}", "user_id": user, "source": "notestation",
                    "kind": "transcript",
                    "title": re.sub(r"\.[A-Za-z0-9]+$", "", name).strip(), "body": text, "format": "vtt", "url": "",
                    "container": notebook or "Note Station", "people": "[]", "occurred": noon, "modified": it.mtime}
@@ -254,7 +249,7 @@ class Indexer:
             tdoc["meeting_date"] = mdate
             for r in trows:
                 r["meeting_date"] = mdate
-            store.put_document(self.conn, tdoc, trows)
+            self.notes.put_document(tdoc, trows)
 
     def _update_people(self, touched: set[str]) -> set[str]:
         """Pass 2: tag sections that mention known people, each person's from their own names only. Returns documents
@@ -262,46 +257,37 @@ class Indexer:
         changed_docs = set()
         # text read from images in the section (e.g. a chat screenshot) can name people too; generated text
         # (summaries, entities) is left out, since a model can get names wrong
-        ocr = {}
-        for sid, text in self.conn.execute("SELECT section_id, text FROM section_enrichment WHERE enricher = 'ocr'"):
-            ocr[sid] = ocr.get(sid, "") + "\n" + text
-        self.conn.execute("DELETE FROM people")
-        for (user,) in self.conn.execute("SELECT DISTINCT user_id FROM sections").fetchall():
+        ocr = self.notes.ocr_texts()
+        self.notes.replace_people(None, {})
+        for user in self.notes.section_users():
             changed_docs |= self._update_people_of(user, touched, ocr)
         return changed_docs
 
     def _update_people_of(self, user: int, touched: set[str], ocr: dict) -> set[str]:
         names = self._names(user)
         known = set()
-        for (signal,) in self.conn.execute("SELECT signal_people FROM sections WHERE user_id = ?", (user,)):
-            known.update(json.loads(signal))
+        for signal in self.notes.signal_people(user):
+            known.update(signal)
         known = textproc.without_owner(known, names)
         known_key = json.dumps(sorted(known))
         meta_key = "known_people" if user == OWNER else f"known_people:{user}"
-        everything = store.get_meta(self.conn, meta_key) != known_key
+        everything = self.notes.get_meta(meta_key) != known_key
         pattern = textproc.mention_pattern(known)
-        if everything:
-            rows = self.conn.execute("SELECT section_id, doc_id, heading, text, signal_people, people FROM sections "
-                                     "WHERE user_id = ?", (user,))
-        else:
-            marks = ",".join("?" * len(touched)) or "''"
-            rows = self.conn.execute(f"SELECT section_id, doc_id, heading, text, signal_people, people FROM sections "
-                                     f"WHERE user_id = ? AND doc_id IN ({marks})", [user, *touched])
+        rows = self.notes.sections_for_people(user, None if everything else touched)
         changed_docs = set()
-        for r in rows.fetchall():
+        for r in rows:
             people = set(json.loads(r["signal_people"]))
             people |= textproc.mentioned_people(f"{r['heading']}\n{r['text']}{ocr.get(r['section_id'], '')}", pattern)
             people = textproc.without_owner(people, names)
-            new = json.dumps(sorted(people))
-            if new != r["people"]:
-                self.conn.execute("UPDATE sections SET people = ? WHERE section_id = ?", (new, r["section_id"]))
+            if json.dumps(sorted(people)) != r["people"]:
+                self.notes.set_section_people(r["section_id"], sorted(people))
                 changed_docs.add(r["doc_id"])
-        store.set_meta(self.conn, meta_key, known_key)
+        self.notes.set_meta(meta_key, known_key)
         counts = {}
-        for (people,) in self.conn.execute("SELECT people FROM sections WHERE user_id = ?", (user,)):
-            for name in json.loads(people):
+        for people in self.notes.people_lists(user):
+            for name in people:
                 counts[name] = counts.get(name, 0) + 1
-        self.conn.executemany("INSERT INTO people VALUES (?, ?, ?)", [(user, n, c) for n, c in counts.items()])
+        self.notes.replace_people(user, counts)
         return changed_docs
 
     # ------------------------------------------------------------ enrichment
@@ -322,22 +308,14 @@ class Indexer:
         if enrich_id:
             path = self.cfg.enrich_dir / "snapshots" / enrich_id / "annotations.db"
             try:
-                src = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-                cols = {r[1] for r in src.execute("PRAGMA table_info(annotations)")}
-                made_by = "model_id, endpoint_id" if "endpoint_id" in cols else "NULL, NULL"  # older snapshots don't say
-                for enricher, key, text, data, mid, eid in src.execute(
-                        f"SELECT enricher, key, text, data, {made_by} FROM annotations"):
+                snap = enrich_snapshot.read(path)
+                for enricher, key, text, data, mid, eid in snap["annotations"]:
                     by_kind.setdefault(enricher, {})[key] = (text, json.loads(data or "{}"))
                     if mid is not None:
                         self._model_of[(enricher, key)] = (mid, eid)
-                if "endpoint_id" in cols:
-                    self._ai_models = src.execute("SELECT id, name FROM models").fetchall()
-                    self._ai_endpoints = src.execute("SELECT id, name, local FROM endpoints").fetchall()
-                vectors = src.execute("SELECT key, model, vector FROM vectors").fetchall()
-                row = src.execute("SELECT value FROM meta WHERE key = 'enabled'").fetchone()
-                self._enrich_enabled = set(json.loads(row[0])) if row else set()
-                src.close()
-            except sqlite3.Error:
+                self._ai_models, self._ai_endpoints = snap["models"], snap["endpoints"]
+                vectors, self._enrich_enabled = snap["vectors"], snap["enabled"]
+            except enrich_snapshot.SnapshotError:
                 log.exception("could not read enrichment snapshot %s", enrich_id)
         self._enrichment = (enrich_id, by_kind, vectors)
         return self._enrichment
@@ -345,22 +323,18 @@ class Indexer:
     def _merge_enrichment(self, enrich_id: str, doc_ids: set[str] | None) -> set[str]:
         """Copy enrichment results onto sections. doc_ids=None means all sections. Returns documents that changed."""
         _, by_kind, vectors = self._load_enrichment(enrich_id)
-        self.conn.executemany("INSERT OR REPLACE INTO ai_models VALUES (?, ?)", self._ai_models)
-        self.conn.executemany("INSERT OR REPLACE INTO ai_endpoints VALUES (?, ?, ?)", self._ai_endpoints)
+        self.notes.save_ai_models(self._ai_models, self._ai_endpoints)
         mid = lambda kind, key: self._model_of.get((kind, key), (None, None))
         if doc_ids is None:
-            rows = self.conn.execute("SELECT section_id, doc_id, text, enrichment_hash FROM sections").fetchall()
-            self.conn.execute("DELETE FROM vectors")
-            self.conn.executemany("INSERT INTO vectors VALUES (?, ?, ?)", vectors)
+            rows = self.notes.sections_for_enrichment()
+            self.notes.replace_vectors(vectors)
         elif doc_ids:
-            marks = ",".join("?" * len(doc_ids))
-            rows = self.conn.execute(f"SELECT section_id, doc_id, text, enrichment_hash FROM sections WHERE doc_id IN "
-                                     f"({marks})", list(doc_ids)).fetchall()
+            rows = self.notes.sections_for_enrichment(doc_ids)
         else:
             return set()
         attachments = {}
         links = {}
-        for sid, url in self.conn.execute("SELECT section_id, url FROM links"):
+        for sid, url in self.notes.section_links():
             links.setdefault(sid, []).append(url)
         changed_docs = set()
         for r in rows:
@@ -372,8 +346,7 @@ class Indexer:
             att_ids = re.findall(r"attachment_id=([\w\-]+)", r["text"])
             if att_ids:
                 if doc_id not in attachments:
-                    row = self.conn.execute("SELECT attachments FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-                    attachments[doc_id] = json.loads(row[0]) if row else {}
+                    attachments[doc_id] = self.notes.attachments(doc_id)
                 for att_id in att_ids:
                     att = attachments[doc_id].get(att_id) or {}
                     md5 = att.get("md5")
@@ -388,11 +361,7 @@ class Indexer:
                 parts.append(("next_steps", "Next steps", by_kind["next_steps"][doc_id][0], *mid("next_steps", doc_id)))
             digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16] if parts else ""
             if digest != r["enrichment_hash"]:
-                self.conn.execute("DELETE FROM section_enrichment WHERE section_id = ?", (sid,))
-                self.conn.executemany("INSERT INTO section_enrichment (section_id, seq, enricher, label, text, "
-                                      "model_id, endpoint_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                      [(sid, i, *part) for i, part in enumerate(parts)])
-                self.conn.execute("UPDATE sections SET enrichment_hash = ? WHERE section_id = ?", (digest, sid))
+                self.notes.set_section_enrichment(sid, parts, digest)
                 changed_docs.add(doc_id)
         docs = {r["doc_id"] for r in rows}
         changed_docs |= self._merge_next_steps(by_kind.get("next_steps", {}), docs)
@@ -405,18 +374,11 @@ class Indexer:
         those words' passages (when it read the current ones), "unchecked" until it has, and the user's own marks
         over both. The scan is redone for every document when the word list changes."""
         version = f"{sensitivity.WORDS_VERSION}.{sensitivity.CREDENTIALS_VERSION}"
-        if store.get_meta(self.conn, "sensitivity_words") != version:
-            self.conn.execute("DELETE FROM sensitivity_scan")
-            rows = self.conn.execute("SELECT doc_id, title, text, encrypted, category, notebook FROM documents")
-            store.set_meta(self.conn, "sensitivity_words", version)
-        elif touched:
-            marks = ",".join("?" * len(touched))
-            self.conn.execute(f"DELETE FROM sensitivity_scan WHERE doc_id IN ({marks})", list(touched))
-            rows = self.conn.execute(f"SELECT doc_id, title, text, encrypted, category, notebook FROM documents "
-                                     f"WHERE doc_id IN ({marks})",
-                                     list(touched))
+        if self.notes.get_meta("sensitivity_words") != version:
+            rows = self.notes.docs_for_scan()  # all, from scratch
+            self.notes.set_meta("sensitivity_words", version)
         else:
-            rows = []
+            rows = self.notes.docs_for_scan(touched)
         found = []
         for r in rows:
             if r["encrypted"]:
@@ -428,18 +390,16 @@ class Indexer:
             ex = "" if skip else sensitivity.excerpt(r["title"], r["text"])
             if ex:
                 found.append((r["doc_id"], sensitivity.fingerprint(r["title"], ex)))
-        self.conn.executemany("INSERT OR REPLACE INTO sensitivity_scan VALUES (?, ?)", found)
+        self.notes.save_scan(found)
 
         _, by_kind, _ = self._load_enrichment(enrich_id)
         # None: the check is turned off, and only the user's marks count
         checked = by_kind.get("sensitivity", {}) if "sensitivity" in self._enrich_enabled else None
-        owners = dict(self.conn.execute("SELECT doc_id, user_id FROM documents"))
+        owners = self.notes.doc_owners()
         out = {doc_id: ("sensitive", sensitivity.CREDENTIALS, "a token, key or password", "pattern")
-               for (doc_id,) in self.conn.execute("SELECT doc_id FROM sensitivity_scan WHERE fp = ?",
-                                                  (sensitivity.CREDENTIALS,))}
+               for doc_id, _fp in self.notes.scanned(sensitivity.CREDENTIALS, same=True)}
         if checked is not None:
-            for doc_id, fp in self.conn.execute("SELECT doc_id, fp FROM sensitivity_scan WHERE fp != ?",
-                                                (sensitivity.CREDENTIALS,)):
+            for doc_id, fp in self.notes.scanned(sensitivity.CREDENTIALS, same=False):
                 text, data = checked.get(doc_id, ("", {}))
                 if text and data.get("fp") == fp:
                     if text == "sensitive":
@@ -450,35 +410,29 @@ class Indexer:
             if owners.get(doc_id) != user or mark not in ("sensitive", "clear"):
                 continue  # gone, or not theirs
             out[doc_id] = ("sensitive", "marked", "", "you") if mark == "sensitive" else ("clear", "", "", "you")
-        self.conn.execute("DELETE FROM sensitive")
-        self.conn.executemany("INSERT INTO sensitive VALUES (?, ?, ?, ?, ?, ?)",
-                              [(d, owners[d], *v) for d, v in out.items() if d in owners])
+        self.notes.replace_sensitive([(d, owners[d], *v) for d, v in out.items() if d in owners])
 
     def _first_section(self, doc_id: str) -> str | None:
-        row = self.conn.execute("SELECT section_id FROM sections WHERE doc_id = ? ORDER BY seq LIMIT 1",
-                                (doc_id,)).fetchone()
-        return row[0] if row else None
+        return self.notes.first_section(doc_id)
 
     def _merge_next_steps(self, found: dict, doc_ids: set[str]) -> set[str]:
         """Next steps extracted from meetings -> action_items rows, each tied to the transcript part its quote is in."""
         changed = set()
         for doc_id in doc_ids:
             steps = (found.get(doc_id) or ("", {}))[1].get("steps", [])
-            old = [tuple(r) for r in self.conn.execute(
-                "SELECT text, owner, due, quote FROM action_items WHERE doc_id = ? ORDER BY seq", (doc_id,))]
+            old = self.notes.action_items(doc_id)
             new = [(s["text"], s.get("owner"), s.get("due"), s.get("quote", "")) for s in steps]
             if old == new:
                 continue
-            self.conn.execute("DELETE FROM action_items WHERE doc_id = ?", (doc_id,))
+            rows = []
             if steps:
-                sections = self.conn.execute("SELECT section_id, text FROM sections WHERE doc_id = ? ORDER BY seq",
-                                             (doc_id,)).fetchall()
+                sections = self.notes.section_texts(doc_id)
                 for seq, st in enumerate(steps):
                     quote = " ".join((st.get("quote") or "").lower().split())[:80]
                     sid = next((r[0] for r in sections if quote and quote in " ".join(r[1].lower().split())),
                                sections[0][0] if sections else None)
-                    self.conn.execute("INSERT INTO action_items VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                      (doc_id, seq, st["text"], st.get("owner"), st.get("due"), st.get("quote", ""), sid))
+                    rows.append((seq, st["text"], st.get("owner"), st.get("due"), st.get("quote", ""), sid))
+            self.notes.replace_action_items(doc_id, rows)
             changed.add(doc_id)
         return changed
 
@@ -487,10 +441,9 @@ class Indexer:
         self.blobs.mkdir(parents=True, exist_ok=True)
         os.chmod(self.blobs, 0o755)
         for doc_id in doc_ids:
-            row = self.conn.execute("SELECT attachments FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
-            if not row:
+            if not self.notes.has_document(doc_id):
                 continue
-            for att in json.loads(row[0]).values():
+            for att in self.notes.attachments(doc_id).values():
                 if att.get("type") != "image":
                     continue
                 for name in (att.get("md5"), att.get("thumb")):

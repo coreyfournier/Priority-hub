@@ -23,38 +23,6 @@ EXPIRY_DAYS = (0, 30, 90, 365)        # 0: never
 TOUCH_EVERY = 60                      # seconds between "last used" writes per token
 PREFIX = "ph_"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS api_tokens (
-    id          TEXT PRIMARY KEY,          -- tk_ + 12 hex: shown in the change log, never secret
-    user_id     INTEGER NOT NULL,
-    name        TEXT NOT NULL,
-    permissions TEXT NOT NULL,             -- comma separated, from PERMISSIONS
-    hash        TEXT NOT NULL UNIQUE,      -- sha256 of the token
-    source      TEXT NOT NULL DEFAULT 'created',   -- created, or env:<NAME> for one moved in from .env
-    created     REAL NOT NULL,
-    expires     REAL,
-    last_used   REAL,
-    revoked     REAL
-);
-CREATE INDEX IF NOT EXISTS api_tokens_user ON api_tokens (user_id, created);
-CREATE TABLE IF NOT EXISTS changes (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    at       REAL NOT NULL,
-    user_id  INTEGER NOT NULL,
-    token_id TEXT NOT NULL DEFAULT '',     -- the token that made the change, '' when none (the web UI)
-    via      TEXT NOT NULL,                -- web, mcp, ingest, service
-    action   TEXT NOT NULL,                -- note.create, note.append, items.upsert, token.revoke, ...
-    target   TEXT NOT NULL DEFAULT '',     -- the record: a note id, a connector, a token id
-    detail   TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS changes_token ON changes (token_id, at);
-CREATE INDEX IF NOT EXISTS changes_user ON changes (user_id, at);
-CREATE TRIGGER IF NOT EXISTS changes_no_update BEFORE UPDATE ON changes
-    BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS changes_no_delete BEFORE DELETE ON changes
-    BEGIN SELECT RAISE(ABORT, 'the change log is append-only'); END;
-"""
-
 
 def digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -76,9 +44,7 @@ def clean_permissions(value) -> list[str]:
 
 class Tokens:
     def __init__(self, db):
-        self.db = db                    # HubDB: its connection and lock
-        db.conn.executescript(SCHEMA)
-        db.conn.commit()
+        self.repo = db.repo("tokens")   # HubDB's TokenRepository (hub/repos/tokens.py)
         self._touched: dict[str, float] = {}
         self._touch_lock = threading.Lock()
 
@@ -107,11 +73,8 @@ class Tokens:
         token = PREFIX + secrets.token_urlsafe(32)
         tid = "tk_" + secrets.token_hex(6)
         now = time.time()
-        with self.db.lock:
-            self.db.conn.execute("INSERT INTO api_tokens (id, user_id, name, permissions, hash, source, created, expires) "
-                                 "VALUES (?, ?, ?, ?, ?, 'created', ?, ?)",
-                                 (tid, user, name, ",".join(perms), digest(token), now, now + days * 86400 if days else None))
-            self.db.conn.commit()
+        self.repo.add({"id": tid, "user_id": user, "name": name, "permissions": ",".join(perms), "hash": digest(token),
+                       "source": "created", "created": now, "expires": now + days * 86400 if days else None})
         return self.get(user, tid), token
 
     def import_hash(self, user: int, name: str, token_hash: str, permissions, source: str) -> dict:
@@ -120,46 +83,33 @@ class Tokens:
         if len(token_hash or "") != 64 or any(c not in "0123456789abcdef" for c in token_hash):
             raise ValueError("hash must be a sha256 in hex")
         perms = clean_permissions(permissions)
-        with self.db.lock:
-            row = self.db.conn.execute("SELECT * FROM api_tokens WHERE hash = ?", (token_hash,)).fetchone()
-            if row:
-                return self._public(row)
-            tid = "tk_" + secrets.token_hex(6)
-            self.db.conn.execute("INSERT INTO api_tokens (id, user_id, name, permissions, hash, source, created) "
-                                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                 (tid, user, str(name)[:60], ",".join(perms), token_hash, str(source)[:40], time.time()))
-            self.db.conn.commit()
-            return self._public(self.db.conn.execute("SELECT * FROM api_tokens WHERE id = ?", (tid,)).fetchone())
+        row = self.repo.by_hash(token_hash)
+        if row:
+            return self._public(row)
+        tid = "tk_" + secrets.token_hex(6)
+        self.repo.add({"id": tid, "user_id": user, "name": str(name)[:60], "permissions": ",".join(perms),
+                       "hash": token_hash, "source": str(source)[:40], "created": time.time(), "expires": None})
+        return self._public(self.repo.by_id(tid))
 
     def get(self, user: int, token_id: str) -> dict | None:
-        with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM api_tokens WHERE id = ? AND user_id = ?", (token_id, user)).fetchone()
+        r = self.repo.by_id(token_id, user)
         return self._public(r) if r else None
 
     def list(self, user: int) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM api_tokens WHERE user_id = ? ORDER BY revoked IS NOT NULL, "
-                                        "created DESC", (user,)).fetchall()
-        return [self._public(r) for r in rows]
+        return [self._public(r) for r in self.repo.for_user(user)]
 
     def names(self) -> dict[str, str]:
         """Every token's name by id (for showing who made a change)."""
-        with self.db.lock:
-            return dict(self.db.conn.execute("SELECT id, name FROM api_tokens").fetchall())
+        return self.repo.names()
 
     def revoke(self, user: int, token_id: str) -> dict | None:
-        with self.db.lock:
-            n = self.db.conn.execute("UPDATE api_tokens SET revoked = ? WHERE id = ? AND user_id = ? AND revoked IS NULL",
-                                     (time.time(), token_id, user)).rowcount
-            self.db.conn.commit()
-        return self.get(user, token_id) if n else None
+        return self.get(user, token_id) if self.repo.revoke(user, token_id, time.time()) else None
 
     def check(self, token: str) -> dict | None:
         """The token's person, id and permissions when it is good (not revoked, not expired), else None."""
         if not token or len(token) > 200:
             return None
-        with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM api_tokens WHERE hash = ?", (digest(token),)).fetchone()
+        r = self.repo.by_hash(digest(token))
         if r is None or r["revoked"] or (r["expires"] and r["expires"] <= time.time()):
             return None
         self._touch(r["id"])
@@ -172,29 +122,13 @@ class Tokens:
             if now - self._touched.get(token_id, 0) < TOUCH_EVERY:
                 return
             self._touched[token_id] = now
-        with self.db.lock:
-            self.db.conn.execute("UPDATE api_tokens SET last_used = ? WHERE id = ?", (now, token_id))
-            self.db.conn.commit()
+        self.repo.touch(token_id, now)
 
     # ------------------------------------------------------------ change log
 
     def log(self, user: int, token_id: str, via: str, action: str, target: str = "", detail: str = "") -> None:
-        with self.db.lock:
-            self.db.conn.execute("INSERT INTO changes (at, user_id, token_id, via, action, target, detail) "
-                                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                 (time.time(), user, token_id or "", via or "service", action, str(target)[:300],
-                                  str(detail)[:500]))
-            self.db.conn.commit()
+        self.repo.log_change({"at": time.time(), "user_id": user, "token_id": token_id or "", "via": via or "service",
+                              "action": action, "target": str(target)[:300], "detail": str(detail)[:500]})
 
     def changes(self, user: int, token_id: str | None = None, limit: int = 100, before: float | None = None) -> list[dict]:
-        q, args = "SELECT * FROM changes WHERE user_id = ?", [user]
-        if token_id is not None:
-            q += " AND token_id = ?"
-            args.append(token_id)
-        if before:
-            q += " AND at < ?"
-            args.append(before)
-        q += " ORDER BY at DESC, id DESC LIMIT ?"
-        args.append(max(1, min(int(limit), 500)))
-        with self.db.lock:
-            return [dict(r) for r in self.db.conn.execute(q, args).fetchall()]
+        return self.repo.changes(user, token_id, before, max(1, min(int(limit), 500)))
