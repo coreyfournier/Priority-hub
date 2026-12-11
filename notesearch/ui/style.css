@@ -340,7 +340,15 @@ details.repo summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 4px
 /* ---- reviews */
 .page-h { font-size: 20px; margin: 4px 0 4px; }
 .review-start { display: flex; flex-direction: column; gap: 8px; }
-.review-start textarea, .finding textarea, .rule textarea, .review-summary + textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font: inherit; }
+.model-choices { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 10px; }
+.model-choice { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.model-choice:has(input:checked) { border-color: var(--accent); }
+.start-rules { margin: 4px 0 10px; padding-left: 1.4em; }
+.start-rules .pre, .muted.pre { white-space: pre-wrap; }
+.files-table td { padding: 2px 6px; }
+.files-table .add { color: var(--ok, #2a7d3b); }
+.files-table .del { color: var(--warn); }
+.review-start textarea, .start-focus, .finding textarea, .rule textarea, .review-summary + textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font: inherit; }
 .list-inner > textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font: inherit; }
 .review-summary { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin: 10px 0; }
 .finding { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 6px; }

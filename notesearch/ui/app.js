@@ -674,7 +674,7 @@ async function amAdmin() { return !!((await me()).user || {}).admin; }
 // Settings shared by everyone who uses Priority Hub (which models and endpoints run, how the hub is reached): only an
 // admin changes them. Everything else in Settings is each person's own. Keep in step with SYSTEM_SETTINGS in hub/store.py.
 const SHARED_SETTINGS = new Set(["review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps",
-                                 "watch_minutes", "agent_hub_url"]);
+                                 "watch_minutes", "agent_hub_url", "coding_endpoint", "coding_model"]);
 const SHARED_HINT = "Shared by everyone who uses Priority Hub; only an admin can change it.";
 function sharedTag() { return h("span", { class: "shared-tag", title: SHARED_HINT }, "Shared"); }
 // a label for a shared setting: its text, the tag, and its input (read-only for someone who isn't an admin)
@@ -1490,9 +1490,13 @@ async function hubAiCard(endpoints, cloudList) {
   try { s = (await api(`${HUB}/admin`)).settings; } catch (err) { return card("AI in Focus, Ask and reviews", "", h("div", { class: "error" }, err.message)); }
   const note = h("span", { class: "save-note" });
   const listId = "hub-model-list";
-  const models = h("datalist", { id: listId }, [...new Set([...cloudList, s.planner_model, s.review_model, s.ask_model].filter(Boolean))].map(m => h("option", { value: m })));
+  const models = h("datalist", { id: listId }, [...new Set([...cloudList, s.planner_model, s.review_model, s.ask_model, s.coding_model].filter(Boolean))].map(m => h("option", { value: m })));
   const modelInput = v => h("input", { value: v, size: 22, list: listId });
   const planner = modelInput(s.planner_model), review = modelInput(s.review_model), ask = modelInput(s.ask_model);
+  const coding = h("input", { value: s.coding_model || "", size: 22, list: listId, placeholder: "none" });
+  const codingEndpoint = h("select", { title: "The endpoint the coding model runs on" },
+    h("option", { value: "", selected: !s.coding_endpoint }, "same endpoint as the rest"),
+    [...new Set([s.coding_endpoint, ...endpoints.map(e => e.name)].filter(Boolean))].map(n => h("option", { value: n, selected: n === s.coding_endpoint }, n)));
   const steps = h("input", { type: "number", min: 1, max: 20, value: s.ask_max_steps, style: "width:4em" });
   const assess = h("input", { type: "checkbox", checked: !!s.priority_ai });
   const summ = h("input", { type: "checkbox", checked: s.priority_summary !== false });
@@ -1517,13 +1521,16 @@ async function hubAiCard(endpoints, cloudList) {
         row("Ask", "The agent that searches your notes, chats and code to answer a question.", h("span", null, ask, h("label", { class: "inline muted small" }, " steps ", steps)), null, "several calls per question"),
         row("Ask: web search", "Lets Ask search the public web (Google Search through Gemini) for what isn't in your data, such as a vendor's features, and cite the pages. Ask is told to keep names and internal details out of the searches. Your own setting.",
           h("span", { class: "muted small" }, "Ask's model"), web, "$0.014 per search, plus the model"),
-        row("PR reviews", "The review itself, checking each finding, and judging replies to your comments.", review, null, "the largest calls; per review")),
+        row("PR reviews", "The review itself, checking each finding, and judging replies to your comments.", review, null, "the largest calls; per review"),
+        row("PR reviews: coding model (optional)", "Offered on a review's start page instead of the review model, for example a model made for code on its own endpoint. A review started on it keeps using it for checking findings and replies. Empty: not offered.",
+          h("span", null, coding, " ", codingEndpoint), null, "per review, at that model's price")),
     ),
     h("div", { class: "row" }, h("label", null, "Endpoint for all of these", endpoint),
       h("button", { class: "btn primary small", onclick: async () => {
         try {
           await send("PATCH", `${HUB}/admin/settings`, { planner_model: planner.value.trim(), review_model: review.value.trim(), ask_model: ask.value.trim(),
-            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, ask_web_search: web.checked, review_endpoint: endpoint.value });
+            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, ask_web_search: web.checked, review_endpoint: endpoint.value,
+            coding_model: coding.value.trim(), coding_endpoint: codingEndpoint.value });
           flash(note, "Saved"); lastListKey = null;
         } catch (err) { flash(note, err.message, false); }
       } }, "Save"), note));
@@ -2847,6 +2854,7 @@ async function viewReviews(params) {
   const root = h("div", { class: "list-inner" });
   mount(root);
   if (id) return showReview(root, id);
+  if (params.get("start")) return reviewStart(root, params.get("start"), params.get("focus") || "");
   const section = params.get("section") || "new";
   loading(root);
   const url = h("input", { type: "url", placeholder: "Pull request link (GitHub or Azure DevOps), or owner/repo#12", required: true });
@@ -2865,13 +2873,10 @@ async function viewReviews(params) {
   if (section === "settings") return root.replaceChildren(nav, reviewSettings(data.settings),
     h("p", { class: "muted small" }, h("a", { href: `${API}${HUB}/reviews/export`, download: "pr-reviews.jsonl" }, "Download review history for training (JSON lines)"),
       " · one record per finding: the PR, rules and context used, the model's suggestion, what you posted or changed, your rating, and the replies."));
-  const pick = sourcePicker(data.settings.review_sources || {});
-  const form = h("form", { class: "review-start", onsubmit: async e => {
+  const form = h("form", { class: "review-start", onsubmit: e => {
     e.preventDefault();
-    try { const r = await send("POST", `${HUB}/reviews`, { pr_url: url.value.trim(), focus: focus.value.trim(), sources: pick.value() }); go("reviews", { id: r.id }); }
-    catch (err) { flash(note, err.message, false); }
-  } }, h("div", { class: "searchbar" }, url, h("button", { class: "btn primary", type: "submit" }, "Review")), focus,
-    h("details", { class: "sources-pick" }, h("summary", { class: "muted small" }, "What to search for context: ", pick.summary), pick.el), note);
+    go("reviews", { start: url.value.trim(), ...(focus.value.trim() ? { focus: focus.value.trim() } : {}) });
+  } }, h("div", { class: "searchbar" }, url, h("button", { class: "btn primary", type: "submit" }, "Review")), focus, note);
   const recent = data.reviews.slice(0, 3);
   root.replaceChildren(nav,
     h("h2", { class: "page-h" }, "Review a pull request"),
@@ -2983,11 +2988,7 @@ function drawRequests(box, d, load) {
           x.tagged ? h("span", { class: "badge meaning", title: `In "${x.tagged.chat}" at ${x.tagged.when}` }, `tagged by ${x.tagged.by}`) : null,
           h("span", { class: "grow" }),
           x.review_id ? h("button", { class: "btn small", onclick: () => go("reviews", { id: x.review_id }) }, "Open my Priority Hub review")
-            : h("button", { class: "btn small primary", onclick: async e => {
-                e.target.disabled = true;
-                try { const r = await send("POST", `${HUB}/reviews`, { pr_url: x.url, focus: "" }); go("reviews", { id: r.id }); }
-                catch (err) { e.target.disabled = false; alert(err.message); }
-              } }, "Review with Priority Hub")));
+            : h("button", { class: "btn small primary", onclick: () => go("reviews", { start: x.url }) }, "Review with Priority Hub")));
     })) : h("p", { class: "muted" }, "Nothing is waiting on your review."),
     h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. Checked live; refreshed at most once a minute."));
 }
@@ -3110,6 +3111,81 @@ function reviewSettings(s) {
       } }, "Save"), note))];
 }
 
+// A review's start page: what the PR changes (its facts and a short summary), what the review will use (your rules,
+// the repository's instructions, the context to search, your focus), and which model runs it. Nothing runs until Start.
+async function reviewStart(root, prUrl, focusText) {
+  const back = h("button", { class: "btn small", onclick: () => go("reviews", {}) }, "‹ Reviews");
+  root.replaceChildren(back, h("div", { class: "loading" }, "Reading the pull request…"));
+  let p;
+  try { p = await api(`${HUB}/reviews/prepare`, { pr_url: prUrl }); } catch (err) { return root.replaceChildren(back, h("div", { class: "error" }, err.message)); }
+  if (route().params.get("start") !== prUrl) return;  // moved on while it loaded
+  const pr = p.pr;
+  const head = h("header", { class: "note-head" }, back,
+    h("h1", null, pr.title || prUrl),
+    h("div", { class: "note-meta" }, h("span", { class: "badge meaning" }, pr.repo_label),
+      pr.author ? h("span", null, `by ${pr.author}`) : null,
+      pr.source_branch ? h("span", null, `${pr.source_branch} → ${pr.target_branch}`) : null,
+      h("span", null, `${plural(pr.file_count, "file")} · +${pr.additions} −${pr.deletions}`),
+      pr.comments ? h("span", null, plural(pr.comments, "comment thread")) : null,
+      pr.state && pr.state !== "open" && pr.state !== "active" ? h("span", { class: "badge warn" }, pr.state) : null,
+      h("a", { href: pr.url || prUrl, target: "_blank", rel: "noopener noreferrer" }, "Open PR ↗")));
+
+  // 1. summary
+  const summaryBody = h("div", { class: "loading" }, `Summarizing with ${p.planner_model || "the quick model"}…`);
+  const settle = () => summaryBody.classList.remove("loading");
+  send("POST", `${HUB}/reviews/summary`, { pr_url: prUrl }).then(s => { settle(); summaryBody.replaceChildren(
+    s.summary ? h("p", null, ...inline(s.summary)) : h("p", { class: "muted" }, "The model gave no summary."),
+    s.areas.length ? h("div", null, h("div", { class: "panel-title" }, "Worth a close look"), h("ul", null, s.areas.map(a => h("li", null, ...inline(a))))) : null,
+    h("div", { class: "muted small" }, `Summary by ${s.model} (quick model, metered).`)); })
+    .catch(err => { settle(); summaryBody.replaceChildren(h("div", { class: "muted small" }, `No summary: ${err.message}`)); });
+  const summary = card("Summary", "",
+    summaryBody,
+    pr.description ? h("details", { class: "enrich" }, h("summary", null, "The author's description"), h("div", { class: "enrich-text md-preview" }, ...renderMarkdown(pr.description))) : h("p", { class: "muted small" }, "The PR has no description."),
+    h("details", { class: "enrich" }, h("summary", null, `Changed files (${pr.file_count})`),
+      h("table", { class: "grid files-table" }, h("tbody", null, pr.files.map(f => h("tr", null,
+        h("td", { class: "muted small" }, f.status), h("td", null, h("code", null, f.path)),
+        h("td", { class: "c small" }, h("span", { class: "add" }, `+${f.additions}`), " ", h("span", { class: "del" }, `−${f.deletions}`)))))),
+      pr.file_count > pr.files.length ? h("div", { class: "muted small" }, `…and ${pr.file_count - pr.files.length} more`) : null),
+    p.too_big ? h("div", { class: "alert" }, `This PR changes ${pr.file_count} files; the review reads the first ${p.max_files}.`) : null,
+    p.earlier_review ? h("div", { class: "alert" }, "You reviewed this PR before. ",
+      h("a", { href: `#/reviews?id=${encodeURIComponent(p.earlier_review)}` }, "Open that review"), " or start a new one below.") : null);
+
+  // 2. rules and details
+  const focus = h("textarea", { rows: 2, placeholder: "Optional: what to focus on, e.g. \"check the retry logic against what we agreed in the design review\"" });
+  focus.classList.add("start-focus");
+  focus.value = focusText;
+  const pick = sourcePicker(p.sources || {});
+  const details = card("Rules and details", "What the review applies and looks up. Change your rules under Reviews › Rules.",
+    h("div", { class: "panel-title" }, `Your rules for ${pr.repo_label} (${p.rules.length})`),
+    p.rules.length ? h("ol", { class: "start-rules" }, p.rules.map(r => h("li", null,
+      h("details", null, h("summary", null, h("b", null, r.name), " ", h("span", { class: "badge" }, r.scope === "all" ? "all repositories" : r.scope)),
+        h("div", { class: "muted small pre" }, r.text))))) : h("p", { class: "muted small" }, "No rules apply to this repository: the review uses general good practice."),
+    h("div", { class: "panel-title" }, "The repository's own instructions"),
+    p.conventions.length ? h("div", { class: "row" }, p.conventions.map(c => h("code", null, c))) : h("p", { class: "muted small" }, "None found (CLAUDE.md, AGENTS.md and the like)."),
+    h("div", { class: "panel-title" }, "Context to search"), pick.el,
+    h("div", { class: "panel-title" }, "Focus"), focus);
+
+  // 3. model
+  let chosen = (p.models.find(m => m.default) || p.models[0]).key;
+  const choices = h("div", { class: "model-choices" }, p.models.map(m => h("label", { class: "model-choice" },
+    h("input", { type: "radio", name: "review-model", value: m.key, checked: m.key === chosen, onchange: () => { chosen = m.key; } }),
+    h("span", null, h("b", null, m.label), " ", h("code", null, m.model), h("span", { class: "muted small" }, ` on ${m.endpoint}`)))));
+  const note = h("span", { class: "save-note" });
+  const startBtn = h("button", { class: "btn primary", onclick: async () => {
+    startBtn.disabled = true;
+    try {
+      const r = await send("POST", `${HUB}/reviews`, { pr_url: prUrl, focus: focus.value.trim(), sources: pick.value(), model: chosen });
+      go("reviews", { id: r.id });
+    } catch (err) { startBtn.disabled = false; flash(note, err.message, false); }
+  } }, "Start the review");
+  const modelCard = card("Model", "The model that writes the review, checks each finding and helps with replies. Planning the searches uses the quick model.",
+    choices,
+    p.models.some(m => m.key === "coding") ? null : h("p", { class: "muted small" }, "No coding model is set. An admin can add one in ",
+      h("a", { href: "#/admin?section=ai" }, "Settings › AI models"), "."),
+    h("div", { class: "row" }, startBtn, note));
+  root.replaceChildren(head, summary, details, modelCard);
+}
+
 async function showReview(root, id) {
   let r;
   try { r = await api(`${HUB}/reviews/${id}`); } catch (err) { return failed(root, err); }
@@ -3120,6 +3196,8 @@ async function showReview(root, id) {
     h("div", { class: "note-meta" }, pr.repo_label ? h("span", { class: "badge meaning" }, pr.repo_label) : null,
       pr.author ? h("span", null, `by ${pr.author}`) : null, pr.source_branch ? h("span", null, `${pr.source_branch} → ${pr.target_branch}`) : null,
       pr.files ? h("span", null, `${pr.files.length} files`) : null,
+      r.models && r.models.review ? h("span", { class: "muted small", title: `On ${r.models.endpoint || "the review endpoint"}` },
+        `${r.models.choice === "coding" ? "coding model" : "model"}: ${r.models.review}`) : null,
       h("a", { href: pr.url || r.pr_url, target: "_blank", rel: "noopener noreferrer" }, "Open PR ↗"),
       r.status !== "running" ? h("button", { class: "btn small", onclick: () => removeReview(r) }, "Remove") : null));
   if (r.status === "running") {

@@ -226,6 +226,9 @@ class SqliteHub:
             if key in ("review_endpoint", "review_model", "planner_model", "ask_model") and (
                     not isinstance(value, str) or not re.fullmatch(r"[\w.\-:/]{1,100}", value)):
                 raise ValueError(f"{key} must be a model or endpoint name")
+            if key in ("coding_endpoint", "coding_model") and (
+                    not isinstance(value, str) or not re.fullmatch(r"[\w.\-:/]{0,100}", value)):
+                raise ValueError(f"{key} must be a model or endpoint name, or empty")
             if key in ("priority_days", "priority_request_days") and (
                     not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 365):
                 raise ValueError(f"{key} must be 1-365")

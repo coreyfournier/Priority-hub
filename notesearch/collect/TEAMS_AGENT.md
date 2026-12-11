@@ -36,7 +36,7 @@ skip the checks.
 
 Setup
 - State file: %USERPROFILE%\.notesearch\teams-agent\state.json, shaped
-  {"last_check": "<ISO time>", "done": {"<id>": "<ISO time>"}}. If it is missing, create it with last_check = 3 days
+  {"last_check": "<ISO time>", "done": {"<id>": "<ISO time>"}, "files": {"<contentUrl>": "<lastModified>"}}. If it is missing, create it with last_check = 3 days
   ago and an empty done map.
 - Outbox folder: %USERPROFILE%\.notesearch\teams-agent\outbox (create it if missing).
 - Hub: {HUB_URL}/ingest/v1/items, with the header "Authorization: Bearer <token>", where the token
@@ -103,6 +103,41 @@ Part A2: Teams channels (one item per channel per day)
                    "via": "claude-m365-connector", "complete": true}
     If the connector can't read channels, skip Part A2 and say so in your report.
 
+Part A3: files shared in chats and channels (one item per file)
+3c. In the messages you read for Parts A and A2, look at each attachment with "contentType": "reference" whose name
+    ends in .pdf, .docx, .doc, .xlsx, .xls, .pptx, .ppt, .txt, .csv, .md or .json (any letter case). Skip one whose
+    "contentUrl" is already in the state file's "files" map with the same
+    lastModified time you find below. Also skip any larger than 20 MB, if the search result gives a size.
+    If the state file has no "files" map yet (the first run with this part), also look back 14 days: search my chats
+    and channels for messages with file attachments since then, and handle those files the same way. Then add an
+    empty "files" map, so this look-back happens only once.
+3d. Its contentUrl is a https:// web address, which read_resource does not accept. Find the file instead: run
+    sharepoint_search with the attachment's exact name, and take the result whose web URL equals the contentUrl once
+    both are URL-decoded (%20 and a space are the same). Never take a result whose web URL differs: a file of the
+    same name in another place is a different file. Open that result's file:/// URI with read_resource. If no result
+    matches, or the file can't be read, leave it out of the "files" map (it is tried again next run) and count it in
+    your report.
+3e. Write one JSON file to the outbox per file:
+   {"connector": "teams-agent", "items": [{
+      "id": "file|<the URL-decoded contentUrl>",
+      "kind": "document",
+      "format": "text",
+      "title": "<file name>",
+      "body": "<the file's text exactly as read_resource returned it: every page, never summarized, shortened or
+               reworded>",
+      "url": "<the contentUrl>",
+      "container": "<the chat's topic or 'Chat with <names>', or the channel name>",
+      "people": ["<the name of who shared it>"],
+      "occurred": "<the time of the message that shared it, ISO 8601 with time zone>",
+      "modified": "<the file's lastModified time from the search result, or the message time>",
+      "metadata": {"chat_id": "<chat id>" (or "channel_id": "<channel id>" for a channel), "message_id": "<id>",
+                   "shared_by": "<name>", "file_url": "<the contentUrl>", "via": "claude-m365-connector",
+                   "complete": true}
+   }]}
+   If you could not get all of its text, still send what you have, with "complete": false and "problem": "<what
+   happened>" in metadata. Once the hub accepts it, add its contentUrl to "files" with its lastModified time. The
+   same file shared again (same contentUrl) replaces the earlier copy in the hub, so it is never duplicated.
+
 Part B: meeting transcripts
 4. Find Teams meetings I attended that ended since last_check minus 2 days (transcripts are often ready a while after a
    meeting ends) and have a transcript. Skip any whose id is already in "done".
@@ -158,14 +193,16 @@ Sending
 7. Send each outbox file with PowerShell:
    Invoke-RestMethod -Method Post -Uri {HUB_URL}/ingest/v1/items -ContentType "application/json; charset=utf-8" -Headers @{Authorization = "Bearer " + (Get-Content "$env:USERPROFILE\.notesearch\token" -Raw).Trim()} -InFile <file>
    A good reply looks like {"added": 1, "updated": 0, ..., "rejected": []}. If it succeeded with nothing rejected,
-   delete the file, and for a transcript add its id to "done" with the current time. If the item was rejected or the
+   delete the file; for a transcript add its id to "done" with the current time, and for a shared file add its
+   contentUrl to "files" (step 3e). If the item was rejected or the
    hub could not be reached, leave the file in the outbox and keep going. When the hub answers with an error, its reply
    body is JSON with an "error" message that says what is wrong (for example, that the teams-agent connector doesn't
    exist yet): read it (in PowerShell, catch the error and read $_.ErrorDetails.Message) and quote it in your report.
 8. Set last_check to the time this run started (only if you got the chat list from Microsoft 365) and save the state
    file.
-9. Finish with one short line: how many chats, channels, transcripts and calendar events you checked, how many items you sent,
-   and any that failed and why. Do not show message, transcript or event text in that report.
+9. Finish with one short line: how many chats, channels, transcripts, shared files and calendar events you checked,
+   how many items you sent, and any that failed and why. Do not show message, transcript, file or event text in that
+   report.
 
 Only read from Microsoft 365. Never send, change, react to or delete anything in Teams or elsewhere in Microsoft 365,
 and never send its content anywhere except the hub address above.
@@ -178,6 +215,9 @@ and never send its content anywhere except the hub address above.
 - Search for a phrase from today's chat: it should come back as a "Teams chat" result for today's date.
 - Open a long meeting transcript in the reader and compare its end with the one in Teams. If the agent marked one
   `"complete": false`, its metadata says what went wrong.
+- Files shared in chats come in as "Document" results, labelled with the chat's name; **Search this chat** finds
+  what is inside them too. Only files someone shared as a link to OneDrive or SharePoint (the normal way in Teams)
+  can be read; scanned PDFs have no text.
 - Running it again doesn't make copies: a chat day, transcript or calendar event that is sent again replaces the earlier
   one.
 - The **Today** page shows today's meetings from the calendar; a Zoom recording of one appears under it.

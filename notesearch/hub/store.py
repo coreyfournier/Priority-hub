@@ -71,6 +71,8 @@ HUB_DEFAULTS = {
     "review_endpoint": "cloud",
     "review_model": "gemini-3.5-flash",
     "planner_model": "gemini-3.5-flash-lite",
+    "coding_endpoint": "",     # a coding model reviews can choose instead (its endpoint; "" = review_endpoint)
+    "coding_model": "",        # "" = no coding model offered
     "watch_minutes": 5,
     # what a PR review searches for context, by default (each review can change it)
     "review_sources": {"notes": True, "messages": True, "work": True, "code": True},
@@ -101,7 +103,7 @@ HUB_DEFAULTS = {
 # settings shared by everyone (stored under user 0): which models and endpoints run, and how the hub is reached.
 # Only an admin changes them. Every other setting is each person's own.
 SYSTEM_SETTINGS = {"review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps", "watch_minutes",
-                   "agent_hub_url"}
+                   "agent_hub_url", "coding_endpoint", "coding_model"}
 
 
 

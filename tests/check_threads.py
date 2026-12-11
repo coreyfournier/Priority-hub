@@ -38,6 +38,9 @@ ok(thread_of(row(external_id="19:abc|2026-12-08")) == "teams:19:abc", "or the id
 ok(thread_of(row(metadata=json.dumps({"channel_id": "c1"}))) == "teams:c1", "a channel")
 ok(thread_of(row(kind="email", metadata=json.dumps({"chat_id": "x"}))) == "", "only chats")
 ok(thread_of(row(metadata="not json")) == "", "bad metadata")
+ok(thread_of(row(kind="document", metadata=json.dumps({"chat_id": "19:abc", "file_url": "u"}))) == "teams:19:abc",
+   "a file shared in the chat joins it")
+ok(thread_of(row(kind="document", external_id="19:abc|2026-12-08")) == "", "a document with no chat id doesn't")
 
 # a group chat on two days, and another chat that mentions the same vault
 hub = HubDB(ROOT / "hub.db")
@@ -55,6 +58,11 @@ hub.upsert("teams", [
     chat("19:access", "Contractor Access", "2026-12-08", "17:00 Jordan Lee: I don't have the officer role on vault-qa-01."),
     chat("19:access", "Contractor Access", "2026-12-09", "08:52 Sam Rivera: DevOps can create the key in vault-qa-01."),
     chat("19:other", "Chat with Priya Shah", "2026-12-09", "10:00 Priya Shah: vault-qa-01 is in the plan."),
+    # a file shared in the access chat (the Teams agent's Part A3): its own document, in the chat's thread
+    {"external_id": "file|https://example.sharepoint.com/Chat Files/Access runbook.pdf", "kind": "document",
+     "title": "Access runbook.pdf", "body": "Request the officer role through the access portal.", "format": "text",
+     "url": "", "container": "Contractor Access", "people": ["Sam Rivera"], "occurred": day("2026-12-09"),
+     "modified": day("2026-12-09"), "metadata": {"chat_id": "19:access", "file_url": "x"}, "hash": "f1"},
 ])
 Publisher(hub, None, ROOT / "hub").publish()
 snap = (ROOT / "hub" / "CURRENT").read_text().strip()
@@ -79,7 +87,7 @@ conn.close()
 Publisher(hub, None, ROOT / "hub").publish()  # the next hub snapshot (the hub publishes one when it starts)
 ix.sync()
 conn = store.connect(cfg.data_dir / "notes.db")
-ok(conn.execute("SELECT count(*) FROM documents WHERE thread != ''").fetchone()[0] == 3, "older chats get theirs")
+ok(conn.execute("SELECT count(*) FROM documents WHERE thread != ''").fetchone()[0] == 4, "older chats (and the shared file) get theirs")
 conn.close()
 # and an older notes.db gets the column
 old = sqlite3.connect(ROOT / "old-notes.db")
@@ -99,7 +107,11 @@ ok(hit["thread"] == "teams:19:access", "a result names its thread", hit)
 inside = core.search("vault-qa-01", user=OWNER, thread=hit["thread"])
 ok(sorted(h["title"] for h in inside["results"]) == ["Contractor Access (2026-12-08)", "Contractor Access (2026-12-09)"],
    "only that conversation, both days", inside["results"])
-ok(core.search("", user=OWNER, thread=hit["thread"])["total"] == 2, "all of it, without words")
+ok(core.search("", user=OWNER, thread=hit["thread"])["total"] == 3, "all of it, without words (the file too)")
+in_file = core.search("access portal", user=OWNER, thread=hit["thread"])
+ok(in_file["results"][0]["title"] == "Access runbook.pdf" and in_file["results"][0]["kind"] == "document",
+   "searching the chat finds what is in its files, first",
+   in_file["results"])
 ok(core.search("vault-qa-01", user=OWNER, thread="teams:nope")["total"] == 0, "an unknown thread finds nothing")
 ok(core.search("vault-qa-01", user=2, thread=hit["thread"])["total"] == 0, "someone else's thread finds nothing")
 ok(core.note(hit["note_id"], user=OWNER)["thread"] == "teams:19:access", "the reader has it too")

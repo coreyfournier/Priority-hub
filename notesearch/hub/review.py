@@ -1,6 +1,10 @@
 """PR reviews: fetch a pull request, gather context from notes, sources and code, apply the user's rules with a model,
 and post the comments the user selects.
 
+Before it starts, the reviewer sees a page for the PR (prepare): what it changes (its facts and a short summary from
+the quick model), the rules and repository instructions that will apply, and a choice of model: the review model or,
+when one is set, the coding model (each with its own endpoint).
+
 Flow (one background job per review):
 1. Fetch the PR (GitHub or Azure DevOps): title, description, changed files with diffs, existing discussion, and for
    Azure DevOps its linked work items.
@@ -45,6 +49,11 @@ MAX_CONVENTIONS_CHARS = 16_000  # the repository's own instructions (CLAUDE.md, 
 CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md")  # also looked for in the folders of the changed files
 ROOT_CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md")
 SEVERITIES = ("blocker", "major", "minor", "nit", "question")
+PREPARED_SECONDS = 600          # a prepared PR (and its summary) is reused this long, so starting needn't fetch it twice
+SUMMARY_SYSTEM = """You brief a senior engineer who is about to review a pull request. From its title, description,
+changed files and diff, say what it changes and why, in plain words, without judging it.
+Return JSON only: {"summary": "3-5 sentences", "areas": ["a part that deserves a close look, and why (one line)"]}
+Give at most 4 areas; none if nothing stands out. Never invent behaviour the diff doesn't show."""
 
 PROMPT_VERSION = "3"  # 3: repo conventions, severity by impact, the existing discussion used  # 2: no guessing from names, evidence quotes, findings checked against the code
 WATCH_DAYS_AFTER_CLOSE = 3
@@ -209,6 +218,13 @@ def parse_pr(ref: str) -> dict:
 
 
 # ---------------------------------------------------------------- diffs with line numbers
+
+def _try_parse(url: str) -> dict | None:
+    try:
+        return parse_pr(url)
+    except ReviewError:
+        return None
+
 
 def number_patch(patch: str) -> tuple[str, set[int]]:
     """A unified diff hunk text -> the same text with right-side (new file) line numbers, and the set of right-side
@@ -966,6 +982,106 @@ class Reviews:
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
         self.data, self.items = db.repo("reviews"), db.repo("items")  # reviews, rules, events, threads
         self.wake = threading.Event()
+        self._prepared_cache: dict[str, dict] = {}  # "<host>:<repo key>#<number>" -> {at, pr, repo, summary}
+
+    # ---- before a review: the PR, what will apply, and which model
+
+    def model_choices(self) -> list[dict]:
+        """The models a review can run on: the review model, and the coding model when one is set."""
+        s = self.settings_fn()
+        out = [{"key": "review", "label": "Review model", "endpoint": s.get("review_endpoint", "cloud"),
+                "model": s.get("review_model", ""), "default": True}]
+        if s.get("coding_model"):
+            out.append({"key": "coding", "label": "Coding model",
+                        "endpoint": s.get("coding_endpoint") or s.get("review_endpoint", "cloud"),
+                        "model": s["coding_model"], "default": False})
+        return out
+
+    def _choice(self, key: str | None) -> dict:
+        choices = {c["key"]: c for c in self.model_choices()}
+        key = key or "review"
+        if key not in choices:
+            raise ReviewError("no coding model is set (Settings > AI models)" if key == "coding"
+                              else "model must be review or coding")
+        return choices[key]
+
+    def _prepared(self, pr_url: str) -> tuple[dict, dict, dict | None, object]:
+        """(ref, pr, repo, host) for a PR, fetched at most once per PREPARED_SECONDS."""
+        ref = parse_pr(pr_url)
+        key = f"{ref['host']}:{ref['key']}#{ref['number']}"
+        cache = self._prepared_cache
+        hit = cache.get(key)
+        host = self._host(ref)
+        if hit and time.time() - hit["at"] < PREPARED_SECONDS:
+            return ref, hit["pr"], hit["repo"], host
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            pr = host.fetch(client, ref)
+            pr["conventions"] = self._conventions(client, host, ref, pr)
+        repo = self.code.repo(ref["key"], self.user) if self.code else None
+        for k in [k for k, v in cache.items() if time.time() - v["at"] >= PREPARED_SECONDS]:
+            del cache[k]
+        cache[key] = {"at": time.time(), "pr": pr, "repo": repo, "summary": None}
+        return ref, pr, repo, host
+
+    def prepare(self, pr_url: str) -> dict:
+        """What the start page shows for a PR before anything runs: its facts, the rules and repository instructions
+        that will apply, the context sources, the models to choose from, and an earlier review of it, if any."""
+        ref, pr, repo, _h = self._prepared(pr_url)
+        files = pr.get("files") or []
+        rules = self.rules_for(repo)
+        same = lambda r: bool(r) and (r["host"], r["key"], r["number"]) == (ref["host"], ref["key"], ref["number"])
+        earlier = [rid for rid, url in self.data.urls(self.user) if same(_try_parse(url))]
+        return {
+            "pr_url": pr_url.strip(),
+            "pr": {"title": pr.get("title", ""), "description": (pr.get("description") or "")[:6000],
+                   "author": pr.get("author", ""), "url": pr.get("url", ""), "state": pr.get("state", ""),
+                   "source_branch": pr.get("source_branch", ""), "target_branch": pr.get("target_branch", ""),
+                   "repo_label": repo["label"] if repo else ref["key"], "host": ref["host"],
+                   "additions": sum(f.get("additions", 0) or 0 for f in files),
+                   "deletions": sum(f.get("deletions", 0) or 0 for f in files),
+                   "files": [{"path": f["path"], "status": f.get("status", ""), "additions": f.get("additions", 0),
+                              "deletions": f.get("deletions", 0)} for f in files[:200]],
+                   "file_count": len(files), "comments": len(pr.get("comments") or []),
+                   "work_items": pr.get("work_items") or []},
+            "rules": [{"n": i + 1, "id": r["id"], "name": r["name"], "scope": r["scope"],
+                       "text": (r.get("text") or "")[:600]} for i, r in enumerate(rules)],
+            "conventions": [c["path"] for c in pr.get("conventions") or []],
+            "sources": self.sources_for(None),
+            "models": self.model_choices(),
+            "planner_model": self.settings_fn().get("planner_model", ""),
+            "earlier_review": earlier[-1] if earlier else None,
+            "too_big": len(files) > MAX_FILES,
+            "max_files": MAX_FILES,
+        }
+
+    def summarize(self, pr_url: str) -> dict:
+        """A short, neutral summary of the PR from the quick model (cached with the prepared PR)."""
+        ref, pr, repo, _h = self._prepared(pr_url)
+        entry = self._prepared_cache[f"{ref['host']}:{ref['key']}#{ref['number']}"]
+        if entry.get("summary"):
+            return entry["summary"]
+        diff, _valid = _diff_text(pr)
+        files = "\n".join(f"{f.get('status', '')} {f['path']} (+{f.get('additions', 0)} -{f.get('deletions', 0)})"
+                          for f in (pr.get("files") or [])[:MAX_FILES])
+        prompt = (f"Title: {pr.get('title', '')}\nAuthor: {pr.get('author', '')}\n"
+                  f"Branches: {pr.get('source_branch', '')} -> {pr.get('target_branch', '')}\n"
+                  f"Description:\n{(pr.get('description') or '(none)')[:6000]}\n\nChanged files:\n{files}\n\n"
+                  f"Diff (may be cut):\n{diff[:40_000]}")
+        model = self.settings_fn().get("planner_model", "")
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            out = _json(self._llm(client, prompt, SUMMARY_SYSTEM, model, 800, "review_summary"))
+        summary = {"summary": str(out.get("summary") or "").strip(),
+                   "areas": [str(a).strip() for a in (out.get("areas") or []) if str(a).strip()][:4],
+                   "model": model}
+        entry["summary"] = summary
+        return summary
+
+    def _model_of(self, review_id: str) -> tuple[str, str]:
+        """(endpoint, model) a review runs on: the one chosen when it started, else today's review model."""
+        s = self.settings_fn()
+        r = self.data.get(self.user, review_id) or {}
+        m = r.get("models") or {}
+        return (m.get("endpoint") or s.get("review_endpoint", "cloud"), m.get("review") or s.get("review_model", ""))
 
     # ---- rules
 
@@ -1261,13 +1377,16 @@ class Reviews:
             out[k] = v
         return {k: bool(out.get(k, True)) for k in ("notes", "messages", "work", "code")}
 
-    def start(self, pr_url: str, focus: str = "", sources: dict | None = None) -> dict:
+    def start(self, pr_url: str, focus: str = "", sources: dict | None = None, model: str | None = None) -> dict:
         ref = parse_pr(pr_url)
         sources = self.sources_for(sources)
+        choice = self._choice(model)
         review_id = uuid.uuid4().hex[:12]
         self.data.add(self.user, {"id": review_id, "pr_url": pr_url.strip(), "host": ref["host"], "repo_key": ref["key"],
                                   "status": "running", "step": "starting", "focus": (focus or "")[:2000],
                                   "created": time.time()})
+        self._update(review_id, models={"choice": choice["key"], "review": choice["model"],
+                                        "endpoint": choice["endpoint"]})
         threading.Thread(target=self._run, args=(review_id, ref, focus or "", sources), name=f"review-{review_id}",
                          daemon=True).start()
         return self.get(review_id)
@@ -1284,11 +1403,12 @@ class Reviews:
         c = candidates[0]
         return (GitHub if ctype == "github" else AzureDevOps)(c["settings"], c["secrets"])
 
-    def _llm(self, client, prompt: str, system: str, model: str, max_tokens: int, purpose: str) -> str:
+    def _llm(self, client, prompt: str, system: str, model: str, max_tokens: int, purpose: str,
+             endpoint: str | None = None) -> str:
         s = self.settings_fn()
         for attempt in range(4):
             r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
-                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": model, "prompt": prompt,
+                            json={"endpoint": endpoint or s.get("review_endpoint", "cloud"), "model": model, "prompt": prompt,
                                   "system": system, "max_tokens": max_tokens, "purpose": purpose, "json": True},
                             timeout=360)
             if r.status_code < 400:
@@ -1310,6 +1430,7 @@ class Reviews:
     def _run(self, review_id: str, ref: dict, focus: str, sources: dict | None = None) -> None:
         sources = sources or self.sources_for(None)
         s = self.settings_fn()
+        endpoint, review_model = self._model_of(review_id)
         try:
             with httpx.Client(timeout=60, trust_env=False) as client:
                 host = self._host(ref)
@@ -1331,9 +1452,10 @@ class Reviews:
                 context = self._gather(client, pr, repo, plan, sources)
                 self._update(review_id, context=[{k: c[k] for k in c if k != "text"} for c in context],
                              context_text=context, step="reviewing",
-                             models={"planner": s.get("planner_model", ""), "review": s.get("review_model", ""),
-                                     "endpoint": s.get("review_endpoint", ""), "prompt_version": PROMPT_VERSION,
-                                     "sources": sources})
+                             models={"planner": s.get("planner_model", ""), "review": review_model,
+                                     "endpoint": endpoint, "choice": (self.data.get(self.user, review_id) or {}).get(
+                                         "models", {}).get("choice", "review"),
+                                     "prompt_version": PROMPT_VERSION, "sources": sources})
 
                 rules = self.rules_for(repo)
                 self._update(review_id, step="reading the repository's conventions")
@@ -1341,7 +1463,7 @@ class Reviews:
                 self._update(review_id, step="reviewing")
                 diff, valid = _diff_text(pr)
                 result = _json(self._llm(client, _review_prompt(pr, repo, rules, context, focus, diff, conventions),
-                                         REVIEW_SYSTEM, s.get("review_model", ""), 8000, "reviews"))
+                                         REVIEW_SYSTEM, review_model, 8000, "reviews", endpoint))
                 result = self._clean(result, valid, rules, context)
                 result["conventions"] = [c["path"] for c in conventions]
                 pr["conventions"] = conventions
@@ -1401,7 +1523,7 @@ class Reviews:
                     texts[path] = []
             return texts[path]
 
-        model = self.settings_fn().get("review_model", "")
+        endpoint, model = self._model_of(review_id)
         changed = [f["path"] for f in pr.get("files", []) if f.get("status") not in ("removed", "deleted", "delete")]
         kept, dropped = [], list(result.get("dropped") or [])
         todo = result["findings"]
@@ -1449,7 +1571,7 @@ class Reviews:
                       + (f"\nRepository conventions:\n{_conventions_text(pr['conventions'])[:6000]}\n"
                          if pr.get("conventions") else ""))
             try:
-                out = _json(self._llm(client, prompt, VERIFY_SYSTEM, model, 700, "review_verify"))
+                out = _json(self._llm(client, prompt, VERIFY_SYSTEM, model, 700, "review_verify", endpoint))
             except (ReviewError, httpx.HTTPError) as e:
                 f["verification"] = {"verdict": "unsure", "reason": f"The check failed: {e}"[:300]}
                 kept.append(f)
@@ -1825,7 +1947,7 @@ class Reviews:
             return 0
         review = self.get(review_id)
         findings = {f["id"]: f for f in review["result"].get("findings", [])}
-        model = self.settings_fn().get("review_model", "")
+        endpoint, model = self._model_of(review_id)
         done = 0
         with httpx.Client(timeout=60, trust_env=False) as client:
             host = self._host(ref)
@@ -1862,7 +1984,7 @@ class Reviews:
                               + (f"Current code at the PR's latest commit ({t['path']}):\n{code}\n" if code
                                  else "No code available for this thread.\n"))
                     try:
-                        out = _json(self._llm(client, prompt, THREAD_SYSTEM, model, 600, "review_threads"))
+                        out = _json(self._llm(client, prompt, THREAD_SYSTEM, model, 600, "review_threads", endpoint))
                     except ReviewError as e:
                         log.warning("judging thread %s: %s", t["thread"], e)
                         continue
@@ -1920,8 +2042,8 @@ class Reviews:
                                                           if x is not e and x.get("event_id") != event_id)
                   + f"\n\nNew message from {e['author']}:\n{e['body']}\n\nPrivate context:\n{ctx_text}")
         with httpx.Client(timeout=60, trust_env=False) as client:
-            out = _json(self._llm(client, prompt, REPLY_SYSTEM, self.settings_fn().get("review_model", ""), 1500,
-                                  "review_replies"))
+            endpoint, model = self._model_of(review_id)
+            out = _json(self._llm(client, prompt, REPLY_SYSTEM, model, 1500, "review_replies", endpoint))
         return {"reply": str(out.get("reply") or "").strip(), "rationale": str(out.get("rationale") or "")}
 
     def reply(self, review_id: str, event_id: str, text: str, drafted: str = "") -> dict:

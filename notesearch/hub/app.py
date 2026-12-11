@@ -57,15 +57,20 @@ VIA_KEY = "notesearch.via"      # and how: web, mcp, ingest or service
 COLLECTOR_VERSION = "1"
 
 def thread_of(item) -> str:
-    """The conversation an item is one day of: its connector and Teams chat or channel id ('' for anything else).
-    A chat is stored one item per day, so this is what joins its days for search."""
-    if item["kind"] != "chat":
+    """The conversation an item belongs to: its connector and Teams chat or channel id ('' for anything else).
+    A chat is stored one item per day, so this is what joins its days for search; a file shared in the chat (a
+    document with the chat's id in its metadata) joins them too, so searching the chat finds what is in its files."""
+    if item["kind"] not in ("chat", "document"):
         return ""
     try:
         meta = json.loads(item["metadata"] or "{}")
     except ValueError:
         meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
     key = meta.get("chat_id") or meta.get("channel_id") or ""
+    if item["kind"] == "document":
+        return f"{item['connector']}:{key}" if key else ""
     if not key and "|" in (item["external_id"] or ""):
         key = item["external_id"].rsplit("|", 1)[0]  # "<chat id>|<day>", "<team id>/<channel id>|<day>"
     return f"{item['connector']}:{key}" if key else ""
@@ -774,7 +779,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             limit = 50
         return JSONResponse({"reviews": S(request).reviews.list(limit), "settings": {k: db.settings(U(request))[k] for k in (
             "review_endpoint", "review_model", "planner_model", "watch_minutes", "notify_webhook",
-            "review_sources")}})
+            "review_sources", "coding_endpoint", "coding_model")}})
 
     async def reviews_mine(request):
         return JSONResponse(await run_in_threadpool(S(request).reviews.my_prs, request.query_params.get("refresh") == "1"))
@@ -839,8 +844,18 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         sources = b.get("sources")
         if sources is not None and not isinstance(sources, dict):
             raise ValueError("sources must be an object")
+        model = b.get("model")
+        if model is not None and model not in ("review", "coding"):
+            raise ValueError("model must be review or coding")
         return JSONResponse(await run_in_threadpool(S(request).reviews.start, str(b.get("pr_url") or ""),
-                                                    str(b.get("focus") or ""), sources), 201)
+                                                    str(b.get("focus") or ""), sources, model), 201)
+
+    async def reviews_prepare(request):
+        return JSONResponse(await run_in_threadpool(S(request).reviews.prepare, request.query_params.get("pr_url") or ""))
+
+    async def reviews_summary(request):
+        b = await body_json(request)
+        return JSONResponse(await run_in_threadpool(S(request).reviews.summarize, str(b.get("pr_url") or "")))
 
     async def reviews_get(request):
         return JSONResponse(S(request).reviews.get(request.path_params["review_id"]))
@@ -1249,6 +1264,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/reviews/unread", review_call(reviews_unread), methods=["GET"]),
         Route("/reviews/mine", review_call(reviews_mine), methods=["GET"]),
         Route("/reviews/requests", review_call(reviews_requests), methods=["GET"]),
+        Route("/reviews/prepare", review_call(reviews_prepare), methods=["GET"]),
+        Route("/reviews/summary", review_call(reviews_summary), methods=["POST"]),
         Route("/reviews/export", review_call(reviews_export), methods=["GET"]),
         Route("/reviews/{review_id}", review_call(reviews_get), methods=["GET"]),
         Route("/reviews/{review_id}", review_call(reviews_patch), methods=["PATCH"]),

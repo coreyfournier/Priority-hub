@@ -373,7 +373,11 @@ Processing per note:
 - **Chat threads:** a Teams chat is stored one document per day ("<chat> (YYYY-MM-DD)"). Its `thread`
   (`<connector>:<chat or channel id>`, from the item's metadata, set by the hub when it publishes) joins those days:
   search's `thread` filter (REST `thread=`, the MCP tool's `thread`, the UI's **Search this chat**) finds sections in
-  that one conversation only, across all its days. The filter goes through `notes.db`, so the Tantivy index has no
+  that one conversation only, across all its days. A file shared in the chat that the Teams agent read (a `document` item with the
+  chat's `chat_id` or `channel_id` in its metadata, Part A3 of `TEAMS_AGENT.md`) gets the same thread, so the filter
+  finds what is inside the chat's files too. The agent finds each file with `sharepoint_search` (matching the chat's
+  `contentUrl`, URL-decoded) and opens its `file:///` link with `read_resource`, since that tool doesn't take
+  `https://` links. The filter goes through `notes.db`, so the Tantivy index has no
   thread field and needs no rebuild. Chats indexed before threads existed are read again once (`|thread` in the
   signature).
 - `sections`: section id, document, order, heading, kind, meeting date, people, text, fingerprint.
@@ -720,8 +724,24 @@ the hub's code.db holds the repository catalog and the code of searchable reposi
 
 ## PR reviews
 
-The hub reviews GitHub and Azure DevOps pull requests (`notesearch/hub/review.py`, the UI's Reviews tab). Each review
-runs as a background job:
+The hub reviews GitHub and Azure DevOps pull requests (`notesearch/hub/review.py`, the UI's Reviews tab).
+
+**Start page.** Clicking Review (or "Review with Priority Hub" on a PR waiting on you) opens a page before anything runs
+(`GET /reviews/prepare?pr_url=`):
+
+- **Summary:** the PR's facts (files, lines added and removed, branches, comment threads, an earlier review of it) and a
+  short neutral summary with the parts worth a close look, from the quick model (`POST /reviews/summary`, metered,
+  made once per PR).
+- **Rules and details:** the rules that apply to the repository, the repository's own instructions (`CLAUDE.md`,
+  `AGENTS.md` and the like), the context to search, and a focus.
+- **Model:** the review model, or the coding model when an admin has set one (`coding_model`, on `coding_endpoint`,
+  or the review endpoint when that's empty).
+
+The fetched PR is kept for 10 minutes, so the page and its summary fetch it once. A review started on the coding model
+records it (`models.choice`, `models.review`, `models.endpoint`) and keeps using it for checking its findings, judging
+replies and drafting answers, even if the setting changes later.
+
+Each review runs as a background job:
 
 1. **Fetch** the PR with the matching connector's token: title, description, changed files and diffs, existing
    discussion, and for Azure DevOps its linked work items. Azure DevOps diffs are computed from the before and after
