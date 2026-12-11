@@ -29,8 +29,9 @@ CONNECTOR_TYPES = {
         "secrets": ["client_secret"],
     },
     "transcript_folder": {
-        "label": "A folder of transcript files (.vtt, .txt, .md, .docx), e.g. downloaded Zoom or Teams transcripts",
-        "settings": {"path": "", "patterns": ["*.vtt", "*.txt", "*.md", "*.docx"], "recursive": True,
+        "label": "A folder of transcript files (.vtt, .txt, .md, .docx), e.g. downloaded Zoom or Teams transcripts, and "
+                 "PDF documents (text only; scanned PDFs are skipped)",
+        "settings": {"path": "", "patterns": ["*.vtt", "*.txt", "*.md", "*.docx", "*.pdf"], "recursive": True,
                      "kind": "transcript"},
         "secrets": [],
     },

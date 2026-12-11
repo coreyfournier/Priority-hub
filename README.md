@@ -39,7 +39,7 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 | **Ask** | An agent that searches your notes, chats and code, cites sources, keeps history, and can be scoped to a Focus item, a message or a PR review. Optionally searches the public web (Gemini with Google Search) for what isn't in your data. |
 | **PR reviews** | Reviews GitHub and Azure DevOps pull requests using your review rules, the repo's own conventions and the context in your notes and chats. Checks its own findings, skips duplicates of existing comments, and posts only what you choose. Then watches for replies. |
 | **Enrichment** | Text in images (OCR), people and organizations, section and link summaries, image descriptions, embeddings, and next steps extracted from meeting transcripts and from commitments in your recent notes. |
-| **Work sources** | Collectors for Microsoft 365 (Graph), Outlook desktop, Zoom, Confluence, Azure DevOps, GitHub, transcript folders, and a **push** type for agents and scripts. |
+| **Work sources** | Collectors for Microsoft 365 (Graph), Outlook desktop, Zoom, Confluence, Azure DevOps, GitHub, folders of transcripts and PDFs, and a **push** type for agents and scripts. |
 
 ## How it works
 

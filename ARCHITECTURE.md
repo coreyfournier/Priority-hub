@@ -354,6 +354,11 @@ Processing per note:
   tags that look like full names. Names in `OWNER_NAMES` are excluded.
 - **People, pass 2.** Any section that mentions a name found in pass 1 is tagged with it.
 - **Section kind.** `one_on_one`, `note` or `todo`.
+- **Attached files.** A transcript attached to a note (`.txt`, `.vtt`, `.srt`, `.docx`, `.md` in a timed-cue or
+  "Speaker: text" format) and a PDF attached to a note each become a document of their own,
+  `<note id>#att:<attachment id>`, re-created whenever the note changes. A PDF's text is read with `pypdf`
+  (`notesearch/pdftext.py`), one `Page N` section per page that has text, up to 500 pages and 50 MB. There is no OCR,
+  so a scanned PDF has no text and is left out. Password-protected and damaged PDFs are skipped and logged.
 - **Links, checklist items, to-dos** are extracted and stored. Trashed items are not indexed. Encrypted notes are
   indexed by title only.
 - **Enrichment merge.** Annotations from the enrichment snapshot for enabled enrichers are added to each section's
@@ -660,8 +665,9 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
 - **Connectors** are configured on the Admin page: a type, settings, write-only secrets, a schedule, and **runs on**
   (the collector that runs it). Collectors fetch their configuration (`GET /ingest/v1/config?collector=`), run due
   connectors, and report status and sign-in prompts back. Microsoft Graph device codes and Zoom sign-in links appear on
-  the Admin page. Connector code is in `notesearch/collect/`, uses only the standard library, and runs in the NAS
-  container or on a work PC (see `notesearch/collect/README.md`).
+  the Admin page. Connector code is in `notesearch/collect/`, uses only the standard library (except
+  `pypdf` for PDFs in a transcript folder, and `pywin32` for Outlook desktop), and runs in the NAS container or on a
+  work PC (see `notesearch/collect/README.md`).
 - **Publishing:** the hub writes `hub-published/snapshots/<id>/sources.db` with every document that should be
   searched. That is ingested items whose connector's "Searched" switch is on (the default), the new notes only
   when `index_notes` is on (off by default), Ask's documents, and Focus notes. The indexer mounts it read-only at `/hub` and syncs it as a second
@@ -670,6 +676,8 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
   - **Transcripts** are split into parts of about 3,000 characters, with time stamps, and each speaker counts as a
     person in that part.
   - **New notes** are split by Markdown headings, and their checkboxes count as to-dos.
+  - **PDFs** from a folder connector arrive as `document` items in Markdown, one `## Page N` heading per page, so each
+    page is a section.
   - **Everything else** is split by length.
 
   Each document's `url` links to the original, and search can filter by the new kinds.

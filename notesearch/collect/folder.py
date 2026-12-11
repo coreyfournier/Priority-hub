@@ -1,4 +1,5 @@
-"""A folder of transcript files: .vtt and .txt (WebVTT or plain), .md, and .docx (e.g. downloaded Teams transcripts).
+"""A folder of transcript files: .vtt and .txt (WebVTT or plain), .md, and .docx (e.g. downloaded Teams transcripts),
+and PDF documents (their text, page by page; a scanned PDF has no text and is skipped).
 
 Point it at a folder where you save transcripts (or where another tool drops them). New and changed files are sent;
 deleted files are removed from search.
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree
 
+from .. import pdftext
 from .base import CollectError, iso
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -27,6 +29,8 @@ def docx_text(path: Path) -> str:
 def read(path: Path) -> tuple[str, str]:
     """(format, body)"""
     suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return "markdown", pdftext.to_markdown(pdftext.pages(path))
     if suffix == ".docx":
         return "text", docx_text(path)
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -58,8 +62,13 @@ def run(ctx) -> None:
                 continue
             try:
                 fmt, body = read(path)
-            except (OSError, zipfile.BadZipFile, ElementTree.ParseError, KeyError) as e:
+            except (OSError, zipfile.BadZipFile, ElementTree.ParseError, KeyError, pdftext.PdfError) as e:
                 ctx.log(f"skipping {rel}: {e}")
+                continue
+            is_pdf = path.suffix.lower() == ".pdf"
+            if is_pdf and not body:
+                ctx.log(f"skipping {rel}: no text in the PDF (a scan?)")
+                seen[rel] = sig
                 continue
             m = _DATE_IN_NAME.search(path.stem)
             when = datetime.fromtimestamp(stat.st_mtime, timezone.utc)
@@ -69,7 +78,7 @@ def run(ctx) -> None:
                 except ValueError:
                     pass
             ctx.emit({
-                "id": rel, "kind": s.get("kind") or "transcript",
+                "id": rel, "kind": "document" if is_pdf else (s.get("kind") or "transcript"),
                 "title": re.sub(r"[_\-]+", " ", path.stem).strip(), "body": body, "format": fmt, "url": "",
                 "container": root.name, "people": [], "occurred": iso(when),
                 "modified": iso(datetime.fromtimestamp(stat.st_mtime, timezone.utc)),

@@ -19,6 +19,7 @@ from .searchindex import INDEX_VERSION, TantivyNotesIndex, publish
 from .users import OWNER
 
 log = logging.getLogger("notesearch.indexer")
+ATTACHED_PDFS = "1"  # a new value reads every note with an attached PDF again (once)
 
 
 class Indexer:
@@ -78,6 +79,9 @@ class Indexer:
         current = {i: self.files.signature(i) for i in ids}
         known = self.notes.item_signatures()
         changed = {i for i, sig in current.items() if known.get(i) != sig}
+        pdfs_outdated = self.notes.get_meta("attached_pdfs") != ATTACHED_PDFS
+        if pdfs_outdated:  # notes indexed before attached PDFs were read
+            changed |= self.notes.docs_with_attachment(".pdf") & set(current)
         removed = set(known) - set(current)
         first_publish = not (self.cfg.published_dir / "CURRENT").exists()
         # hub documents (ingested items, new notes) are tracked in the same items table with category "hub"
@@ -88,7 +92,7 @@ class Indexer:
         hub_changed = hub_id != self.notes.get_meta("hub_snapshot", "")
         enrich_id = self._enrichment_snapshot_id()
         enrichment_changed = enrich_id != self.notes.get_meta("enrich_snapshot")
-        if not changed and not removed and not first_publish and not enrichment_changed and not hub_changed                 and not self._republish:
+        if not changed and not removed and not first_publish and not enrichment_changed and not hub_changed                 and not self._republish and not pdfs_outdated:
             return False
         self._republish = False
 
@@ -153,6 +157,7 @@ class Indexer:
         except Exception:
             log.exception("updating sensitive documents failed; keeping the previous ones")
         self.notes.set_meta("enrich_snapshot", enrich_id)
+        self.notes.set_meta("attached_pdfs", ATTACHED_PDFS)
         self.notes.commit()
 
         self.index.update(self.notes, touched - removed, removed)
@@ -227,6 +232,7 @@ class Indexer:
         self.notes.put_document(doc, rows)
         if not it.encrypted:
             self._put_attached_transcripts(it, notebook, mdate, user)
+            self._put_attached_pdfs(it, notebook, mdate, user)
 
     TRANSCRIPT_SUFFIXES = (".txt", ".vtt", ".srt", ".docx", ".md")
 
@@ -263,6 +269,37 @@ class Indexer:
             for r in trows:
                 r["meeting_date"] = mdate
             self.notes.put_document(tdoc, trows)
+
+    def _put_attached_pdfs(self, it: Item, notebook: str, mdate: str, user: int) -> None:
+        """PDFs attached to a note become documents of their own: their text, one section per page, so a search finds
+        what is inside them. No OCR: a scanned PDF has no text and is left out. Re-read whenever the note changes."""
+        from datetime import datetime as _dt
+        from . import pdftext
+
+        for att_id, att in (it.attachments or {}).items():
+            name = att.get("name") or ""
+            if att.get("type") == "image" or not name.lower().endswith(".pdf"):
+                continue
+            path = self.files.attachment_file(it.id, att.get("md5") or "")
+            try:
+                if not path.exists():
+                    continue
+                body = pdftext.to_markdown(pdftext.pages(path))
+            except (OSError, pdftext.PdfError) as e:
+                log.warning("could not read PDF %s of %s: %s", name, it.id, e)
+                continue
+            if not body:
+                continue  # a scan: no text to search
+            noon = _dt.fromisoformat(mdate).replace(hour=12, tzinfo=self.cfg.tz).timestamp()
+            row = {"doc_id": f"{it.id}{notes_repo.ATTACHED}{att_id}", "user_id": user, "source": "notestation",
+                   "kind": "document", "title": re.sub(r"\.pdf$", "", name, flags=re.I).strip() or name,
+                   "body": body, "format": "markdown", "url": "", "container": notebook or "Note Station",
+                   "people": "[]", "occurred": noon, "modified": it.mtime}
+            pdoc, prows = sources.document(row, self.cfg.tz, self._names(user))
+            pdoc["meeting_date"] = mdate
+            for r in prows:
+                r["meeting_date"] = mdate
+            self.notes.put_document(pdoc, prows)
 
     def _update_people(self, touched: set[str]) -> set[str]:
         """Pass 2: tag sections that mention known people, each person's from their own names only. Returns documents

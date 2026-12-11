@@ -214,6 +214,7 @@ class NotesIndexRepository(Protocol):
     def put_document(self, doc: dict, sections: list[dict]) -> None: ...
     def delete_document(self, doc_id: str) -> None: ...
     def attached_ids(self, doc_id: str) -> set[str]: ...
+    def docs_with_attachment(self, suffix: str) -> set[str]: ...  # notes with an attachment named *<suffix>
     def document(self, doc_id: str) -> dict | None: ...
     def doc_ids(self) -> set[str]: ...
     def doc_owners(self) -> dict[str, int]: ...
@@ -325,6 +326,11 @@ class SqliteNotesIndex:
     def attached_ids(self, doc_id: str) -> set[str]:
         return {r[0] for r in self._all("SELECT doc_id FROM documents WHERE doc_id >= ? AND doc_id < ?",
                                         (doc_id + ATTACHED, doc_id + _ATTACHED_END))}
+
+    def docs_with_attachment(self, suffix: str) -> set[str]:
+        like = "%" + suffix.lower().replace("%", "").replace("_", "") + '"%'
+        return {r[0] for r in self._all("SELECT doc_id FROM documents WHERE source = 'notestation' AND "
+                                        "lower(attachments) LIKE ?", (like,)) if ATTACHED not in r[0]}
 
     def put_document(self, doc: dict, sections: list[dict]) -> None:
         """Replace a document and all its sections, links and checklist items."""
