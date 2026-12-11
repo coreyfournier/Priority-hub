@@ -33,27 +33,33 @@ DEFAULTS = {
 NON_FINGERPRINT_SETTINGS = {"enabled", "refetch_days", "timeout_seconds", "max_bytes", "respect_robots_txt",
                             "user_agent", "cloud_model", "endpoint"}
 
-# Cloud spending: estimated USD per million tokens (input, output), edited through the admin API, and the limits that
-# switch the cloud endpoint off for the rest of the day or month when reached. Unknown models use FALLBACK_PRICE.
-# Flash models share those limits only. Every other model also has its own [daily, monthly] cap (model_limits, else
+# Cloud spending: a price list of [model, effective day, input, output] (USD per million tokens), edited through the
+# admin API, and the limits that switch the cloud endpoint off for the rest of the day or month when reached. A call is
+# charged at its model's row with the latest effective day on or before the call's day; each call's cost is worked out
+# when it is made and kept, so editing the list never changes earlier days or months. Unknown models use FALLBACK_PRICE.
+# Flash models share the limits only. Every other model also has its own [daily, monthly] cap (model_limits, else
 # other_model_limit), so an expensive model can't use up the whole budget; its spend still counts toward the totals.
+ALWAYS = "2000-01-01"  # the effective day of a price with no start of its own
 CLOUD_DEFAULTS = {
     "daily_limit_usd": 1.0,
     "monthly_limit_usd": 10.0,
-    "prices": {
-        "gemini-3.5-flash-lite": [0.30, 2.50],
+    "price_list": [
+        ["gemini-3.5-flash-lite", ALWAYS, 0.30, 2.50],
         # Google bills gemini-3.5-flash as Gemini 3.6 Flash (the name is served by the newer model), so it has no
-        # price of its own on Google's pricing page
-        "gemini-3.5-flash": [0.75, 3.75],
-        "gemini-3.6-flash": [0.75, 3.75],
-        "gemini-3.8-flash": [0.75, 3.75],
-        "gemini-3.1-flash-lite": [0.25, 1.50],
-        "gemini-2.5-flash-lite": [0.10, 0.40],
+        # price of its own on Google's pricing page; 3.6 and 3.8 Flash double on 2027-01-01
+        ["gemini-3.5-flash", ALWAYS, 0.75, 3.75],
+        ["gemini-3.5-flash", "2027-01-01", 1.50, 7.50],
+        ["gemini-3.6-flash", ALWAYS, 0.75, 3.75],
+        ["gemini-3.6-flash", "2027-01-01", 1.50, 7.50],
+        ["gemini-3.8-flash", ALWAYS, 0.75, 3.75],
+        ["gemini-3.8-flash", "2027-01-01", 1.50, 7.50],
+        ["gemini-3.1-flash-lite", ALWAYS, 0.25, 1.50],
+        ["gemini-2.5-flash-lite", ALWAYS, 0.10, 0.40],
         # Google's Standard price for prompts up to 200k tokens (longer prompts: $4 / $18); gemini-pro-latest is
         # an alias of 3.1 Pro preview
-        "gemini-3.1-pro-preview": [2.00, 12.00],
-        "gemini-pro-latest": [2.00, 12.00],
-    },
+        ["gemini-3.1-pro-preview", ALWAYS, 2.00, 12.00],
+        ["gemini-pro-latest", ALWAYS, 2.00, 12.00],
+    ],
     "model_limits": {
         "gemini-3.1-pro-preview": [1.00, 4.00],
         "gemini-pro-latest": [1.00, 4.00],
@@ -65,14 +71,6 @@ CLOUD_DEFAULTS = {
 def is_flash(model: str) -> bool:
     """Flash models (and Flash-Lite) share the overall limits and have no cap of their own."""
     return "flash" in (model or "").lower()
-# Price changes Google has announced, each [effective day, input, output]: a call is charged at the price in effect on
-# its day. Each call's cost is worked out when it is made and kept, so a change never alters earlier days or months. A
-# price saved in Settings on or after a change's day replaces it.
-PRICE_CHANGES = {
-    "gemini-3.5-flash": [["2027-01-01", 1.50, 7.50]],
-    "gemini-3.6-flash": [["2027-01-01", 1.50, 7.50]],
-    "gemini-3.8-flash": [["2027-01-01", 1.50, 7.50]],
-}
 FALLBACK_PRICE = [2.00, 12.00]  # deliberately high, so an unpriced model reaches the limits early
 MAX_ATTEMPTS = 5
 
@@ -196,35 +194,59 @@ class EnrichDB:
     # ------------------------------------------------------------ cloud spending
 
     def cloud_settings(self) -> dict:
+        """The settings, with price_list sorted by model and day, and prices: each model's price today."""
         with self.lock:
             row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
         merged = copy.deepcopy(CLOUD_DEFAULTS)
-        merged["price_from"] = {}
         if row:
             stored = json.loads(row[0])
-            merged["prices"].update(stored.pop("prices", {}))
+            legacy = stored.pop("prices", None) or {}  # before the dated list: one price per model, always
+            stored.pop("price_from", None)
+            if "price_list" not in stored and legacy:
+                rows = [r for r in merged["price_list"] if r[0] not in legacy]
+                stored["price_list"] = rows + [[m, ALWAYS, float(v[0]), float(v[1])] for m, v in legacy.items()]
             merged["model_limits"].update(stored.pop("model_limits", {}))
             merged.update(stored)
-        merged["base_prices"] = dict(merged["prices"])
-        merged["prices"] = {m: self._price_on(merged, m, time.strftime("%Y-%m-%d")) for m in merged["prices"]}
-        merged["price_changes"] = PRICE_CHANGES
+        merged["price_list"] = sorted(merged["price_list"], key=lambda r: (r[0], r[1]))
+        today = time.strftime("%Y-%m-%d")
+        merged["prices"] = {m: p for m in {r[0] for r in merged["price_list"]}
+                            if (p := self._price_on(merged["price_list"], m, today)) is not None}
         return merged
 
     @staticmethod
-    def _price_on(settings: dict, model: str, day: str) -> list[float]:
-        """The price in effect on day: the latest announced change on or before it, unless the price saved in
-        Settings was saved on or after that change."""
-        base = settings["base_prices"].get(model) if "base_prices" in settings else settings["prices"].get(model)
-        due = [c for c in PRICE_CHANGES.get(model, []) if c[0] <= day]
-        if due:
-            change = max(due, key=lambda c: c[0])
-            saved = settings.get("price_from", {}).get(model, "")
-            if not saved or saved < change[0]:
-                return [float(change[1]), float(change[2])]
-        return base if base is not None else FALLBACK_PRICE
+    def _price_on(price_list: list, model: str, day: str) -> list[float] | None:
+        """The model's row with the latest effective day on or before day; None if it has none."""
+        due = [r for r in price_list if r[0] == model and r[1] <= day]
+        if not due:
+            return None
+        r = max(due, key=lambda r: r[1])
+        return [float(r[2]), float(r[3])]
+
+    @staticmethod
+    def _check_price_list(rows) -> list:
+        if not isinstance(rows, list):
+            raise ValueError("price_list must be a list of [model, effective day, input, output]")
+        out, seen = [], set()
+        for r in rows:
+            if not isinstance(r, list) or len(r) != 4 or not isinstance(r[0], str) or not r[0].strip():
+                raise ValueError("each price must be [model, effective day YYYY-MM-DD, input, output]")
+            model, day = r[0].strip(), r[1]
+            try:
+                ok = isinstance(day, str) and len(day) == 10 and time.strptime(day, "%Y-%m-%d")
+            except ValueError:
+                ok = False
+            if not ok:
+                raise ValueError(f"the effective day for {model} must be a date, YYYY-MM-DD")
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) or x < 0 for x in r[2:]):
+                raise ValueError(f"the price for {model} from {day} must be input and output USD per million tokens")
+            if (model, day) in seen:
+                raise ValueError(f"{model} has two prices from {day}")
+            seen.add((model, day))
+            out.append([model, day, float(r[2]), float(r[3])])
+        return out
 
     def update_cloud_settings(self, changes: dict) -> dict:
-        unknown = set(changes) - set(CLOUD_DEFAULTS)
+        unknown = set(changes) - set(CLOUD_DEFAULTS) - {"prices"}
         if unknown:
             raise ValueError(f"unknown cloud settings: {', '.join(sorted(unknown))}")
         for key in ("daily_limit_usd", "monthly_limit_usd"):
@@ -246,28 +268,30 @@ class EnrichDB:
                     raise ValueError(f"the cap for {model} must be [daily, monthly] USD, 0 or more")
                 if is_flash(model) and key == "model_limits":
                     raise ValueError(f"{model} is a Flash model: Flash models share the overall limits")
-        prices = changes.get("prices", {})
+        new_list = self._check_price_list(changes["price_list"]) if "price_list" in changes else None
+        # the older form: {model: [input, output]} sets one price for all time; null removes the model's prices
+        prices = changes.get("prices", {}) or {}
         if not isinstance(prices, dict):
             raise ValueError("prices must map a model name to [input, output] USD per million tokens")
         for model, pair in prices.items():
             if pair is None:
-                continue  # removes a stored price
+                continue
             if (not isinstance(pair, list) or len(pair) != 2
                     or any(isinstance(x, bool) or not isinstance(x, (int, float)) or x < 0 for x in pair)):
                 raise ValueError(f"price for {model} must be [input, output] USD per million tokens")
+        if prices:
+            rows = new_list if new_list is not None else self.cloud_settings()["price_list"]
+            rows = [r for r in rows if r[0] not in prices]
+            new_list = rows + [[m, ALWAYS, float(v[0]), float(v[1])] for m, v in prices.items() if v is not None]
         with self.lock:
             row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
             stored = json.loads(row[0]) if row else {}
-            stored_prices, price_from = stored.get("prices", {}), stored.get("price_from", {})
-            current = self.cloud_settings()["prices"]
-            for model, pair in prices.items():
-                if pair is None:
-                    stored_prices.pop(model, None)
-                    price_from.pop(model, None)
-                elif [float(pair[0]), float(pair[1])] != current.get(model):  # unchanged rows are sent back as is
-                    stored_prices[model] = [float(pair[0]), float(pair[1])]
-                    price_from[model] = time.strftime("%Y-%m-%d")
-            stored["price_from"] = price_from
+            if new_list is None and "price_list" not in stored:
+                new_list = self.cloud_settings()["price_list"]  # keeps an older one-price-per-model setting
+            stored.pop("prices", None)
+            stored.pop("price_from", None)
+            if new_list is not None:
+                stored["price_list"] = new_list
             stored_caps = stored.get("model_limits", {})
             for model, pair in (changes.get("model_limits") or {}).items():
                 if pair is None:
@@ -278,7 +302,6 @@ class EnrichDB:
                 stored["other_model_limit"] = [float(x) for x in changes["other_model_limit"]]
             stored.update({k: float(v) for k, v in changes.items()
                            if k in ("daily_limit_usd", "monthly_limit_usd")})
-            stored["prices"] = stored_prices
             stored["model_limits"] = stored_caps
             self.conn.execute("INSERT INTO config VALUES ('_cloud', ?) ON CONFLICT (name) DO UPDATE SET "
                               "settings = excluded.settings", (json.dumps(stored),))
@@ -287,7 +310,8 @@ class EnrichDB:
 
     def price(self, model: str, day: str = "") -> list[float]:
         """USD per million tokens [input, output] for a call on day (YYYY-MM-DD; default today)."""
-        return self._price_on(self.cloud_settings(), model, day or time.strftime("%Y-%m-%d"))
+        p = self._price_on(self.cloud_settings()["price_list"], model, day or time.strftime("%Y-%m-%d"))
+        return p if p is not None else FALLBACK_PRICE
 
     def record_usage(self, day: str, endpoint: str, model: str, operation: str, input_tokens: int,
                      output_tokens: int, user: int = 0, extra_usd: float = 0.0) -> float:

@@ -399,12 +399,13 @@ Web UI views (each is a shareable URL such as `#/search?q=...&note=<id>&s=<secti
   allow-list of admin calls to the enricher (`/api/v1/admin/...`), adding `ADMIN_TOKEN` itself over a private
   `admin` network; the browser never sees the token.
 
-Cloud spend is estimated from each response's token counts (thinking tokens count as output) and the per-model
-prices in enrich.db (`_cloud` config; unpriced models count at $2 / $12 per million so they hit the limits early).
-Each call's cost is worked out when it is made and stored, so a price change never alters earlier days or months.
-Announced price changes are dated (`PRICE_CHANGES` in `enrich/db.py`, such as Gemini 3.6 Flash doubling on
-2027-01-01): a call is charged at the price in effect on its day, unless a price saved in Settings on or after that
-day replaces it. Google bills `gemini-3.5-flash` as Gemini 3.6 Flash, so it carries 3.6 Flash's prices. When
+Cloud spend is estimated from each response's token counts (thinking tokens count as output) and the price list in
+enrich.db (`_cloud` config, `price_list`): rows of model, effective day, input and output USD per million tokens, edited
+in Settings › Spending and prices. A model can have several rows; a call is charged at its model's row with the latest
+effective day on or before the call's day, so an announced change (such as Gemini 3.6 Flash doubling on 2027-01-01) is
+a row with a future date. Each call's cost is worked out when it is made and stored, so editing the list never changes
+earlier days or months. Models with no row in effect count at $2 / $12 per million so they hit the limits early.
+Google bills `gemini-3.5-flash` as Gemini 3.6 Flash, so the defaults give it 3.6 Flash's prices. When
 the daily or monthly limit is reached, cloud endpoints report themselves unavailable and work falls back to local
 models or waits. The default cloud model is pinned (`gemini-3.5-flash-lite`), because `-latest` aliases can change
 model without notice.

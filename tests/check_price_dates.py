@@ -1,8 +1,10 @@
-"""Dated prices: a call is charged at the price in effect on its day; saving a price never changes recorded costs."""
+"""The price list: each model has prices from effective days; a call is charged at the price in effect on its day, and
+editing the list never changes recorded costs."""
+import json
 import tempfile
 from pathlib import Path
 
-from notesearch.enrich.db import EnrichDB
+from notesearch.enrich.db import ALWAYS, EnrichDB
 
 checks = 0
 
@@ -13,12 +15,21 @@ def ok(cond, what, got=None):
     checks += 1
 
 
+def fails(changes, what):
+    try:
+        edb.update_cloud_settings(changes)
+    except ValueError:
+        ok(True, what)
+        return
+    ok(False, what)
+
+
 edb = EnrichDB(Path(tempfile.mkdtemp()) / "enrich.db")
 
-# the announced change: 3.6 Flash prices before 2027-01-01, double from that day
+# the defaults: 3.5 Flash at 3.6 Flash's price, doubling on 2027-01-01
 ok(edb.price("gemini-3.5-flash", "2026-12-31") == [0.75, 3.75], "before the change", edb.price("gemini-3.5-flash", "2026-12-31"))
 ok(edb.price("gemini-3.5-flash", "2027-01-01") == [1.5, 7.5], "on the change's day", edb.price("gemini-3.5-flash", "2027-01-01"))
-ok(edb.price("gemini-3.5-flash-lite", "2027-06-01") == [0.30, 2.50], "a model with no change keeps its price")
+ok(edb.price("gemini-3.5-flash-lite", "2027-06-01") == [0.30, 2.50], "a model with one price keeps it")
 ok(edb.price("some-unpriced-model", "2026-12-01") == [2.0, 12.0], "unpriced: the fallback")
 
 # each call's cost is kept: December at the old price, January at the new one
@@ -26,33 +37,51 @@ dec = edb.record_usage("2026-12-20", "cloud", "gemini-3.5-flash", "ask", 1_000_0
 jan = edb.record_usage("2027-01-05", "cloud", "gemini-3.5-flash", "ask", 1_000_000, 0)
 ok(abs(dec - 0.75) < 1e-9 and abs(jan - 1.5) < 1e-9, "costs by day", (dec, jan))
 
-# saving the price shown (the Settings page sends every row back) does not date it, so the change still applies
-shown = edb.cloud_settings()["prices"]["gemini-3.5-flash"]
-edb.update_cloud_settings({"prices": {"gemini-3.5-flash": shown}})
-ok("gemini-3.5-flash" not in edb.cloud_settings()["price_from"], "an unchanged price is not dated")
-ok(edb.price("gemini-3.5-flash", "2027-01-02") == [1.5, 7.5], "the change still applies")
-
-# a new price saved before the change's day: the announced change still replaces it from its day
-edb.update_cloud_settings({"prices": {"gemini-3.5-flash": [0.5, 3.0]}})
-ok(edb.price("gemini-3.5-flash", "2026-12-31") == [0.5, 3.0], "the saved price applies before the change")
-ok(edb.price("gemini-3.5-flash", "2027-01-02") == [1.5, 7.5], "the change replaces a price saved before it")
-
-# a price saved on or after the change's day replaces the change
+# a saved list replaces the defaults: add a future price, drop the January one
 s = edb.cloud_settings()
-s["price_from"]["gemini-3.5-flash"] = "2027-01-03"
-ok(edb._price_on(s, "gemini-3.5-flash", "2027-02-01") == [0.5, 3.0], "a price saved after the change wins")
-
-# recorded costs never change when a price changes
-rows = {r["day"]: r["cost_usd"] for r in edb.usage_rows("2026-12-01")}
-ok(abs(rows["2026-12-20"] - 0.75) < 1e-9, "December's cost kept", rows)
-
-# the Settings payload: the price in effect today, plus the changes to show
+rows = [r for r in s["price_list"] if not (r[0] == "gemini-3.5-flash" and r[1] == "2027-01-01")]
+rows.append(["gemini-3.5-flash-lite", "2027-03-01", 0.40, 3.00])
+edb.update_cloud_settings({"price_list": rows})
+ok(edb.price("gemini-3.5-flash", "2027-02-01") == [0.75, 3.75], "a removed change no longer applies")
+ok(edb.price("gemini-3.5-flash-lite", "2027-02-28") == [0.30, 2.50], "the earlier price until the new day")
+ok(edb.price("gemini-3.5-flash-lite", "2027-03-01") == [0.40, 3.00], "the new price from its day")
 s = edb.cloud_settings()
-ok("price_changes" in s and s["price_changes"]["gemini-3.5-flash"][0][0] == "2027-01-01", "changes listed", s.get("price_changes"))
-try:
-    edb.update_cloud_settings({"price_changes": {}})
-    ok(False, "price_changes is not editable")
-except ValueError:
-    ok(True, "price_changes is not editable")
+ok(s["price_list"] == sorted(s["price_list"], key=lambda r: (r[0], r[1])), "the list comes back sorted")
+ok(s["prices"]["gemini-3.5-flash-lite"] == [0.30, 2.50], "prices: each model's price today", s["prices"])
+
+# recorded costs never change when prices change
+by_day = {r["day"]: r["cost_usd"] for r in edb.usage_rows("2026-12-01")}
+ok(abs(by_day["2027-01-05"] - 1.5) < 1e-9, "January's recorded cost kept", by_day)
+
+# a model whose only price starts later: unpriced (the fallback) until then, and not in today's prices
+edb.update_cloud_settings({"price_list": rows + [["model-later", "2999-01-01", 1.0, 1.0]]})
+ok(edb.price("model-later", "2026-12-01") == [2.0, 12.0], "before its first price: the fallback")
+ok("model-later" not in edb.cloud_settings()["prices"], "not priced today")
+
+# validation
+fails({"price_list": [["gemini-x", "12/1/2026", 1, 1]]}, "a day must be YYYY-MM-DD")
+fails({"price_list": [["gemini-x", "2026-02-30", 1, 1]]}, "a day must be a real date")
+fails({"price_list": [["gemini-x", "2026-12-01", -1, 1]]}, "no negative prices")
+fails({"price_list": [["", "2026-12-01", 1, 1]]}, "a model name is needed")
+fails({"price_list": [["gemini-x", "2026-12-01", 1, 1], ["gemini-x", "2026-12-01", 2, 2]]}, "one price per model and day")
+fails({"price_list": "gemini-x"}, "the list must be a list")
+
+# the older form still works: one price for all time, replacing the model's rows; null removes them
+edb.update_cloud_settings({"prices": {"gemini-3.5-flash-lite": [0.5, 4.0]}})
+ok([r for r in edb.cloud_settings()["price_list"] if r[0] == "gemini-3.5-flash-lite"] == [["gemini-3.5-flash-lite", ALWAYS, 0.5, 4.0]],
+   "prices: one row for all time")
+edb.update_cloud_settings({"prices": {"gemini-3.5-flash-lite": None}})
+ok(edb.price("gemini-3.5-flash-lite") == [2.0, 12.0], "prices: null removes the model's prices")
+
+# a database saved before the list: its one price per model is kept, for all time, next to the default changes
+old = EnrichDB(Path(tempfile.mkdtemp()) / "enrich.db")
+with old.lock:
+    old.conn.execute("INSERT INTO config VALUES ('_cloud', ?)", (json.dumps({"prices": {"gemini-3.5-flash-lite": [0.2, 2.0]}, "daily_limit_usd": 3.0}),))
+    old.conn.commit()
+ok(old.price("gemini-3.5-flash-lite", "2026-01-01") == [0.2, 2.0], "an older saved price is kept")
+ok(old.price("gemini-3.5-flash", "2027-01-02") == [1.5, 7.5], "with the default changes")
+old.update_cloud_settings({"daily_limit_usd": 4.0})
+stored = json.loads(old.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()[0])
+ok("prices" not in stored and ["gemini-3.5-flash-lite", ALWAYS, 0.2, 2.0] in stored["price_list"], "saved as a list", stored)
 
 print(f"check_price_dates: {checks} checks passed")

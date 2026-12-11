@@ -1513,47 +1513,84 @@ function endpointsCard(endpoints, cloudList) {
 // monthly cap (its own row, else the default for other models), so one expensive model can't use the whole budget.
 const isFlash = m => /flash/i.test(m || "");
 function pricesCard(cloud, cloudEp, cloudList) {
-  const st = cloud.settings, prices = st.prices, caps = st.model_limits || {}, spent = cloud.by_model || {};
-  const names = [...new Set([...Object.keys(prices), ...Object.keys(caps), ...(cloudEp ? [cloudEp.model] : [])])].sort();
+  const st = cloud.settings, prices = st.prices || {}, caps = st.model_limits || {}, spent = cloud.by_model || {};
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   const num0 = (v, step) => h("input", { type: "number", min: 0, step, value: v ?? "", style: "width:6em" });
-  const inputs = {};
+  const note = h("span", { class: "save-note" });
+
+  // the price list: one row per model and effective day; a call is charged at its model's latest row on or before its day
+  const listId = "price-models";
+  const models = h("datalist", { id: listId }, [...new Set([...cloudList, ...(st.price_list || []).map(r => r[0])])].sort().map(m => h("option", { value: m })));
+  const tbody = h("tbody");
+  const priceRows = [];
+  const status = () => {
+    const live = {};  // each model's row in effect today
+    for (const r of priceRows) {
+      const m = r.model.value.trim(), d = r.day.value;
+      if (m && d && d <= today && (!live[m] || d > live[m].day.value)) live[m] = r;
+    }
+    for (const r of priceRows) {
+      const m = r.model.value.trim(), d = r.day.value;
+      r.badge.textContent = !m || !d ? "" : d > today ? "scheduled" : live[m] === r ? "in effect" : "earlier";
+      r.badge.className = "badge" + (d > today ? " warn" : live[m] === r ? " okb" : "");
+    }
+  };
+  const addRow = row => {
+    const r = { model: h("input", { type: "text", list: listId, value: row[0], placeholder: "model", style: "width:15em", oninput: status }),
+      day: h("input", { type: "date", value: row[1], onchange: status }),
+      price: [num0(row[2], "0.01"), num0(row[3], "0.01")], badge: h("span", { class: "badge" }) };
+    r.tr = h("tr", null, h("td", null, r.model), h("td", null, r.day), h("td", null, r.price[0]), h("td", null, r.price[1]), h("td", null, r.badge),
+      h("td", null, h("button", { class: "btn small", title: "Remove this price", onclick: () => {
+        priceRows.splice(priceRows.indexOf(r), 1); r.tr.remove(); status(); } }, "Remove")));
+    priceRows.push(r);
+    tbody.append(r.tr);
+  };
+  for (const row of st.price_list || []) addRow(row);
+  status();
+  const priceTable = h("table", { class: "grid" },
+    h("thead", null, h("tr", null, ["Model", "Effective from", "Input", "Output", "", ""].map(t => h("th", null, t)))), tbody);
+
+  // caps and spend per model
+  const names = [...new Set([...(st.price_list || []).map(r => r[0]), ...Object.keys(caps), ...(cloudEp ? [cloudEp.model] : [])])].sort();
   const used = m => spent[m] || { today_usd: 0, month_usd: 0 };
-  // announced price changes still ahead (a price saved on or after a change's day replaces it)
-  const today = new Date().toISOString().slice(0, 10);
-  const scheduled = m => ((st.price_changes || {})[m] || []).filter(c => c[0] > today && !((st.price_from || {})[m] >= c[0]));
-  const rows = names.map(m => {
-    const pair = prices[m] || ["", ""], flash = isFlash(m), cap = caps[m] || null, u = used(m);
+  const capInputs = {};
+  const capRows = names.map(m => {
+    const flash = isFlash(m), cap = caps[m] || null, u = used(m), pr = prices[m];
     const eff = flash ? null : cap || st.other_model_limit;
-    inputs[m] = { price: [num0(pair[0], "0.01"), num0(pair[1], "0.01")],
-      cap: flash ? null : [num0(cap ? cap[0] : "", "0.5"), num0(cap ? cap[1] : "", "1")] };
-    if (inputs[m].cap) { inputs[m].cap[0].placeholder = st.other_model_limit[0]; inputs[m].cap[1].placeholder = st.other_model_limit[1]; }
+    capInputs[m] = flash ? null : [num0(cap ? cap[0] : "", "0.5"), num0(cap ? cap[1] : "", "1")];
+    if (capInputs[m]) { capInputs[m][0].placeholder = st.other_model_limit[0]; capInputs[m][1].placeholder = st.other_model_limit[1]; }
     const over = eff && (u.today_usd >= eff[0] || u.month_usd >= eff[1]);
     return h("tr", null,
-      h("td", null, m, prices[m] ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price"),
-        over ? h("span", { class: "badge warn", style: "margin-left:6px" }, "cap reached") : null,
-        ...scheduled(m).map(c => h("div", { class: "muted small" }, `From ${c[0]}: ${usd(c[1])} / ${usd(c[2])}`))),
-      h("td", null, inputs[m].price[0]), h("td", null, inputs[m].price[1]),
-      flash ? h("td", { colspan: 2, class: "muted small" }, "Flash: shares the overall limits") : h("td", null, inputs[m].cap[0]),
-      flash ? null : h("td", null, inputs[m].cap[1]),
+      h("td", null, m, pr ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price"),
+        over ? h("span", { class: "badge warn", style: "margin-left:6px" }, "cap reached") : null),
+      h("td", { class: "muted small" }, pr ? `${usd(pr[0])} / ${usd(pr[1])}` : "$2 / $12 (unpriced)"),
+      flash ? h("td", { colspan: 2, class: "muted small" }, "Flash: shares the overall limits") : h("td", null, capInputs[m][0]),
+      flash ? null : h("td", null, capInputs[m][1]),
       h("td", { class: "n" }, usd(u.today_usd), eff ? h("span", { class: "muted small" }, ` / ${usd(eff[0])}`) : null),
       h("td", { class: "n" }, usd(u.month_usd), eff ? h("span", { class: "muted small" }, ` / ${usd(eff[1])}`) : null));
   });
   const other = [num0(st.other_model_limit[0], "0.5"), num0(st.other_model_limit[1], "1")];
-  rows.push(h("tr", null, h("td", null, h("i", null, "Any other non-Flash model")), h("td", { colspan: 2, class: "muted small" }, "unpriced: counted at $2 / $12"),
+  capRows.push(h("tr", null, h("td", null, h("i", null, "Any other non-Flash model")), h("td", { class: "muted small" }, "unpriced: $2 / $12"),
     h("td", null, other[0]), h("td", null, other[1]), h("td"), h("td")));
-  const addSel = modelSelect("", cloudList.filter(m => !names.includes(m)), "Add a model…");
-  const note = h("span", { class: "save-note" });
+
   return card("Models: prices and caps",
-    "Prices (USD per million tokens) estimate spend; check Google's pricing page (ai.google.dev/gemini-api/docs/pricing); thinking tokens count as output. Each call's cost is worked out when it is made and kept, so a new price applies from today on and earlier months don't change; announced changes take effect on their day. Flash models share the overall daily and monthly limits above. Every other model also has its own cap per day and month (empty: the default for other models), so it can't use up the whole budget; its spend still counts toward the overall limits.",
-    h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Input", "Output", "Own cap / day", "Own cap / month", "Today", "This month"].map(t => h("th", null, t)))), h("tbody", null, rows)),
-    h("div", { class: "row" }, addSel,
+    "Prices are USD per million tokens (thinking tokens count as output); check Google's pricing page (ai.google.dev/gemini-api/docs/pricing). A model can have several prices, each from its own day: a call is charged at the price in effect on its day, so add a row with a future date when Google announces a change. Each call's cost is worked out when it is made and kept, so editing prices never changes earlier days or months.",
+    models, priceTable,
+    h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { addRow(["", today, "", ""]); status(); priceRows.at(-1).model.focus(); } }, "Add a price")),
+    h("h3", null, "Caps"),
+    h("p", { class: "sub" }, "Flash models share the overall daily and monthly limits above. Every other model also has its own cap per day and month (empty: the default for other models), so it can't use up the whole budget; its spend still counts toward the overall limits."),
+    h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Price today", "Own cap / day", "Own cap / month", "Today", "This month"].map(t => h("th", null, t)))), h("tbody", null, capRows)),
+    h("div", { class: "row" },
       h("button", { class: "btn primary", onclick: async () => {
-        const body = { prices: {}, model_limits: {}, other_model_limit: [+other[0].value || 0, +other[1].value || 0] };
-        for (const [m, x] of Object.entries(inputs)) {
-          if (x.price[0].value !== "" && x.price[1].value !== "") body.prices[m] = [+x.price[0].value, +x.price[1].value];
-          if (x.cap) body.model_limits[m] = x.cap[0].value !== "" && x.cap[1].value !== "" ? [+x.cap[0].value, +x.cap[1].value] : null;
+        const body = { price_list: [], model_limits: {}, other_model_limit: [+other[0].value || 0, +other[1].value || 0] };
+        for (const r of priceRows) {
+          const m = r.model.value.trim();
+          if (!m && !r.price[0].value && !r.price[1].value) continue;  // an empty added row
+          body.price_list.push([m, r.day.value, +r.price[0].value || 0, +r.price[1].value || 0]);
         }
-        if (addSel.value) body.prices[addSel.value] = [0, 0];
+        for (const [m, x] of Object.entries(capInputs)) {
+          if (x) body.model_limits[m] = x[0].value !== "" && x[1].value !== "" ? [+x[0].value, +x[1].value] : null;
+        }
         try { await send("PATCH", "/admin/cloud", body); flash(note, "Saved"); viewAdmin(); }
         catch (err) { flash(note, err.message, false); }
       } }, "Save prices and caps"), note));
