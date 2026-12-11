@@ -162,10 +162,31 @@ def _file_url(r: dict, path: str, line: int | None) -> str:
     return base
 
 
+FACET_FILES = 300  # facets count at most this many matching files ("300+")
+
+
+def _facets(user: int, terms: list[str], catalog: dict, path: str | None) -> dict:
+    """Matching files counted per repository and per language, most first, over every searchable repository and
+    language (so another one can be picked): {"repo": [[key, label, files]], "language": [[name, files]],
+    "capped": bool}."""
+    rows = _matching_files(user, [t for t in terms if len(t) >= 3], list(catalog), path, None, FACET_FILES)
+    short = [t.lower() for t in terms if len(t) < 3]
+    by_repo, by_lang = {}, {}
+    for r in rows:
+        if short and not all(t in r["content"].lower() for t in short):
+            continue
+        by_repo[r["repo"]] = by_repo.get(r["repo"], 0) + 1
+        if r["language"]:
+            by_lang[r["language"]] = by_lang.get(r["language"], 0) + 1
+    most = lambda d: sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))
+    return {"repo": [[k, catalog[k]["label"], n] for k, n in most(by_repo)],
+            "language": [[k, n] for k, n in most(by_lang)], "capped": len(rows) >= FACET_FILES}
+
+
 def search(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
-           limit: int = 20, context: int = 2, *, user: int) -> dict:
+           limit: int = 20, context: int = 2, *, user: int, facets: bool = False) -> dict:
     """Files containing every term (substring match, case-insensitive; terms need 3+ characters), best first,
-    with the matching lines."""
+    with the matching lines. facets: also {"facets": ...} (see _facets)."""
     terms = _terms(query)
     long_terms = [t for t in terms if len(t) >= 3]
     if not long_terms:
@@ -174,8 +195,12 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     keys = _resolve(repo, user)
     catalog = {r["key"]: r for r in repos(user=user)}
     allowed = [k for k in (keys or catalog) if k in catalog]
+    extra = {}
+    if facets and catalog:
+        with _lock:
+            extra["facets"] = _facets(user, terms, catalog, path)
     if not allowed:
-        return {"results": [], "total": 0}
+        return {"results": [], "total": 0, **extra}
     with _lock:
         rows = _matching_files(user, long_terms, allowed, path, language, limit * 3)
     lowered = [t.lower() for t in terms]
@@ -206,7 +231,7 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
         })
         if len(results) >= limit:
             break
-    return {"results": results, "total": len(results)}
+    return {"results": results, "total": len(results), **extra}
 
 
 def read_file(repo: str, path: str, start: int | None = None, end: int | None = None, *, user: int) -> dict:

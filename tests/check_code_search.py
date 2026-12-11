@@ -123,4 +123,19 @@ wait_ready(moved)
 names = {r[0] for r in moved.conn.execute("SELECT name FROM sqlite_master")}
 ok("files_fts" not in names and "files_ai" not in names, "the old full-text table and triggers are gone", names)
 ok(moved.index.count() == 1, "the index is built from the files already there")
+# facets: confirmed matches per repository and language, over every repository and language
+code.update(["github:acme/lib"], {"searchable": True, "index_code": True}, 1)
+sync(code, "github:acme/lib", [{"path": "lib/UserByIdCache.cs", "language": "C#", "content": "class Cache {}\n"}])
+sync(code, "github:acme/app", [
+    {"path": "src/users.py", "language": "Python", "content": "def getUserById(user_id): pass\n"},
+    {"path": "src/other.py", "language": "Python", "content": "user = 1\nherby = 2\n"},
+])
+publish(code)
+r = codesearch.search("UserBy", user=1, facets=True)
+ok(r["facets"]["repo"] == [["github:acme/app", "app", 1], ["github:acme/lib", "lib", 1]], "per repository", r["facets"])
+ok(sorted(r["facets"]["language"]) == [["C#", 1], ["Python", 1]], "per language (chance trigrams not counted)",
+   r["facets"])
+r = codesearch.search("UserBy", repo="lib", user=1, facets=True)
+ok(len(r["results"]) == 1 and len(r["facets"]["repo"]) == 2, "counts ignore the repository filter", r)
+ok("facets" not in codesearch.search("UserBy", user=1), "only when asked")
 print(f"{checks} checks: ALL CODE SEARCH CHECKS PASSED")

@@ -30,10 +30,22 @@ class Indexer:
         self.index_dir = cfg.data_dir / "index"
         self._reset_if_outdated()
         self.notes = notes_repo.SqliteNotesIndex(self.db_path)  # notes.db: one transaction per sync
+        # a search index of another format (e.g. new fields) is rebuilt from notes.db; notes.db itself stays
+        index_outdated = self.notes.get_meta("index_version") not in (None, INDEX_VERSION)
+        if index_outdated:
+            shutil.rmtree(self.index_dir, ignore_errors=True)
+        self.index = TantivyNotesIndex(self.index_dir)
+        self._republish = False  # publish even when nothing else changed
+        if index_outdated:
+            started = time.monotonic()
+            log.info("the search index is from version %s: rebuilding it from notes.db",
+                     self.notes.get_meta("index_version"))
+            self.index.rebuild(self.notes)
+            self._republish = True
+            log.info("search index rebuilt in %.0fs", time.monotonic() - started)
         self.notes.set_meta("schema_version", notes_repo.SCHEMA_VERSION)
         self.notes.set_meta("index_version", INDEX_VERSION)
         self.notes.commit()
-        self.index = TantivyNotesIndex(self.index_dir)
         self.blobs = cfg.published_dir / "blobs"
         self._enrichment = None  # (snapshot id, annotations by kind, vectors)
         self._model_of: dict[tuple[str, str], tuple] = {}  # (enricher, key) -> (model id, endpoint id)
@@ -48,7 +60,7 @@ class Indexer:
             shutil.rmtree(self.index_dir, ignore_errors=True)
             return
         versions = notes_repo.stored_versions(self.db_path)
-        if versions != (notes_repo.SCHEMA_VERSION, INDEX_VERSION):
+        if versions[0] != notes_repo.SCHEMA_VERSION:  # (a new search index version only rebuilds the index)
             log.info("stored data is from version %s, rebuilding from scratch", versions)
             notes_repo.remove(self.db_path)
             shutil.rmtree(self.index_dir, ignore_errors=True)
@@ -76,8 +88,9 @@ class Indexer:
         hub_changed = hub_id != self.notes.get_meta("hub_snapshot", "")
         enrich_id = self._enrichment_snapshot_id()
         enrichment_changed = enrich_id != self.notes.get_meta("enrich_snapshot")
-        if not changed and not removed and not first_publish and not enrichment_changed and not hub_changed:
+        if not changed and not removed and not first_publish and not enrichment_changed and not hub_changed                 and not self._republish:
             return False
+        self._republish = False
 
         items = {i: self.files.load(i) for i in changed}
         items = {i: it for i, it in items.items() if it is not None}

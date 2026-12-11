@@ -118,9 +118,11 @@ def _semantic(snap, text: str, user: int) -> list[str]:
 
 def search(query: str = "", person: str | None = None, on: str | None = None, after: str | None = None,
            before: str | None = None, notebook: str | None = None, kind: str | None = None,
-           limit: int = 10, offset: int = 0, *, user: int, thread: str | None = None) -> dict:
+           limit: int = 10, offset: int = 0, *, user: int, thread: str | None = None, facets: bool = False) -> dict:
     """Ranked sections: {"total": exact matches, "offset", "limit", "results": [...], "more": bool}.
-    thread: only the days of one chat (a result's "thread"), so a conversation is searched on its own."""
+    thread: only the days of one chat (a result's "thread"), so a conversation is searched on its own.
+    facets: also {"facets": {kind|notebook|person|month: [[value, sections], ...]}}, the word matches counted per
+    value; each facet ignores its own filter, so another value can be picked."""
     snap = snapshot()
     limit = max(1, min(int(limit), 50))
     offset = max(0, int(offset))
@@ -134,9 +136,9 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
             doc_ids = db.thread_docs(user, thread)
     text = (query or "").strip()
     by_meaning = _semantic(snap, text, user) if text else []
-    found = snap.search.search(keywords(text) if text else text,
-                               SearchFilters(user, person, start, end, notebook, kind, doc_ids), by_meaning,
-                               offset, limit)
+    words = keywords(text) if text else text
+    filters = SearchFilters(user, person, start, end, notebook, kind, doc_ids)
+    found = snap.search.search(words, filters, by_meaning, offset, limit)
     results = []
     with snap.notes() as db:
         for h in found["hits"]:
@@ -149,7 +151,10 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
                 "summary_model": _model(summary["name"], summary["local"]) if summary else None,
                 "thread": db.thread_of(h["doc_id"]),
             })
-    return {"total": found["total"], "offset": offset, "limit": limit, "results": results, "more": found["more"]}
+    out = {"total": found["total"], "offset": offset, "limit": limit, "results": results, "more": found["more"]}
+    if facets:
+        out["facets"] = {k: [list(v) for v in vs] for k, vs in snap.search.facets(words, filters).items()}
+    return out
 
 
 # ---------------------------------------------------------------- notes

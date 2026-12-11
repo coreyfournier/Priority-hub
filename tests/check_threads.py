@@ -124,4 +124,30 @@ r = api.get("/api/v1/search", params={"q": "vault-qa-01", "thread": hit["thread"
 ok(r["total"] == 2 and all(h["thread"] == hit["thread"] for h in r["results"]), "REST API", r)
 text = server.search_notes("vault-qa-01", thread=hit["thread"])
 ok("Chat with Priya Shah" not in text and "thread: teams:19:access" in text, "MCP tool", text)
+# facets: the word matches counted per kind, person, notebook and month; each ignores its own filter
+fac = core.search("vault-qa-01", user=OWNER, facets=True)["facets"]
+ok(fac["kind"] == [["chat", 3]], "kinds", fac)
+ok(dict(fac["person"]).get("Sam Rivera") == 3, "people", fac)
+ok(fac["month"] == [["2026-12", 3]], "months", fac)
+ok(core.search("vault-qa-01", user=OWNER, kind="chat", facets=True)["facets"]["kind"] == [["chat", 3]],
+   "a facet ignores its own filter")
+ok("facets" not in core.search("vault-qa-01", user=OWNER), "only when asked")
+ok("Matching sections by" not in server.search_notes("vault-qa-01"), "the MCP tool leaves out one-value facets")
+ok("Matching sections by kind: " in server.search_notes(""), "and says where the matches are when they differ")
+
+# a search index of an older format is rebuilt from notes.db, which stays
+conn = store.connect(cfg.data_dir / "notes.db")
+docs_before = conn.execute("SELECT count(*) FROM documents").fetchone()[0]
+conn.execute("UPDATE meta SET value = '3' WHERE key = 'index_version'")
+conn.commit()
+conn.close()
+ix.notes.close()
+ix = indexer.Indexer(cfg)
+ok(ix._republish, "an outdated search index is rebuilt and published")
+ok(ix.notes.get_meta("index_version") == indexer.INDEX_VERSION, "and marked current")
+ix.sync()
+conn = store.connect(cfg.data_dir / "notes.db")
+ok(conn.execute("SELECT count(*) FROM documents").fetchone()[0] == docs_before, "notes.db was kept")
+conn.close()
+ok(core.search("vault-qa-01", user=OWNER, thread=hit["thread"])["total"] == 2, "search works on the rebuilt index")
 print(f"{checks} checks: ALL THREAD CHECKS PASSED")

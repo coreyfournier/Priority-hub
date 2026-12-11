@@ -20,6 +20,7 @@ from ..store import CONNECTOR_TYPES, HUB_DEFAULTS, SYSTEM_SETTINGS, item_id  # n
 
 class HubRepository(Protocol):
     version: int  # bumped on every change that affects the published snapshot
+    settings_version: int  # bumped whenever settings change: what's worked out from them can be kept until then
     def repo(self, name: str): ...  # the repository for another area of hub.db (hub/repos)
     def repo(self, name: str): ...
     def users(self) -> list[dict]: ...
@@ -161,6 +162,7 @@ class SqliteHub:
         self.conn.commit()
         self.lock = threading.RLock()
         self.version = 0  # bumped on every change that affects the published snapshot
+        self.settings_version = 0  # bumped whenever settings change
         from ...persistence.sqlite import SqliteDatabase
         self.sql = SqliteDatabase(self.conn, self.lock)  # shared by the repositories of hub.db
         self._repos: dict = {}
@@ -274,6 +276,7 @@ class SqliteHub:
                                   "value = excluded.value",
                                   (SYSTEM if key in SYSTEM_SETTINGS else user, key, json.dumps(value)))
             self.conn.commit()
+            self.settings_version += 1
             self._changed()
         return self.settings(user)
 

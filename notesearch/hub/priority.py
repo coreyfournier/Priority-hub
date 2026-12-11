@@ -216,8 +216,13 @@ class Priorities:
     # ------------------------------------------------------------ next steps from meetings
 
     def my_names(self) -> list[str]:
-        names = [n.strip().lower() for n in self.settings_fn().get("my_names") or [] if n.strip()]
-        return names or sorted(self.owners)
+        """Read from settings again only after they change (this runs for every next step)."""
+        version = getattr(self.db, "settings_version", None)
+        memo = getattr(self, "_my_names_memo", None)
+        if version is None or memo is None or memo[0] != version:
+            memo = self._my_names_memo = (version, [n.strip().lower() for n in self.settings_fn().get("my_names") or []
+                                                    if n.strip()])
+        return memo[1] or sorted(self.owners)
 
     def is_mine(self, owner: str | None) -> bool:
         if not owner:

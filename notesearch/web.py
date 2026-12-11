@@ -2,7 +2,7 @@
 
 GET /api/v1                                   this list of endpoints
 GET /api/v1/status                            snapshot id and counts
-GET /api/v1/search?q=&person=&on=&after=&before=&notebook=&kind=&thread=&limit=&offset=
+GET /api/v1/search?q=&person=&on=&after=&before=&notebook=&kind=&thread=&facets=1&limit=&offset=
 GET /api/v1/notes/recent?limit=&offset=
 GET /api/v1/notes/{note_id}                   a whole note: text, sections, attachments, links, enrichment
 GET /api/v1/notes/{note_id}/images/{attachment_id}?full=1
@@ -13,7 +13,7 @@ GET /api/v1/notebooks
 GET /api/v1/sensitive                         documents the web UI blurs (may be sensitive), and ones you cleared
 GET /api/v1/action-items?days=&owner=&note_id=   next steps extracted from meetings, with owners
 GET /api/v1/repos                             searchable code repositories with aliases, project, version, status
-GET /api/v1/code/search?q=&repo=&path=&language=&limit=
+GET /api/v1/code/search?q=&repo=&path=&language=&facets=1&limit=
 GET /api/v1/code/file?repo=&path=&start=&end=
 GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher admin (forwarded; see ADMIN_ALLOWED)
 GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
@@ -95,7 +95,7 @@ def _search(request):
     return core.search(p.get("q", ""), p.get("person") or None, p.get("on") or None, p.get("after") or None,
                        p.get("before") or None, p.get("notebook") or None, p.get("kind") or None,
                        _int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0), user=_u(request),
-                       thread=p.get("thread") or None)
+                       thread=p.get("thread") or None, facets=_flag(p.get("facets")))
 
 
 def _recent(request):
@@ -144,7 +144,7 @@ def _link_candidates(request):
 def _code_search(request):
     p = request.query_params
     return codesearch.search(p.get("q", ""), p.get("repo") or None, p.get("path") or None, p.get("language") or None,
-                             _int(p.get("limit"), "limit", 20), user=_u(request))
+                             _int(p.get("limit"), "limit", 20), user=_u(request), facets=_flag(p.get("facets")))
 
 
 def _code_file(request):

@@ -56,11 +56,16 @@ class Reports:
         self._reading = threading.Lock()
         self._read_last = 0.0
         self.runs, self.items = db.repo("report_runs"), db.repo("items")
+        self._watched = None  # (settings version, names)
 
     # ------------------------------------------------------------ finding report messages
 
     def watched(self) -> list[str]:
-        return [w.strip() for w in self.settings_fn().get("report_watch") or [] if w.strip()]
+        """The watched report names; read from settings again only after they change (this runs for every message)."""
+        version = getattr(self.db, "settings_version", None)
+        if version is None or self._watched is None or self._watched[0] != version:
+            self._watched = (version, [w.strip() for w in self.settings_fn().get("report_watch") or [] if w.strip()])
+        return self._watched[1]
 
     def _match(self, text: str) -> str | None:
         first = text.split("\n", 1)[0].lower()

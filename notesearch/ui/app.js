@@ -488,12 +488,12 @@ async function viewSearch(params) {
   const more = h("div", { class: "more" });
   loading(results, "Searching…");
   async function page() {
-    const r = await api("/search", { q, ...f, limit: 20, offset });
+    const r = await api("/search", { q, ...f, limit: 20, offset, facets: offset === 0 ? 1 : "" });
     if (offset === 0) {
       results.replaceChildren(
         h("div", { class: "summary-line" }, r.results.length
           ? `${r.total} matching section${r.total === 1 ? "" : "s"}${r.more ? ", best first" : ""}` : ""),
-        list, more);
+        searchFacets(r.facets, q, f), list, more);
       if (!r.results.length) results.replaceChildren(h("div", { class: "empty" }, "No sections matched. Try fewer or different words, or only filters."));
     }
     const words = terms(q);
@@ -514,6 +514,30 @@ function searchChatButton(thread, title, q) {
   return h("button", { class: "chip", type: "button", title: "Search only this conversation, across all its days",
     onclick: e => { e.stopPropagation(); go("search", Object.fromEntries(Object.entries({ q: q || "", thread, chat: chatName(title) }).filter(([, v]) => v))); } },
     "Search this chat");
+}
+
+// Facet counts under the summary: each value narrows the search to it; the chosen one, clicked again, clears it
+function searchFacets(facets, q, f) {
+  if (!facets) return null;
+  const go2 = changes => go("search", Object.fromEntries(Object.entries({ q, ...f, ...changes }).filter(([, v]) => v)));
+  const monthRange = m => {
+    const [y, mo] = m.split("-").map(Number);
+    const next = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, "0")}`;
+    return { after: `${m}-01`, before: `${next}-01` };
+  };
+  const groups = [
+    ["Kind", facets.kind, v => kindLabel(v), v => f.kind === v, v => ({ kind: f.kind === v ? "" : v })],
+    ["Person", facets.person, v => v, v => f.person === v, v => ({ person: f.person === v ? "" : v })],
+    ["Notebook", facets.notebook, v => v, v => f.notebook === v, v => ({ notebook: f.notebook === v ? "" : v })],
+    ["Month", facets.month, v => new Date(`${v}-15`).toLocaleDateString(undefined, { month: "short", year: "numeric" }),
+     v => f.after === `${v}-01` && f.before === monthRange(v).before,
+     v => (f.after === `${v}-01` ? { after: "", before: "" } : monthRange(v))],
+  ].filter(([, vals]) => vals && vals.length);
+  if (!groups.length) return null;
+  return h("div", { class: "facets" }, groups.map(([label, vals, show, on, pick]) => h("div", { class: "facet-group" },
+    h("span", { class: "facet-label" }, label),
+    vals.slice(0, 8).map(([v, n]) => h("button", { type: "button", class: "chip" + (on(v) ? " active" : ""),
+      title: on(v) ? "Show all again" : `Only ${show(v)}`, onclick: () => go2(pick(v)) }, `${show(v)} `, h("span", { class: "count" }, n))))));
 }
 
 function resultCard(hit, words, q, inThread) {
@@ -2671,10 +2695,12 @@ async function viewCode(params) {
   }
   loading(out, "Searching code…");
   try {
-    const r = await api("/code/search", { q, repo, path, language, limit: 30 });
-    if (!r.results.length) return out.replaceChildren(h("div", { class: "empty" }, "No files matched. Each term must appear in the file (3+ characters)."));
+    const r = await api("/code/search", { q, repo, path, language, limit: 30, facets: 1 });
+    const facets = codeFacets(r.facets, { q, repo, path, lang: language });
+    if (!r.results.length) return out.replaceChildren(facets || "", h("div", { class: "empty" }, "No files matched. Each term must appear in the file (3+ characters)."));
     const words = q.toLowerCase().match(/"[^"]+"|\S+/g).map(w => w.replace(/"/g, "")).filter(w => w.length > 1);
     out.replaceChildren(h("div", { class: "summary-line" }, `${r.total} file${r.total === 1 ? "" : "s"}, best first`),
+      facets || "",
       h("ul", { class: "results" }, r.results.map(f => h("li", { class: "card code-card" },
         h("div", { class: "card-title" }, h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(f.repo, f.path, f.snippets[0]?.line, words); } }, f.path)),
         h("div", { class: "meta" }, h("span", { class: "badge meaning" }, f.repo_label),
@@ -2684,6 +2710,19 @@ async function viewCode(params) {
           f.url ? h("a", { href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open ↗") : null),
         f.snippets.map(sn => codeBlock(sn.text, sn.line, words))))));
   } catch (err) { failed(out, err); }
+}
+
+// Matching files per repository and language: each narrows the search to it; the chosen one, clicked again, clears it
+function codeFacets(facets, p) {
+  if (!facets || (!facets.repo.length && !facets.language.length)) return null;
+  const go2 = changes => go("code", Object.fromEntries(Object.entries({ ...p, ...changes }).filter(([, v]) => v)));
+  const plus = facets.capped ? "+" : "";
+  const group = (label, vals, key) => vals.length ? h("div", { class: "facet-group" }, h("span", { class: "facet-label" }, label),
+    vals.slice(0, 10).map(([v, show, n]) => h("button", { type: "button", class: "chip" + (p[key] === v ? " active" : ""),
+      title: p[key] === v ? "All again" : `Only ${show}`, onclick: () => go2({ [key]: p[key] === v ? "" : v }) },
+      `${show} `, h("span", { class: "count" }, `${n}${plus}`)))) : null;
+  return h("div", { class: "facets" }, group("Repository", facets.repo, "repo"),
+    group("Language", facets.language.map(([v, n]) => [v, v, n]), "lang"));
 }
 
 function codeBlock(text, firstLine, words, focusLine) {

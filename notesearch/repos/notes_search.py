@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from html import unescape
 from pathlib import Path
@@ -19,7 +19,7 @@ from typing import Protocol
 
 import tantivy
 
-INDEX_VERSION = "3"  # 3: user_id on every section
+INDEX_VERSION = "4"  # 4: fields for facet counts; 3: user_id on every section
 TEXT_FIELDS = ["title", "heading", "body", "people", "notebook", "tags", "enrichment"]
 FIELD_BOOSTS = {"title": 2.0, "heading": 2.0, "people": 2.0, "tags": 1.5, "notebook": 0.5, "enrichment": 0.7}
 RRF_K = 60  # reciprocal rank fusion: how much a top rank counts over a lower one
@@ -44,7 +44,15 @@ class NotesIndexWriter(Protocol):
     def copy_to(self, dest: Path) -> None: ...
 
 
+# facet: (index field, how many values, the filter it narrows, as SearchFilters fields)
+FACETS = {"kind": ("kind", 20, ("kind",)), "notebook": ("notebook_name", 20, ("notebook",)),
+          "person": ("person", 20, ("person",)), "month": ("month", 36, ("start", "end"))}
+
+
 class NotesSearchReader(Protocol):
+    def facets(self, text: str, filters: SearchFilters) -> dict[str, list[tuple[str, int]]]: ...
+    # sections matching the words, counted per value of each facet (kind, notebook, person, month YYYY-MM), most
+    # first (months newest first); each facet ignores its own filter, so another value can be picked
     def search(self, text: str, filters: SearchFilters, by_meaning: list[str], offset: int, limit: int) -> dict: ...
     # {"total": exact matches, "more": bool, "hits": [{doc_id, section_id, title, heading, date, notebook, kind,
     #  people (list), snippet, snippet_source, match ("", "related meaning" or "close spelling"), more_parts}]}
@@ -56,7 +64,7 @@ def _schema() -> tantivy.Schema:
     sb.add_text_field("section_id", stored=True, tokenizer_name="raw")
     sb.add_unsigned_field("user_id", stored=True, indexed=True, fast=True)  # whose: every search filters on it
     sb.add_text_field("doc_id", stored=True, tokenizer_name="raw")
-    sb.add_text_field("kind", stored=True, tokenizer_name="raw")
+    sb.add_text_field("kind", stored=True, tokenizer_name="raw", fast=True)
     sb.add_text_field("title", stored=True, tokenizer_name="en_stem")
     sb.add_text_field("heading", stored=True, tokenizer_name="en_stem")
     sb.add_text_field("body", stored=True, tokenizer_name="en_stem")
@@ -66,6 +74,10 @@ def _schema() -> tantivy.Schema:
     sb.add_text_field("enrichment", stored=True, tokenizer_name="en_stem")
     sb.add_date_field("date", stored=True, indexed=True, fast=True)
     sb.add_date_field("modified", stored=True, indexed=True, fast=True)
+    # for facet counts (fast fields: one value each, or one per person)
+    sb.add_text_field("notebook_name", stored=False, tokenizer_name="raw", fast=True)
+    sb.add_text_field("person", stored=False, tokenizer_name="raw", fast=True)
+    sb.add_text_field("month", stored=False, tokenizer_name="raw", fast=True)
     return sb.build()
 
 
@@ -85,8 +97,11 @@ def _section_document(doc: dict, section: dict, people: list[str], enrichment: s
         title=doc["title"] or "", heading=section["heading"] or "", body=section["text"] or "",
         people=" | ".join(people), notebook=doc["notebook"] or "", tags=" | ".join(json.loads(doc["tags"])),
         enrichment=enrichment, date=day(section["meeting_date"]),
-        modified=datetime.fromtimestamp(doc["modified"] or 0, timezone.utc))
+        modified=datetime.fromtimestamp(doc["modified"] or 0, timezone.utc),
+        notebook_name=doc["notebook"] or "", month=(section["meeting_date"] or "")[:7])
     d.add_unsigned("user_id", int(doc["user_id"]))
+    for p in people:
+        d.add_text("person", p)
     return d
 
 
@@ -226,6 +241,23 @@ class TantivyNotesSearch:
             html = (doc["body"][0] if doc["body"] else "")[:240]
         html = re.sub(r"</?b>", "**", html)
         return " ".join(unescape(html).split()), source
+
+    # ---- facets
+
+    def facets(self, text: str, filters: SearchFilters) -> dict[str, list[tuple[str, int]]]:
+        searcher = self.index.searcher()
+        words = self._text_query(text, fuzzy=False) if text else None
+        out = {}
+        for name, (field, size, own) in FACETS.items():
+            others = replace(filters, **{f: None for f in own})
+            q = self._combine([words, *self._filters(others)])
+            try:
+                res = searcher.aggregate(q, {"x": {"terms": {"field": field, "size": size}}})
+                out[name] = [(b["key"], b["doc_count"]) for b in res["x"]["buckets"] if b["key"]]
+            except Exception:
+                out[name] = []  # an index from before facets
+        out["month"].sort(reverse=True)
+        return out
 
     # ---- ranking
 

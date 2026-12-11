@@ -97,7 +97,7 @@ def search_notes(query: str = "", person: str | None = None, on: str | None = No
             this searches the whole conversation across its days (and only it).
     """
     r = _call(core.search, query, person, on, after, before, notebook, kind, limit, offset, user=_user(ctx),
-              thread=thread)
+              thread=thread, facets=offset == 0)
     if not r["results"]:
         return "No sections matched." + (" Try fewer or different words, or only filters." if query.strip() else "")
     lines = [f"{len(r['results'])} result(s) shown (offset {r['offset']}; {r['total']} exact section match(es)):"]
@@ -116,6 +116,11 @@ def search_notes(query: str = "", person: str | None = None, on: str | None = No
         lines.append(line)
     if r["more"]:
         lines.append(f"More results: use offset={r['offset'] + r['limit']}.")
+    if r.get("facets"):  # where the word matches are: a filter to narrow by
+        by = [f"{name}: " + ", ".join(f"{v} {n}" for v, n in vals[:8])
+              for name, vals in r["facets"].items() if len(vals) > 1]
+        if by:
+            lines.append("Matching sections by " + "; ".join(by) + ".")
     return "\n".join(lines)
 
 
