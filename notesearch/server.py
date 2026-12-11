@@ -76,7 +76,7 @@ def _call(fn, *args, **kwargs):
 @server.tool()
 def search_notes(query: str = "", person: str | None = None, on: str | None = None, after: str | None = None,
                  before: str | None = None, notebook: str | None = None, kind: str | None = None,
-                 limit: int = 10, offset: int = 0, ctx: Context = None) -> str:
+                 limit: int = 10, offset: int = 0, thread: str | None = None, ctx: Context = None) -> str:
     """Search note sections by words and/or filters. Returns sections with their note, date, people and a snippet.
 
     Args:
@@ -93,8 +93,11 @@ def search_notes(query: str = "", person: str | None = None, on: str | None = No
             doing about a Focus item).
         limit: Maximum number of results (1-50).
         offset: Number of results to skip, for paging.
+        thread: Only this chat: the "thread" a chat result shows. A Teams chat is stored one day per document, so
+            this searches the whole conversation across its days (and only it).
     """
-    r = _call(core.search, query, person, on, after, before, notebook, kind, limit, offset, user=_user(ctx))
+    r = _call(core.search, query, person, on, after, before, notebook, kind, limit, offset, user=_user(ctx),
+              thread=thread)
     if not r["results"]:
         return "No sections matched." + (" Try fewer or different words, or only filters." if query.strip() else "")
     lines = [f"{len(r['results'])} result(s) shown (offset {r['offset']}; {r['total']} exact section match(es)):"]
@@ -105,7 +108,8 @@ def search_notes(query: str = "", person: str | None = None, on: str | None = No
         people = f" | people: {' | '.join(h['people'])}" if h["people"] else ""
         line = (f"- {h['title'] or '(untitled)'}{heading}{f' ({tag})' if tag else ''}\n"
                 f"  {h['date']} | {h['notebook'] or 'no notebook'} | {h['kind']}{people}\n"
-                f"  note_id: {h['note_id']} | section_id: {h['section_id']}\n"
+                f"  note_id: {h['note_id']} | section_id: {h['section_id']}"
+                f"{' | thread: ' + h['thread'] if h.get('thread') else ''}\n"
                 f"  {'(from image/link text) ' if h['snippet_source'] == 'enrichment' else ''}{h['snippet']}")
         if h["summary"]:
             line += f"\n  Summary: {h['summary'][:400]}"

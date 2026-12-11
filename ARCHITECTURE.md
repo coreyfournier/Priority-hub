@@ -337,7 +337,13 @@ Processing per note:
 `notes.db` (SQLite, source of truth, rebuildable from Note Station):
 
 - `documents`: one row per item: source, category, title, notebook, tags, created, modified, meeting date,
-  attachments, to-do details, content fingerprint.
+  attachments, to-do details, content fingerprint, and for a chat its `thread`.
+- **Chat threads:** a Teams chat is stored one document per day ("<chat> (YYYY-MM-DD)"). Its `thread`
+  (`<connector>:<chat or channel id>`, from the item's metadata, set by the hub when it publishes) joins those days:
+  search's `thread` filter (REST `thread=`, the MCP tool's `thread`, the UI's **Search this chat**) finds sections in
+  that one conversation only, across all its days. The filter goes through `notes.db`, so the Tantivy index has no
+  thread field and needs no rebuild. Chats indexed before threads existed are read again once (`|thread` in the
+  signature).
 - `sections`: section id, document, order, heading, kind, meeting date, people, text, fingerprint.
 - `links`: section, URL, link text.
 - `people`: known names, where they were found, how often.

@@ -419,12 +419,17 @@ async function lookups() {
   return { people: peopleCache, notebooks: notebookCache };
 }
 
+// Search runs as you type: which box had the cursor, so the re-drawn page puts it back
+let searchCaret = null;
+
 async function viewSearch(params) {
   const q = params.get("q") || "";
   const f = {
     person: params.get("person") || "", notebook: params.get("notebook") || "",
     after: params.get("after") || "", before: params.get("before") || "", kind: params.get("kind") || "",
+    thread: params.get("thread") || "",
   };
+  const chat = params.get("chat") || "this chat";  // the thread's name, for the chip
   const { people, notebooks } = await lookups();
 
   const input = h("input", { type: "search", name: "q", value: q, placeholder: "Search your notes…  (words, \"exact phrase\", name)", autocomplete: "off", "aria-label": "Search" });
@@ -444,12 +449,37 @@ async function viewSearch(params) {
       h("label", null, "Before", h("input", { type: "date", name: "before", value: f.before })),
       h("label", null, "Kind", sel("kind", [["", "Any"], ["note", "Note"], ["one_on_one", "1:1"], ["todo", "To-do"], ["email", "Email"], ["meeting", "Meeting"], ["chat", "Teams chat"], ["transcript", "Transcript"], ["page", "Confluence"], ["work_item", "Work item"], ["pull_request", "Pull request"], ["document", "Document"]], f.kind)),
       Object.values(f).some(Boolean) ? h("a", { class: "clear", href: `#/search${q ? "?q=" + encodeURIComponent(q) : ""}` }, "Clear filters") : null,
-    ));
+    ),
+    f.thread ? h("div", { class: "filters" },
+      h("input", { type: "hidden", name: "thread", value: f.thread }), h("input", { type: "hidden", name: "chat", value: chat }),
+      h("span", { class: "chip", title: "Only this conversation, all its days" }, `In chat: ${chat} `,
+        h("button", { type: "button", class: "chip-x", title: "Search everything again", "aria-label": "Remove the chat filter",
+          onclick: () => go("search", Object.fromEntries(Object.entries({ q, ...f, thread: "" }).filter(([, v]) => v))) }, "×"))) : null);
   form.querySelectorAll("select, input[type=date]").forEach(el => el.addEventListener("change", () => form.requestSubmit()));
+  // typing searches after a short pause (in place of the current page in history, so Back isn't one step per word);
+  // Enter or the button still searches at once
+  let typing;
+  form.addEventListener("input", e => {
+    if (e.target.type === "date" || e.target.tagName === "SELECT" || e.isComposing) return;
+    clearTimeout(typing);
+    typing = setTimeout(() => {
+      const data = Object.fromEntries(new FormData(form));
+      const words = (data.q || "").trim();
+      if (words.length === 1) return;  // one letter matches nearly everything
+      if (words === q && (data.person || "") === f.person) return;
+      searchCaret = { name: e.target.name, start: e.target.selectionStart, end: e.target.selectionEnd };
+      go("search", data, true);
+    }, 350);
+  });
   const results = h("div", { class: "results-wrap" });
   mount(h("div", { class: "list-inner" }, form, results));
+  if (searchCaret) {
+    const box = form.elements[searchCaret.name];
+    if (box) { box.focus(); try { box.setSelectionRange(searchCaret.start, searchCaret.end); } catch { /* not a text box */ } }
+    searchCaret = null;
+  }
   if (!q && !Object.values(f).some(Boolean)) {
-    input.focus();
+    if (document.activeElement !== form.elements.person) input.focus();
     return showRecent(results, "Recently changed notes");
   }
 
@@ -467,7 +497,7 @@ async function viewSearch(params) {
       if (!r.results.length) results.replaceChildren(h("div", { class: "empty" }, "No sections matched. Try fewer or different words, or only filters."));
     }
     const words = terms(q);
-    for (const hit of r.results) list.append(resultCard(hit, words));
+    for (const hit of r.results) list.append(resultCard(hit, words, q, !!f.thread));
     more.replaceChildren(r.more ? h("button", { class: "btn", onclick: async e => {
       e.target.disabled = true; offset += 20; await page().catch(err => failed(more, err));
     } }, "Load more") : "");
@@ -476,7 +506,17 @@ async function viewSearch(params) {
   await page().catch(err => failed(results, err));
 }
 
-function resultCard(hit, words) {
+// A chat is stored one document per day, titled "<chat> (YYYY-MM-DD)": its name without the day
+const chatName = title => (title || "").replace(/\s*\(\d{4}-\d\d-\d\d\)$/, "");
+
+// Search one conversation (a chat's thread): all its days, and nothing else
+function searchChatButton(thread, title, q) {
+  return h("button", { class: "chip", type: "button", title: "Search only this conversation, across all its days",
+    onclick: e => { e.stopPropagation(); go("search", Object.fromEntries(Object.entries({ q: q || "", thread, chat: chatName(title) }).filter(([, v]) => v))); } },
+    "Search this chat");
+}
+
+function resultCard(hit, words, q, inThread) {
   const badges = [];
   if (hit.match === "related meaning") badges.push(h("span", { class: "badge meaning", title: "Matched by meaning, not exact words" }, "related"));
   if (hit.match === "close spelling") badges.push(h("span", { class: "badge", title: "Matched a close spelling" }, "close spelling"));
@@ -487,7 +527,8 @@ function resultCard(hit, words) {
     h("div", { class: "meta" },
       h("span", null, fmtDate(hit.date)), h("span", null, hit.notebook || "No notebook"),
       hit.kind !== "note" ? h("span", { class: "badge" }, kindLabel(hit.kind)) : null, ...badges,
-      hit.more_parts ? h("span", null, `+${hit.more_parts} more part${hit.more_parts > 1 ? "s" : ""}`) : null),
+      hit.more_parts ? h("span", null, `+${hit.more_parts} more part${hit.more_parts > 1 ? "s" : ""}`) : null,
+      hit.thread && !inThread ? searchChatButton(hit.thread, hit.title, q) : null),
     veil([hit.snippet ? h("div", { class: "snippet" },
       hit.snippet_source === "enrichment" ? h("span", { class: "badge", title: "The words matched text read from an image or a linked page" }, "in image / link") : null,
       hit.snippet_source === "enrichment" ? " " : null,
@@ -538,6 +579,7 @@ async function showNote(noteId, sectionId, query) {
       h("span", null, fmtDate(n.date)), h("span", null, n.notebook || "No notebook"),
       n.kind !== "note" ? h("span", { class: "badge" }, kindLabel(n.kind)) : null,
       h("span", { title: `Created ${n.created}` }, `Changed ${n.modified}`),
+      n.thread ? searchChatButton(n.thread, n.title, query) : null,
       n.url ? h("a", { href: n.url, target: "_blank", rel: "noopener noreferrer" }, "Open original ↗") : null,
       n.kind === "ai_document" && /doc:([0-9a-f]{12})$/.test(noteId) ? h("a", { href: `#/documents?id=${noteId.match(/doc:([0-9a-f]{12})$/)[1]}` }, "Open the document ›") : null,
       n.kind === "action_note" ? h("a", { href: `#/focus?show=notes&q=${encodeURIComponent(n.title || "")}` }, "Open in Focus notes ›") : null,

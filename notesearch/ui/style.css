@@ -135,6 +135,7 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1
   color: var(--text); border: 0; cursor: pointer;
 }
 .chip:hover { background: var(--accent-soft); color: var(--accent); }
+.chip-x { border: 0; background: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 0 0 2px; }
 .more { display: flex; justify-content: center; margin: 16px 0; }
 .empty, .error { color: var(--muted); padding: 40px 10px; text-align: center; }
 .error { color: var(--warn); }

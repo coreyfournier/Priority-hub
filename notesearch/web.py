@@ -2,7 +2,7 @@
 
 GET /api/v1                                   this list of endpoints
 GET /api/v1/status                            snapshot id and counts
-GET /api/v1/search?q=&person=&on=&after=&before=&notebook=&kind=&limit=&offset=
+GET /api/v1/search?q=&person=&on=&after=&before=&notebook=&kind=&thread=&limit=&offset=
 GET /api/v1/notes/recent?limit=&offset=
 GET /api/v1/notes/{note_id}                   a whole note: text, sections, attachments, links, enrichment
 GET /api/v1/notes/{note_id}/images/{attachment_id}?full=1
@@ -102,7 +102,8 @@ def _search(request):
     p = request.query_params
     return core.search(p.get("q", ""), p.get("person") or None, p.get("on") or None, p.get("after") or None,
                        p.get("before") or None, p.get("notebook") or None, p.get("kind") or None,
-                       _int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0), user=_u(request))
+                       _int(p.get("limit"), "limit", 20), _int(p.get("offset"), "offset", 0), user=_u(request),
+                       thread=p.get("thread") or None)
 
 
 def _recent(request):

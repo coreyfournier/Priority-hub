@@ -56,6 +56,21 @@ TOKEN_KEY = "notesearch.token"  # ASGI scope: the access token a request (or the
 VIA_KEY = "notesearch.via"      # and how: web, mcp, ingest or service
 COLLECTOR_VERSION = "1"
 
+def thread_of(item) -> str:
+    """The conversation an item is one day of: its connector and Teams chat or channel id ('' for anything else).
+    A chat is stored one item per day, so this is what joins its days for search."""
+    if item["kind"] != "chat":
+        return ""
+    try:
+        meta = json.loads(item["metadata"] or "{}")
+    except ValueError:
+        meta = {}
+    key = meta.get("chat_id") or meta.get("channel_id") or ""
+    if not key and "|" in (item["external_id"] or ""):
+        key = item["external_id"].rsplit("|", 1)[0]  # "<chat id>|<day>", "<team id>/<channel id>|<day>"
+    return f"{item['connector']}:{key}" if key else ""
+
+
 SNAPSHOT_SCHEMA = """
 CREATE TABLE docs (
     doc_id    TEXT PRIMARY KEY,  -- unique across people (users.scoped_id)
@@ -71,7 +86,8 @@ CREATE TABLE docs (
     people    TEXT NOT NULL,
     occurred  REAL NOT NULL,
     modified  REAL NOT NULL,
-    signature TEXT NOT NULL
+    signature TEXT NOT NULL,
+    thread    TEXT NOT NULL DEFAULT ''  -- the conversation it is a day of (a Teams chat or channel), for search
 );
 CREATE TABLE link_overrides (user_id INTEGER, transcript_id TEXT, section_id TEXT, action TEXT);
 CREATE TABLE sensitivity_marks (user_id INTEGER, doc_id TEXT, mark TEXT);
@@ -188,29 +204,30 @@ class Publisher:
                 body = r["body"]
                 if note:
                     body += (f"<p>{html.escape(note)}</p>" if r["format"] == "html" else f"\n\n{note}")
-                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                              (r["item_id"], user, r["connector"], connectors.get(r["connector"], ""), r["kind"],
                               r["title"], body, r["format"], r["url"], label or r["container"], r["people"],
                               r["occurred"], r["modified"],
-                              r["hash"] + (f"|{hashlib.sha1(note.encode()).hexdigest()[:10]}" if note else "")))
+                              r["hash"] + (f"|{hashlib.sha1(note.encode()).hexdigest()[:10]}" if note else ""),
+                              thread_of(r)))
             store = self._notes_of(user)
             if settings["index_notes"] and store:
                 for n in store.for_snapshot():
                     sig = f"{n['modified']:.3f}"
-                    conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
                                  (scoped_id(user, f"hub:{n['id']}"), user, "notes", "notes", "note", n["title"],
                                   n["body"], "markdown", "", n["notebook"], json.dumps([]), float(n["created"] or 0),
                                   float(n["modified"] or 0), sig))
             for d in documents_for_snapshot(self.db, user):
                 # the signature carries what the text is made of (DOCUMENT_TEXT), so the indexer reads every document
                 # again when that changes, not only ones updated since
-                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
                              (scoped_id(user, f"doc:{d['id']}"), user, "documents", "documents", "ai_document",
                               d["title"], d["text"], "markdown", "", "Documents", json.dumps([]),
                               float(d["created"]), float(d["updated"]), f"{d['updated']:.3f}|{DOCUMENT_TEXT}"))
             for n in action_notes_for_snapshot(self.db, user):
                 # a Focus note: what the person did about an item; titled with the item, so search shows which
-                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                conn.execute("INSERT INTO docs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
                              (scoped_id(user, f"act:{n['id']}"), user, "focus", "focus", "action_note",
                               n["title"] or " ".join(n["text"].split())[:80], n["text"], "markdown", "", "Focus notes", json.dumps([]),
                               float(n["created"]), float(n["created"]), f"{n['created']:.3f}|1"))

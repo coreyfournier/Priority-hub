@@ -220,5 +220,6 @@ def document(row, tz, owner_names: list[str]) -> tuple[dict, list[dict]]:
         "source": row["source"], "category": kind, "title": title, "notebook_id": None,
         "notebook": container, "tags": [], "created": int(row["occurred"] or 0), "modified": row["modified"],
         "meeting_date": mdate, "encrypted": 0, "text": full, "attachments": {}, "todo": {}, "url": row["url"],
+        "thread": row["thread"] if "thread" in row.keys() else "",
     }
     return doc, rows

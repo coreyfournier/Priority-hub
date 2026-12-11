@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS documents (
     text         TEXT NOT NULL DEFAULT '',
     attachments  TEXT NOT NULL DEFAULT '{}',
     todo         TEXT NOT NULL DEFAULT '{}',
-    url          TEXT NOT NULL DEFAULT ''  -- link to the original (email, chat, page) for hub documents
+    url          TEXT NOT NULL DEFAULT '',  -- link to the original (email, chat, page) for hub documents
+    thread       TEXT NOT NULL DEFAULT ''   -- the conversation a chat day belongs to (search within one chat)
 );
 CREATE INDEX IF NOT EXISTS documents_modified ON documents (user_id, modified);
 CREATE INDEX IF NOT EXISTS documents_date ON documents (user_id, meeting_date);
@@ -163,7 +164,9 @@ def connect(path: Path) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     from . import migrate
     migrate.add_columns(conn, {"section_enrichment": {"model_id": "INTEGER REFERENCES ai_models (model_id)",
-                                                      "endpoint_id": "INTEGER REFERENCES ai_endpoints (endpoint_id)"}})
+                                                      "endpoint_id": "INTEGER REFERENCES ai_endpoints (endpoint_id)"},
+                               "documents": {"thread": "TEXT NOT NULL DEFAULT ''"}})
+    conn.execute("CREATE INDEX IF NOT EXISTS documents_thread ON documents (user_id, thread) WHERE thread != ''")
     return conn
 
 
@@ -219,10 +222,10 @@ def put_document(conn, doc: dict, sections: list[dict]):
     delete_document(conn, doc["doc_id"])
     conn.execute(
         "INSERT INTO documents (doc_id, user_id, source, category, title, notebook_id, notebook, tags, created, "
-        "modified, meeting_date, encrypted, text, attachments, todo, url) VALUES (:doc_id, :user_id, :source, "
+        "modified, meeting_date, encrypted, text, attachments, todo, url, thread) VALUES (:doc_id, :user_id, :source, "
         ":category, :title, :notebook_id, :notebook, :tags, :created, :modified, :meeting_date, :encrypted, :text, "
-        ":attachments, :todo, :url)",
-        {"url": "", **doc, "tags": json.dumps(doc["tags"]), "attachments": json.dumps(doc["attachments"]),
+        ":attachments, :todo, :url, :thread)",
+        {"url": "", "thread": "", **doc, "tags": json.dumps(doc["tags"]), "attachments": json.dumps(doc["attachments"]),
          "todo": json.dumps(doc["todo"])})
     for s in sections:
         conn.execute(

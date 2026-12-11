@@ -215,14 +215,21 @@ def _people_list(value: str) -> list[str]:
 
 def search(query: str = "", person: str | None = None, on: str | None = None, after: str | None = None,
            before: str | None = None, notebook: str | None = None, kind: str | None = None,
-           limit: int = 10, offset: int = 0, *, user: int) -> dict:
-    """Ranked sections: {"total": exact matches, "offset", "limit", "results": [...], "more": bool}."""
+           limit: int = 10, offset: int = 0, *, user: int, thread: str | None = None) -> dict:
+    """Ranked sections: {"total": exact matches, "offset", "limit", "results": [...], "more": bool}.
+    thread: only the days of one chat (a result's "thread"), so a conversation is searched on its own."""
     snap = snapshot()
     index = snap.index
     searcher = index.searcher()
     limit = max(1, min(int(limit), 50))
     offset = max(0, int(offset))
     filters = _filters(index, person, on, after, before, notebook, kind, user)
+    if thread:
+        with snap.db() as db:
+            days = [r[0] for r in db.execute("SELECT doc_id FROM documents WHERE user_id = ? AND thread = ?",
+                                             (user, thread))]
+        # a chat is one document per day: its days are its documents (none: nothing matches)
+        filters.append(tantivy.Query.term_set_query(SCHEMA, "doc_id", days or ["(no such chat)"]))
     text = (query or "").strip()
     needed = offset + limit + 1  # one extra tells us whether there is a next page
     semantic_ids = _semantic(snap, text, user) if text else []
@@ -293,12 +300,14 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
                                  "AND e.enricher = 'summaries'",
                                  (g("section_id"),)).fetchone()
             snippet, source = _snippet(searcher, q, doc)
+            in_thread = db.execute("SELECT thread FROM documents WHERE doc_id = ?", (g("doc_id"),)).fetchone()
             results.append({
                 "note_id": g("doc_id"), "section_id": g("section_id"), "title": g("title"), "heading": g("heading"),
                 "date": f"{g('date'):%Y-%m-%d}", "notebook": g("notebook"), "kind": g("kind"),
                 "people": _people_list(g("people")), "snippet": snippet, "snippet_source": source, "match": match,
                 "more_parts": more, "summary": " ".join(summary[0].split()) if summary else "",
                 "summary_model": _model(summary["name"], summary["local"]) if summary else None,
+                "thread": in_thread[0] if in_thread else "",
             })
     return {"total": total, "offset": offset, "limit": limit, "results": results,
             "more": len(hits) > offset + limit}
@@ -339,7 +348,7 @@ def note(note_id: str, *, user: int) -> dict:
         "note_id": doc["doc_id"], "title": doc["title"] or "", "notebook": doc["notebook"] or "",
         "date": doc["meeting_date"], "created": fmt_time(doc["created"]), "modified": fmt_time(doc["modified"]),
         "kind": doc["category"], "tags": json.loads(doc["tags"]), "encrypted": encrypted,
-        "source": doc["source"], "url": doc["url"],
+        "source": doc["source"], "url": doc["url"], "thread": doc["thread"] if "thread" in doc.keys() else "",
         "people": sorted({p for s in sections for p in json.loads(s["people"])}),
         "todo": ({"done": bool(todo.get("done")), "due": fmt_time(due)[:10] if due else None,
                   "linked_note": linked_note} if doc["category"] == "todo" else None),

@@ -169,6 +169,8 @@ class Indexer:
         for doc_id, row in docs.items():
             # an HTML item's text depends on the converter too: a new conversion indexes it again
             sig = row["signature"] + (f"|html{textproc.HTML_TEXT_VERSION}" if row["format"] == "html" else "")
+            if "thread" in row.keys() and row["thread"]:
+                sig += "|thread"  # chats published before threads existed are read again once, to get theirs
             if known.get(doc_id) == sig:
                 continue
             user = row["user_id"] if "user_id" in row.keys() else OWNER
