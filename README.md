@@ -131,6 +131,7 @@ AGENT_TOKEN=...        # GPU offload agents (leave empty to turn them off)
 CLOUD_API_KEY=         # optional: Gemini API key for the cloud model
 OWNER_NAMES=Your Name  # your names as they appear in notes and chats (comma-separated)
 TZ=Europe/London       # your time zone
+GELF_URL=              # optional: udp://host.docker.internal:12201 sends logs to a Graylog GELF UDP input
 ```
 
 `.env` is in `.gitignore`. Keep it out of source control.

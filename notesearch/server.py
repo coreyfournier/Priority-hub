@@ -807,13 +807,15 @@ def run_http():
     if cfg.mcp_token and hub_url and len(admin_token) >= 32:
         threading.Thread(target=auth.import_env_token, args=(hub_url, admin_token, cfg.mcp_token),
                          name="import-mcp-token", daemon=True).start()
-    uvicorn.run(auth, host="0.0.0.0", port=cfg.mcp_port,
+    from . import logs
+    uvicorn.run(auth, host="0.0.0.0", port=cfg.mcp_port, log_config=logs.uvicorn_config("INFO"),
                 timeout_graceful_shutdown=3)  # open live-update streams never end by themselves
 
 
 def main():
     import threading
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from . import logs
+    logs.setup("mcp")
     threading.Thread(target=core.warm_up, name="warm-up", daemon=True).start()
     if cfg.mcp_transport == "http":
         run_http()

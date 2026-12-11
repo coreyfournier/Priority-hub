@@ -1,7 +1,7 @@
 # NoteSearch: search and local enrichment of Synology Note Station notes for Claude (see ARCHITECTURE.md).
 # Synology Container Manager project "notes", folder /volume1/docker/notes.
 # Secrets come from .env in the same folder: MCP_TOKEN, ADMIN_TOKEN, ENRICHER_ADMIN_TOKEN, LLM_TOKEN, AGENT_TOKEN,
-# INGEST_TOKEN (and optionally OWNER_NAMES, TZ).
+# INGEST_TOKEN (and optionally OWNER_NAMES, TZ, GELF_URL to send logs to Graylog).
 # Data that can't be recreated lives in ./data next to this file (back up this folder): data/hub (hub.db, code.db,
 # the new notes), data/enricher (enrich.db), data/collector; each service also writes nightly consistent copies of its
 # databases to its backups/ folder. Everything in named volumes is rebuilt automatically.
@@ -42,11 +42,13 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch:latest
     container_name: notesearch-mcp
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.server"]
     tmpfs: ["/tmp:size=1g"]         # the server copies the current snapshot here
     ports: ["8765:8765"]
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       MCP_TRANSPORT: http
       MCP_PORT: "8765"
       WEB_OPEN: "1"  # web UI and REST API without a token (LAN/VPN only); /mcp still needs MCP_TOKEN
@@ -71,6 +73,7 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch-enricher:latest
     container_name: notesearch-enricher
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.enricher"]
     cpuset: "0-3"                   # physical cores 0-1 (DSM does not support cpus:)
     cpu_shares: 256
@@ -78,6 +81,7 @@ services:
     ports: ["8766:8766"]
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       ADMIN_PORT: "8766"
       # its admin token (settings, prices, keys): ENRICHER_ADMIN_TOKEN, so the hub's ADMIN_TOKEN can't change them
       ADMIN_TOKEN: ${ENRICHER_ADMIN_TOKEN:?set ENRICHER_ADMIN_TOKEN in .env}
@@ -104,12 +108,14 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch:latest
     container_name: notesearch-hub
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.hub"]
     cpu_shares: 512
     ports: ["8767:8767"]            # collectors on other computers (e.g. a work PC) push here
     tmpfs: ["/tmp:size=1g"]         # SQLite's temporary files (large code uploads, index merges)
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       HUB_PORT: "8767"
       HUB_DATA_DIR: /hub-data
       HUB_OUT_DIR: /hub-published
@@ -135,12 +141,14 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch:latest
     container_name: notesearch-collector
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.collect", "--hub", "http://notesearch-hub:8767", "--name", "nas",
               "--state-dir", "/state"]
     cpu_shares: 256
     tmpfs: ["/tmp:size=1g"]         # downloaded repository archives while they're unpacked
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       INGEST_TOKEN: ${INGEST_TOKEN:-}
     volumes:
       - ./data/collector:/state       # where each connector got to, and its sign-ins

@@ -131,7 +131,8 @@ def main(argv=None) -> None:
     p.add_argument("--once", action="store_true", help="run every connector once and exit")
     p.add_argument("--check-every", type=int, default=60, help="seconds between checks for due connectors")
     a = p.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    from .. import logs
+    logs.setup("collector", "%(asctime)s %(levelname)s %(message)s")
     token = os.environ.get("INGEST_TOKEN", "")
     if not token and a.token_file:
         token = Path(a.token_file).expanduser().read_text(encoding="utf-8").strip()

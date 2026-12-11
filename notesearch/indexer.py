@@ -507,7 +507,8 @@ class Indexer:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from . import logs
+    logs.setup("indexer")
     cfg = config.load()
     indexer = Indexer(cfg)
     log.info("watching %s every %.0fs", cfg.notes_dir, cfg.poll_seconds)

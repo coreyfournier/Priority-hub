@@ -1374,7 +1374,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 def main() -> None:
     import uvicorn
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from .. import logs
+    logs.setup("hub")
     cfg = config.load()
     admin_token = os.environ.get("ADMIN_TOKEN", "")
     ingest_token = os.environ.get("INGEST_TOKEN", "")
@@ -1408,7 +1409,7 @@ def main() -> None:
     uvicorn.run(build_app(db, o.notes, publisher, admin_token, ingest_token, code, o.reviews, o.priorities, o.ask, o.day,
                           for_user=people.get, events=events),
                 host="0.0.0.0",
-                port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning",
+                port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning", log_config=logs.uvicorn_config(),
                 timeout_graceful_shutdown=3)  # open live-update streams never end by themselves
 
 

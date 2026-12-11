@@ -48,6 +48,16 @@ Rules that hold across the design:
 - Every store has exactly one writer. Readers only ever open published snapshots.
 - The server never writes and never calls out. Configuration changes go to the enricher's admin API.
 
+### Logs to Graylog
+
+Every service logs to stderr (`docker logs`, Container Manager). With `GELF_URL=udp://host.docker.internal:12201` in
+`.env`, the server, enricher, hub and NAS collector also send each record to a Graylog "GELF UDP" input
+(`notesearch/logs.py`, no extra library). Graylog's `source` is the service (`notesearch-hub`, `notesearch-enricher`,
+`notesearch-mcp`, `notesearch-collector`; `LOG_SOURCE` overrides it), and every message has `app: priority-hub`,
+`service`, `logger`, `level_name`, `thread`, `file`, `line` and `function`; an exception's traceback is the full message.
+Sending is UDP and never blocks or fails a service. uvicorn's errors go to Graylog too; its access lines stay on stderr.
+The indexer has no network, so its logs stay on stderr.
+
 ## Users
 
 Every person's data is kept apart, so more people can use one hub later without converting anything. For now there
