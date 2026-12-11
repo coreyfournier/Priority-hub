@@ -10,13 +10,11 @@ import json
 import logging
 import os
 import re
-from datetime import date, datetime, timedelta, timezone
-from html import unescape
-
-import tantivy
+from datetime import date, datetime, timedelta
 
 from . import config
-from .searchindex import FIELD_BOOSTS, SCHEMA, TEXT_FIELDS, SnapshotReader, day
+from .repos.notes_search import OPERATORS as _OPERATORS, SearchFilters
+from .searchindex import SnapshotReader
 from .users import OWNER
 
 log = logging.getLogger("notesearch.core")
@@ -26,7 +24,6 @@ LONG_NOTE_CHARS = 20000
 SEMANTIC_CANDIDATES = 50
 # bge-small: related sections score about 0.65-0.8, unrelated ones up to about 0.6
 SEMANTIC_MIN_SCORE = float(os.environ.get("SEMANTIC_MIN_SCORE", "0.62"))
-RRF_K = 60
 _vectors: dict[int, dict] = {}  # user -> {"snapshot", "ids", "matrix", "model"}
 
 # Common English words, dropped from plain-language queries so they don't match nearly every section
@@ -35,7 +32,6 @@ between both but by can could did do does doing down during each few for from fu
 hers him his how i if in into is it its itself just me more most my no nor not of off on once only or other our ours
 out over own same she should so some such than that the their them then there these they this those through to too
 under until up very was we were what when where which while who whom why will with would you your yours""".split())
-_OPERATORS = re.compile(r'["()*:^~]|\b(AND|OR|NOT)\b')
 _URL = re.compile(r"https?://\S+")
 # section kinds: Note Station notes and to-dos, plus documents from the hub (ingested sources and new notes)
 KINDS = ("note", "one_on_one", "todo", "email", "chat", "meeting", "transcript", "page", "work_item", "pull_request",
@@ -74,10 +70,6 @@ def fmt_time(epoch) -> str:
 
 def today() -> date:
     return datetime.now(cfg.tz).date()
-
-
-def _quote(text: str) -> str:
-    return '"' + text.replace("\\", " ").replace('"', " ").strip() + '"'
 
 
 def keywords(text: str) -> str:
@@ -122,93 +114,6 @@ def _semantic(snap, text: str, user: int) -> list[str]:
     return [ids[i] for i in top if scores[i] >= SEMANTIC_MIN_SCORE]
 
 
-def _text_query(index, query: str, fuzzy: bool):
-    kwargs = {"field_boosts": FIELD_BOOSTS}
-    if fuzzy:
-        kwargs["fuzzy_fields"] = {f: (False, 1, True) for f in TEXT_FIELDS}
-    try:
-        return index.parse_query(query, TEXT_FIELDS, **kwargs)
-    except ValueError:
-        q, _errors = index.parse_query_lenient(query, TEXT_FIELDS, **kwargs)
-        return q
-
-
-def _phrase_query(index, query: str):
-    """Sections where neighbouring query words appear side by side ("operating model"), or None.
-
-    Words are otherwise matched one by one, so a common word ("model") in a short heading can outscore the exact
-    phrase in a long text, e.g. text read from a screenshot. Phrase matches therefore get a ranking of their own.
-    """
-    words = re.findall(r"\w+", query)
-    if len(words) < 2 or _OPERATORS.search(query):
-        return None
-    pairs = " ".join(f'"{a} {b}"' for a, b in zip(words, words[1:]))
-    try:
-        return index.parse_query(pairs, TEXT_FIELDS, field_boosts=FIELD_BOOSTS)
-    except ValueError:
-        return None
-
-
-def _filters(index, person, on, after, before, notebook, kind, user: int):
-    filters = [tantivy.Query.term_query(SCHEMA, "user_id", user)]  # only the user's own sections, always
-    if person:
-        filters.append(index.parse_query(_quote(person), ["people"]))
-    start = parse_date(on, "on") or parse_date(after, "after")
-    end = (parse_date(on, "on") + timedelta(days=1)) if on else parse_date(before, "before")
-    if start or end:
-        filters.append(tantivy.Query.range_query(
-            SCHEMA, "date", tantivy.FieldType.Date,
-            day(start) if start else datetime(1970, 1, 1, tzinfo=timezone.utc),
-            day(end) if end else datetime(2200, 1, 1, tzinfo=timezone.utc),  # tantivy dates end in 2262
-            include_lower=True, include_upper=False))
-    if notebook:
-        filters.append(index.parse_query(_quote(notebook), ["notebook"]))
-    if kind:
-        if kind not in KINDS:
-            raise QueryError(f"kind must be one of: {', '.join(KINDS)}.")
-        filters.append(tantivy.Query.term_query(SCHEMA, "kind", kind))
-    return filters
-
-
-def _combine(parts):
-    parts = [p for p in parts if p is not None]
-    if not parts:
-        return tantivy.Query.all_query()
-    if len(parts) == 1:
-        return parts[0]
-    return tantivy.Query.boolean_query([(tantivy.Occur.Must, p) for p in parts])
-
-
-def _snippet_from(searcher, query, doc, field: str) -> str:
-    try:
-        gen = tantivy.SnippetGenerator.create(searcher, query, SCHEMA, field)
-        gen.set_max_num_chars(240)
-        return gen.snippet_from_doc(doc).to_html()
-    except Exception:
-        return ""
-
-
-def _snippet(searcher, query, doc) -> tuple[str, str]:
-    """(extract with matched words in **double asterisks**, where it came from: "note" or "enrichment").
-
-    When the words matched only in enrichment (text read from a screenshot, a linked page, a summary), the extract
-    comes from there, so the reader sees why the section matched.
-    """
-    html, source = _snippet_from(searcher, query, doc, "body"), "note"
-    if "<b>" not in html:
-        extra = _snippet_from(searcher, query, doc, "enrichment")
-        if "<b>" in extra:
-            html, source = extra, "enrichment"
-    if not html:
-        html = (doc["body"][0] if doc["body"] else "")[:240]
-    html = re.sub(r"</?b>", "**", html)
-    return " ".join(unescape(html).split()), source
-
-
-def _people_list(value: str) -> list[str]:
-    return [p.strip() for p in value.split(" | ") if p.strip()] if value else []
-
-
 # ---------------------------------------------------------------- search
 
 def search(query: str = "", person: str | None = None, on: str | None = None, after: str | None = None,
@@ -217,93 +122,34 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
     """Ranked sections: {"total": exact matches, "offset", "limit", "results": [...], "more": bool}.
     thread: only the days of one chat (a result's "thread"), so a conversation is searched on its own."""
     snap = snapshot()
-    index = snap.index
-    searcher = index.searcher()
     limit = max(1, min(int(limit), 50))
     offset = max(0, int(offset))
-    filters = _filters(index, person, on, after, before, notebook, kind, user)
-    if thread:
+    if kind and kind not in KINDS:
+        raise QueryError(f"kind must be one of: {', '.join(KINDS)}.")
+    start = parse_date(on, "on") or parse_date(after, "after")
+    end = (parse_date(on, "on") + timedelta(days=1)) if on else parse_date(before, "before")
+    doc_ids = None
+    if thread:  # a chat is one document per day: its days are its documents (none: nothing matches)
         with snap.notes() as db:
-            days = db.thread_docs(user, thread)
-        # a chat is one document per day: its days are its documents (none: nothing matches)
-        filters.append(tantivy.Query.term_set_query(SCHEMA, "doc_id", days or ["(no such chat)"]))
+            doc_ids = db.thread_docs(user, thread)
     text = (query or "").strip()
-    needed = offset + limit + 1  # one extra tells us whether there is a next page
-    semantic_ids = _semantic(snap, text, user) if text else []
-    text = keywords(text) if text else text
-
-    def collect(want):
-        if not text:
-            result = searcher.search(_combine(filters), want, count=True, order_by_field="date",
-                                     order=tantivy.Order.Desc)
-            candidates = [(addr, "") for _score, addr in result.hits]
-            return candidates, result.count, _combine(filters), len(result.hits) < want
-        exact_q = _combine([_text_query(index, text, fuzzy=False), *filters])
-        result = searcher.search(exact_q, want, count=True)
-        exact = [(searcher.doc(addr)["section_id"][0], addr) for _score, addr in result.hits]
-        # sections with query words side by side, ranked on their own (a subset of the word matches)
-        phrase = []
-        phrase_q = _phrase_query(index, text)
-        if phrase_q is not None:
-            phrase = [(searcher.doc(a)["section_id"][0], a)
-                      for _s, a in searcher.search(_combine([phrase_q, *filters]), want).hits]
-        # meaning-based matches, restricted to the same filters
-        meaning = []
-        close = semantic_ids[:want]
-        if close:
-            allowed_q = _combine([tantivy.Query.term_set_query(SCHEMA, "section_id", close), *filters])
-            found = {searcher.doc(a)["section_id"][0]: a for _s, a in searcher.search(allowed_q, len(close)).hits}
-            meaning = [(sid, found[sid]) for sid in close if sid in found]
-        # reciprocal rank fusion of the word, phrase and meaning rankings
-        scores, addrs = {}, {}
-        for ranking in (exact, phrase, meaning):
-            for rank, (sid, addr) in enumerate(ranking):
-                scores[sid] = scores.get(sid, 0) + 1 / (RRF_K + rank)
-                addrs[sid] = addr
-        exact_ids = {sid for sid, _ in exact} | {sid for sid, _ in phrase}
-        candidates = [(addrs[sid], "" if sid in exact_ids else "related meaning")
-                      for sid in sorted(scores, key=scores.get, reverse=True)]
-        # then close-spelling matches
-        fuzzy_q = _combine([_text_query(index, text, fuzzy=True), *filters])
-        fuzzy = searcher.search(fuzzy_q, want, count=False).hits
-        candidates += [(addr, "close spelling") for _s, addr in fuzzy
-                       if searcher.doc(addr)["section_id"][0] not in scores]
-        exhausted = len(result.hits) < want and len(fuzzy) < want
-        return candidates, result.count, exact_q if result.hits else fuzzy_q, exhausted
-
-    want = needed * 4
-    while True:
-        candidates, total, q, exhausted = collect(want)
-        hits, by_base = [], {}
-        for addr, match in candidates:
-            doc = searcher.doc(addr)
-            # long sections are stored in parts; collapse parts of one section into one hit
-            base = doc["section_id"][0].split(".p")[0]
-            if base in by_base:
-                by_base[base][2] += 1
-                continue
-            by_base[base] = entry = [doc, match, 0]
-            hits.append(entry)
-        if len(hits) >= needed or exhausted or want >= 5000:
-            break
-        want *= 4
-    page = hits[offset:offset + limit]
+    by_meaning = _semantic(snap, text, user) if text else []
+    found = snap.search.search(keywords(text) if text else text,
+                               SearchFilters(user, person, start, end, notebook, kind, doc_ids), by_meaning,
+                               offset, limit)
     results = []
     with snap.notes() as db:
-        for doc, match, more in page:
-            g = lambda f: doc[f][0] if doc[f] else ""
-            summary = db.summary(g("section_id"))
-            snippet, source = _snippet(searcher, q, doc)
+        for h in found["hits"]:
+            summary = db.summary(h["section_id"])
             results.append({
-                "note_id": g("doc_id"), "section_id": g("section_id"), "title": g("title"), "heading": g("heading"),
-                "date": f"{g('date'):%Y-%m-%d}", "notebook": g("notebook"), "kind": g("kind"),
-                "people": _people_list(g("people")), "snippet": snippet, "snippet_source": source, "match": match,
-                "more_parts": more, "summary": " ".join(summary["text"].split()) if summary else "",
+                "note_id": h["doc_id"], "section_id": h["section_id"], "title": h["title"], "heading": h["heading"],
+                "date": h["date"], "notebook": h["notebook"], "kind": h["kind"], "people": h["people"],
+                "snippet": h["snippet"], "snippet_source": h["snippet_source"], "match": h["match"],
+                "more_parts": h["more_parts"], "summary": " ".join(summary["text"].split()) if summary else "",
                 "summary_model": _model(summary["name"], summary["local"]) if summary else None,
-                "thread": db.thread_of(g("doc_id")),
+                "thread": db.thread_of(h["doc_id"]),
             })
-    return {"total": total, "offset": offset, "limit": limit, "results": results,
-            "more": len(hits) > offset + limit}
+    return {"total": found["total"], "offset": offset, "limit": limit, "results": results, "more": found["more"]}
 
 
 # ---------------------------------------------------------------- notes

@@ -15,7 +15,7 @@ from . import config, linker, sensitivity, sources, textproc
 from .repos import enrich_snapshot
 from .repos import notes as notes_repo
 from .notestation import DEFAULT_NOTEBOOK_NAME, ROOT_SUFFIX, Item, NoteStationFiles
-from .searchindex import INDEX_VERSION, IndexBuilder, publish
+from .searchindex import INDEX_VERSION, TantivyNotesIndex, publish
 from .users import OWNER
 
 log = logging.getLogger("notesearch.indexer")
@@ -33,7 +33,7 @@ class Indexer:
         self.notes.set_meta("schema_version", notes_repo.SCHEMA_VERSION)
         self.notes.set_meta("index_version", INDEX_VERSION)
         self.notes.commit()
-        self.index = IndexBuilder(self.index_dir)
+        self.index = TantivyNotesIndex(self.index_dir)
         self.blobs = cfg.published_dir / "blobs"
         self._enrichment = None  # (snapshot id, annotations by kind, vectors)
         self._model_of: dict[tuple[str, str], tuple] = {}  # (enricher, key) -> (model id, endpoint id)
@@ -145,7 +145,7 @@ class Indexer:
         self.index.update(self.notes, touched - removed, removed)
         self.index.collect_garbage()
         self._copy_blobs(touched - removed)
-        snap = publish(self.index_dir, self.notes, self.cfg.published_dir)
+        snap = publish(self.index, self.notes, self.cfg.published_dir)
         log.info("synced %d changed and %d removed items in %.1fs, published snapshot %s",
                  len(changed), len(removed), time.monotonic() - started, snap)
         return True

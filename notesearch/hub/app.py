@@ -116,9 +116,11 @@ class Publisher:
             snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             tmp = snaps / f".{snap_id}"
             tmp.mkdir()
-            self.code.publish(tmp / "code.db")
-            os.chmod(tmp / "code.db", 0o644)
-            os.chmod(tmp, 0o755)
+            self.code.publish(tmp)  # code.db and the search index
+            for root, dirs, files in os.walk(tmp):
+                os.chmod(root, 0o755)
+                for f in files:
+                    os.chmod(os.path.join(root, f), 0o644)
             tmp.rename(snaps / snap_id)
             new = self.out / "code" / ".CURRENT.tmp"
             new.write_text(snap_id)

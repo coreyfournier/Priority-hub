@@ -1,9 +1,11 @@
-"""code.db in SQLite: the repository catalog and the repositories' code with an FTS5 trigram index (see hub/code.py).
+"""code.db in SQLite: the repository catalog and the repositories' code (see hub/code.py). Code search is a separate
+index (repos/code_index.py) that this store keeps in step as files arrive and go.
 
-The whole database is published as a snapshot (a SQLite backup) that the search server opens read-only."""
+A code snapshot is a copy of code.db (a SQLite backup, which the search server opens read-only) and of the index."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -15,6 +17,9 @@ from typing import Protocol
 from ...persistence import sqlite_migrate as migrate
 from ...users import OWNER
 from ..code import MAX_FILE_CHARS, STATUSES, USER_FIELDS, repo_label  # noqa: F401
+
+
+log = logging.getLogger("notesearch.hub")
 
 
 class CodeRepository(Protocol):
@@ -34,7 +39,7 @@ class CodeRepository(Protocol):
     def add_files(self, sync: str, files: list[dict], user: int = OWNER) -> int: ...
     def end(self, sync: str, message: str = "", user: int = OWNER) -> dict: ...
     def code_problem(self, key: str, message: str, user: int = OWNER) -> None: ...
-    def publish(self, dest: Path) -> None: ...
+    def publish(self, dest: Path) -> None: ...  # a folder: code.db and the search index
 
 
 SCHEMA = """
@@ -84,23 +89,12 @@ CREATE TABLE IF NOT EXISTS files (
     sync     TEXT NOT NULL DEFAULT '',
     UNIQUE (user_id, repo, path)
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(path, content, content='files', content_rowid='id',
-                                                       tokenize='trigram');
-CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
-    INSERT INTO files_fts (rowid, path, content) VALUES (new.id, new.path, new.content);
-END;
-CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
-    INSERT INTO files_fts (files_fts, rowid, path, content) VALUES ('delete', old.id, old.path, old.content);
-END;
-CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE OF path, content ON files BEGIN
-    INSERT INTO files_fts (files_fts, rowid, path, content) VALUES ('delete', old.id, old.path, old.content);
-    INSERT INTO files_fts (rowid, path, content) VALUES (new.id, new.path, new.content);
-END;
 """
 
 
 class SqliteCodeStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, index=None):
+        """index: the code search index to keep in step (a CodeIndexWriter, repos/code_index.py); None: no search."""
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.conn = sqlite3.connect(path, check_same_thread=False)
@@ -108,10 +102,62 @@ class SqliteCodeStore:
         self.conn.execute("PRAGMA journal_mode = WAL")
         # each person's repositories and code are their own (two people may both have the same repository)
         migrate.add_users(self.conn, SCHEMA, ("repos", "files"))
+        self._drop_fts()
         self.lock = threading.RLock()
         self.version = 0          # code or catalog changed: publish a new code snapshot
         self.catalog_version = 0  # catalog changed: re-annotate ingested items in the sources snapshot
         self.syncs: dict[str, dict] = {}
+        self.index = index
+        self.index_ready = threading.Event()
+        if index is not None:
+            threading.Thread(target=self._check_index, name="code-index", daemon=True).start()
+        else:
+            self.index_ready.set()
+
+    def _drop_fts(self) -> None:
+        """code.db from before the search index moved out: its SQLite full-text table goes (and the space with it)."""
+        if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'files_fts'").fetchone():
+            log.info("code.db: dropping the old full-text table (code search has its own index now)")
+            for trigger in ("files_ai", "files_ad", "files_au"):
+                self.conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            self.conn.execute("DROP TABLE files_fts")
+            self.conn.commit()
+            self.conn.execute("VACUUM")
+
+    # ------------------------------------------------------------ the search index
+
+    def _files_for_index(self, where: str = "", args=()) -> list[dict]:
+        return [dict(r) for r in self.conn.execute(
+            f"SELECT id, user_id AS user, repo, path, language, content FROM files {where}", args)]
+
+    def _check_index(self) -> None:
+        """Rebuild the search index from code.db when it was never built (or built differently), or when it holds a
+        different number of files (a restart in the middle of a sync)."""
+        from ...repos.code_index import INDEX_VERSION
+        try:
+            with self.lock:
+                files = self.conn.execute("SELECT count(*) FROM files").fetchone()[0]
+            if self.index.version() == INDEX_VERSION and self.index.count() == files:
+                return
+            log.info("rebuilding the code search index from code.db (%d files)", files)
+            started = time.monotonic()
+            self.index.reset()
+            last = 0
+            while True:  # in batches, so memory stays small and syncs aren't held up
+                with self.lock:
+                    batch = self._files_for_index("WHERE id > ? ORDER BY id LIMIT 500", (last,))
+                if not batch:
+                    break
+                self.index.put(batch)
+                last = batch[-1]["id"]
+            self.index.mark_built()
+            with self.lock:
+                self.version += 1  # publish a snapshot with it
+            log.info("code search index rebuilt: %d files in %.0fs", self.index.count(), time.monotonic() - started)
+        except Exception:
+            log.exception("rebuilding the code search index failed")
+        finally:
+            self.index_ready.set()
 
     # ------------------------------------------------------------ catalog
 
@@ -268,22 +314,28 @@ class SqliteCodeStore:
         s = self.syncs.get(sync)
         if not s or s["user"] != user:
             raise ValueError("unknown or expired sync; start again")
-        n = 0
+        n, changed = 0, []
         with self.lock:
             for f in files:
                 path, content = str(f.get("path") or ""), f.get("content")
                 if not path or not isinstance(content, str) or len(content) > MAX_FILE_CHARS:
                     continue
-                self.conn.execute(
+                cur = self.conn.execute(
                     "INSERT INTO files (user_id, repo, path, language, size, content, sync) VALUES (?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (user_id, repo, path) DO UPDATE SET language = excluded.language, size = excluded.size, "
                     "content = excluded.content, sync = excluded.sync WHERE files.content != excluded.content",
                     (user, s["key"], path[:1000], str(f.get("language") or "")[:40], len(content), content, sync))
+                if cur.rowcount:  # new or changed: (re)indexed below
+                    changed.append(path[:1000])
                 # unchanged files: only mark them as seen in this sync (no reindexing)
                 self.conn.execute("UPDATE files SET sync = ? WHERE user_id = ? AND repo = ? AND path = ? AND sync != ?",
                                   (sync, user, s["key"], path[:1000], sync))
                 n += 1
             self.conn.commit()
+            if changed and self.index is not None:
+                marks = ",".join("?" * len(changed))
+                self.index.put(self._files_for_index(f"WHERE user_id = ? AND repo = ? AND path IN ({marks})",
+                                                     (user, s["key"], *changed)))
         s["files"] += n
         return n
 
@@ -293,8 +345,12 @@ class SqliteCodeStore:
             raise ValueError("unknown or expired sync")
         del self.syncs[sync]
         with self.lock:
+            gone = [r[0] for r in self.conn.execute("SELECT id FROM files WHERE user_id = ? AND repo = ? AND sync != ?",
+                                                    (user, s["key"], sync))]
             removed = self.conn.execute("DELETE FROM files WHERE user_id = ? AND repo = ? AND sync != ?",
                                         (user, s["key"], sync)).rowcount
+            if self.index is not None:
+                self.index.delete(gone)
             files, size = self.conn.execute("SELECT count(*), coalesce(sum(size), 0) FROM files WHERE user_id = ? AND "
                                             "repo = ?", (user, s["key"])).fetchone()
             self.conn.execute("UPDATE repos SET indexed_commit = ?, indexed_branch = ?, indexed_at = ?, files = ?, "
@@ -311,14 +367,19 @@ class SqliteCodeStore:
 
     def _drop_code(self, key: str, user: int) -> None:
         n = self.conn.execute("DELETE FROM files WHERE user_id = ? AND repo = ?", (user, key)).rowcount
+        if n and self.index is not None:
+            self.index.delete_repo(user, key)
         if n:
             self.conn.execute("UPDATE repos SET indexed_commit = '', files = 0, bytes = 0 WHERE user_id = ? AND key = ?",
                               (user, key))
 
     def publish(self, dest: Path) -> None:
+        """A snapshot in the folder dest: code.db, and the search index (once it is built) in dest/index."""
         with self.lock:
             self.conn.commit()
-            out = sqlite3.connect(dest)
+            out = sqlite3.connect(dest / "code.db")
             self.conn.backup(out)
             out.execute("PRAGMA journal_mode = DELETE")
             out.close()
+            if self.index is not None and self.index_ready.is_set():
+                self.index.copy_to(dest / "index")

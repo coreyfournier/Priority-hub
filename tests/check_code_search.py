@@ -1,0 +1,126 @@
+"""Code search on its own index (repos/code_index.py): any 3+ character piece of text in a file or its path, every term
+required, trigrams that only come together by chance left out, the path weighted above the content, the filters,
+each person's code their own, the index kept in step as files arrive and go, rebuilt after a restart in the middle of
+a sync, and code.db from before (with SQLite's full-text table) moved over."""
+import os
+import sqlite3
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(tempfile.mkdtemp())
+os.environ.update(HUB_PUBLISHED_DIR=str(ROOT / "pub"), CODE_LOCAL_DIR=str(ROOT / "local"))
+
+from notesearch import codesearch  # noqa: E402
+from notesearch.core import QueryError  # noqa: E402
+from notesearch.hub.code import CodeStore  # noqa: E402
+
+checks = 0
+
+
+def ok(cond, what, got=None):
+    global checks
+    assert cond, f"{what}: {got!r}"
+    checks += 1
+
+
+def wait_ready(code):
+    assert code.index_ready.wait(60), "the index was never ready"
+
+
+def publish(code):
+    snap = f"{time.time_ns()}"
+    dest = ROOT / "pub" / "code" / "snapshots" / snap
+    dest.mkdir(parents=True)
+    code.publish(dest)
+    (ROOT / "pub" / "code" / "CURRENT").write_text(snap)
+
+
+def sync(code, key, files, user=1):
+    s = code.begin("github", key, "c1", user)
+    code.add_files(s, files, user)
+    return code.end(s, "", user)
+
+
+code = CodeStore(ROOT / "hub" / "code.db")
+wait_ready(code)
+for user in (1, 2):
+    code.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"},
+                               {"key": "github:acme/lib", "full_name": "acme/lib", "name": "lib"}], user)
+    code.update(["github:acme/app", "github:acme/lib"], {"searchable": True, "index_code": True}, user)
+sync(code, "github:acme/app", [
+    {"path": "src/users.py", "language": "Python", "content": "def getUserById(user_id):\n    return db.get(user_id)\n"},
+    {"path": "src/other.py", "language": "Python", "content": "user = 1\nherby = 2  # all the trigrams are here, but apart\n"},
+    {"path": "docs/notes.md", "language": "Markdown", "content": "Nothing to see.\n"},
+])
+sync(code, "github:acme/lib", [{"path": "lib/UserByIdCache.cs", "language": "C#", "content": "class Cache {}\n"}])
+sync(code, "github:acme/app", [{"path": "secret.py", "content": "def getUserById(): other_persons_code()\n"}], user=2)
+publish(code)
+
+found = lambda q, **k: [(r["repo"], r["path"]) for r in codesearch.search(q, user=1, **k)["results"]]
+got = found("UserBy")
+ok(set(got) == {("github:acme/app", "src/users.py"), ("github:acme/lib", "lib/UserByIdCache.cs")},
+   "a piece of an identifier, in content or path; trigrams only together by chance are left out", got)
+ok(got[0] == ("github:acme/lib", "lib/UserByIdCache.cs"), "a match in the path ranks first", got)
+ok(found("getuserbyid") == [("github:acme/app", "src/users.py")], "case doesn't matter")
+ok(found("UserBy user_id") == [("github:acme/app", "src/users.py")], "every term is needed")
+ok(found("UserBy", repo="lib") == [("github:acme/lib", "lib/UserByIdCache.cs")], "one repository")
+ok(found("UserBy", language="python") == [("github:acme/app", "src/users.py")], "one language")
+ok(found("UserBy", path="src/*.py") == [("github:acme/app", "src/users.py")], "a path pattern")
+ok(found("other_persons_code") == [], "someone else's code is theirs")
+r = codesearch.search("UserBy", user=1)["results"][0]
+ok(r["matches"] >= 0 and r["snippets"] is not None, "results keep their snippets", r)
+try:
+    codesearch.search("db", user=1)
+    ok(False, "terms under 3 characters alone are refused")
+except QueryError:
+    ok(True, "")
+ok(codesearch.read_file("app", "src/users.py", user=1)["path"] == "src/users.py", "a file is still read whole")
+
+# a later sync: a file gone and a file changed
+sync(code, "github:acme/app", [
+    {"path": "src/users.py", "language": "Python", "content": "def getAccountById(account_id):\n    pass\n"},
+    {"path": "docs/notes.md", "language": "Markdown", "content": "Nothing to see.\n"},
+])
+publish(code)
+ok(found("UserBy") == [("github:acme/lib", "lib/UserByIdCache.cs")], "changed and removed files leave the index")
+ok(found("AccountBy") == [("github:acme/app", "src/users.py")], "changed files are found by their new text")
+
+# a repository no longer searchable: its code goes, from the index too
+code.update(["github:acme/lib"], {"searchable": False}, 1)
+publish(code)
+ok(found("UserBy") == [], "a repository taken out of search")
+
+# a restart in the middle of a sync: the index no longer matches code.db, so it is rebuilt
+s = code.begin("github", "github:acme/app", "c2", 1)
+code.add_files(s, [{"path": "src/new.py", "content": "def freshFunction(): pass\n"}], 1)
+code.index.delete_repo(1, "github:acme/app")  # as if the index lost what it had been sent
+code.conn.close()
+code = CodeStore(ROOT / "hub" / "code.db")
+wait_ready(code)
+ok(code.index.count() == code.conn.execute("SELECT count(*) FROM files").fetchone()[0], "rebuilt from code.db")
+publish(code)
+ok(found("freshFunction") == [("github:acme/app", "src/new.py")], "and searchable again")
+
+# code.db from before: its SQLite full-text table and triggers go, and the index is built from the files
+old = ROOT / "old" / "code.db"
+old.parent.mkdir()
+conn = sqlite3.connect(old)
+from notesearch.hub.repos.code import SCHEMA  # noqa: E402
+conn.executescript(SCHEMA)
+conn.executescript("""
+CREATE VIRTUAL TABLE files_fts USING fts5(path, content, content='files', content_rowid='id', tokenize='trigram');
+CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
+    INSERT INTO files_fts (rowid, path, content) VALUES (new.id, new.path, new.content);
+END;
+""")
+conn.execute("INSERT INTO files (user_id, repo, path, language, size, content) VALUES (1, 'github:acme/app', 'x.py', "
+             "'Python', 10, 'legacyThing = 1')")
+conn.commit()
+conn.close()
+moved = CodeStore(old)
+wait_ready(moved)
+names = {r[0] for r in moved.conn.execute("SELECT name FROM sqlite_master")}
+ok("files_fts" not in names and "files_ai" not in names, "the old full-text table and triggers are gone", names)
+ok(moved.index.count() == 1, "the index is built from the files already there")
+print(f"{checks} checks: ALL CODE SEARCH CHECKS PASSED")

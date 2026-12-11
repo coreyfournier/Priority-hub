@@ -1,34 +1,106 @@
-"""Code search over the hub's published code snapshot (code.db: repository catalog + files with a trigram index).
+"""Code search over the hub's published code snapshot: code.db (the repository catalog and files, repos/code_snapshot.py)
+and its search index (repos/code_index.py).
 
-Read-only: the snapshot is opened with immutable=1, straight from the published volume.
+Read-only: code.db is opened straight from the published volume; the index is copied into a private local folder
+first (Tantivy can't open an index on a read-only mount).
 """
 import json
 import os
 import re
+import shutil
 import threading
 import urllib.parse
 from pathlib import Path
 
 from .core import QueryError
-from .repos.code_snapshot import CodeSearchError, SqliteCodeSnapshot
+from .repos.code_index import TantivyCodeSearch
+from .repos.code_snapshot import SqliteCodeSnapshot
 
 CODE_DIR = Path(os.environ.get("HUB_PUBLISHED_DIR", "/hub-published")) / "code"
+LOCAL_DIR = Path(os.environ.get("CODE_LOCAL_DIR", "/tmp/notesearch-code"))  # private copies of the search index
 _lock = threading.RLock()  # _db() is called while the lock is held
-_open = {"id": None, "conn": None}
+_open = {"id": None, "conn": None, "search": None}
+
+
+def _snapshot() -> str:
+    try:
+        return (CODE_DIR / "CURRENT").read_text().strip()
+    except (FileNotFoundError, NotADirectoryError):
+        raise QueryError("No code has been indexed yet. Allow repositories in Admin > Repositories.", 503)
+
+
+def _refresh() -> None:
+    """Open the current snapshot: its code.db, and a local copy of its search index (when it has one)."""
+    snap = _snapshot()
+    if _open["id"] == snap:
+        return
+    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+    code = SqliteCodeSnapshot(CODE_DIR / "snapshots" / snap / "code.db")
+    search = None
+    index = CODE_DIR / "snapshots" / snap / "index"
+    if index.is_dir():
+        local = LOCAL_DIR / snap
+        if not local.exists():
+            tmp = LOCAL_DIR / f".{snap}"
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(index, tmp)
+            tmp.rename(local)
+        search = TantivyCodeSearch(local)
+    old = _open["conn"]
+    _open.update(id=snap, conn=code, search=search)
+    if old:
+        old.close()
+    for p in LOCAL_DIR.iterdir():  # earlier copies
+        if p.name != snap:
+            shutil.rmtree(p, ignore_errors=True)
 
 
 def _db() -> SqliteCodeSnapshot:
-    try:
-        snap = (CODE_DIR / "CURRENT").read_text().strip()
-    except (FileNotFoundError, NotADirectoryError):
-        raise QueryError("No code has been indexed yet. Allow repositories in Admin > Repositories.", 503)
     with _lock:
-        if _open["id"] != snap:
-            code = SqliteCodeSnapshot(CODE_DIR / "snapshots" / snap / "code.db")
-            old, _open["conn"], _open["id"] = _open["conn"], code, snap
-            if old:
-                old.close()
+        _refresh()
         return _open["conn"]
+
+
+def _search_index() -> TantivyCodeSearch:
+    with _lock:
+        _refresh()
+        if _open["search"] is None:
+            raise QueryError("The code search index is being built; try again in a few minutes.", 503)
+        return _open["search"]
+
+
+def _path_filter(path: str | None):
+    """The path filter: a piece of the path, * matching anything (case-insensitive)."""
+    if not path:
+        return lambda p: True
+    rx = re.compile(".*".join(re.escape(part) for part in path.strip().split("*")), re.I)
+    return lambda p: rx.search(p) is not None
+
+
+def _matching_files(user: int, terms: list[str], repos: list[str], path: str | None, language: str | None,
+                    need: int) -> list[dict]:
+    """Up to need files that really contain every term (in the path or the content), best first. The index finds
+    candidates by trigrams, which can come from different places in a file: each is confirmed here."""
+    search, code = _search_index(), _db()
+    lowered = [t.lower() for t in terms]
+    in_path = _path_filter(path)
+    out, offset, batch = [], 0, max(need * 3, 60)
+    while len(out) < need and offset < 5000:
+        candidates = search.candidates(user, terms, repos, language, batch, offset)
+        files = code.files_by_ids(user, [i for i, _ in candidates])
+        for file_id, score in candidates:
+            f = files.get(file_id)  # gone since the index was published
+            if not f or not in_path(f["path"]):
+                continue
+            text, where = f["content"].lower(), f["path"].lower()
+            if all(t in text or t in where for t in lowered):
+                out.append({**f, "score": score})
+                if len(out) >= need:
+                    break
+        if len(candidates) < batch:
+            break
+        offset += batch
+    return out
 
 
 def _repo_dict(r) -> dict:
@@ -105,10 +177,7 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     if not allowed:
         return {"results": [], "total": 0}
     with _lock:
-        try:
-            rows = _db().search(user, long_terms, allowed, path, language, limit * 3)
-        except CodeSearchError as e:
-            raise QueryError(f"Could not run that code search: {e}")
+        rows = _matching_files(user, long_terms, allowed, path, language, limit * 3)
     lowered = [t.lower() for t in terms]
     results = []
     for row in rows:

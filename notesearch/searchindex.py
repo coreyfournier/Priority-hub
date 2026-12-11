@@ -1,8 +1,9 @@
-"""Tantivy search index: schema, incremental updates, snapshot publishing and snapshot reading.
+"""Search snapshots: publishing (the indexer) and reading (the search server, the enricher).
 
-Tantivy readers create lock files, so they cannot open an index on a read-only mount. The indexer therefore keeps a
-private working index and publishes immutable snapshots (index + notes.db) to the shared volume; readers copy the
-current snapshot into their own tmpfs and open it there. See ARCHITECTURE.md.
+A snapshot is the notes search index (repos/notes_search.py) and a copy of notes.db (repos/notes_snapshot.py). Search
+indexes may need to write lock files, so they cannot be opened on a read-only mount: the indexer keeps private working
+copies and publishes immutable snapshots to the shared volume; readers copy the current snapshot into their own tmpfs
+and open it there. See ARCHITECTURE.md.
 """
 import logging
 import os
@@ -10,106 +11,25 @@ import shutil
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
-import tantivy
-
+from .repos.notes_search import INDEX_VERSION, TantivyNotesIndex, TantivyNotesSearch  # noqa: F401
 from .repos.notes_snapshot import SqliteNotesSnapshot
 
 log = logging.getLogger(__name__)
 
-INDEX_VERSION = "3"  # 3: user_id on every section
-TEXT_FIELDS = ["title", "heading", "body", "people", "notebook", "tags", "enrichment"]
-FIELD_BOOSTS = {"title": 2.0, "heading": 2.0, "people": 2.0, "tags": 1.5, "notebook": 0.5, "enrichment": 0.7}
 KEEP_SNAPSHOTS = 3
 MIN_SNAPSHOT_AGE_TO_DELETE = 600  # seconds; a reader may still be copying an older snapshot
 
 
-def build_schema() -> tantivy.Schema:
-    sb = tantivy.SchemaBuilder()
-    sb.add_text_field("section_id", stored=True, tokenizer_name="raw")
-    sb.add_unsigned_field("user_id", stored=True, indexed=True, fast=True)  # whose: every search filters on it
-    sb.add_text_field("doc_id", stored=True, tokenizer_name="raw")
-    sb.add_text_field("kind", stored=True, tokenizer_name="raw")
-    sb.add_text_field("title", stored=True, tokenizer_name="en_stem")
-    sb.add_text_field("heading", stored=True, tokenizer_name="en_stem")
-    sb.add_text_field("body", stored=True, tokenizer_name="en_stem")
-    sb.add_text_field("people", stored=True)
-    sb.add_text_field("notebook", stored=True)
-    sb.add_text_field("tags", stored=True)
-    sb.add_text_field("enrichment", stored=True, tokenizer_name="en_stem")
-    sb.add_date_field("date", stored=True, indexed=True, fast=True)
-    sb.add_date_field("modified", stored=True, indexed=True, fast=True)
-    return sb.build()
-
-
-SCHEMA = build_schema()
-
-
-def day(d: str | date) -> datetime:
-    """A YYYY-MM-DD date as midnight UTC, which is how dates are stored in the index."""
-    if isinstance(d, str):
-        d = date.fromisoformat(d)
-    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
-
-
-def section_document(doc: dict, section: dict, people: list[str], enrichment: str = "") -> tantivy.Document:
-    import json
-    d = tantivy.Document(
-        section_id=section["section_id"], doc_id=doc["doc_id"], kind=section["kind"],
-        title=doc["title"] or "", heading=section["heading"] or "", body=section["text"] or "",
-        people=" | ".join(people), notebook=doc["notebook"] or "", tags=" | ".join(json.loads(doc["tags"])),
-        enrichment=enrichment, date=day(section["meeting_date"]),
-        modified=datetime.fromtimestamp(doc["modified"] or 0, timezone.utc))
-    d.add_unsigned("user_id", int(doc["user_id"]))
-    return d
-
-
-class IndexBuilder:
-    """The indexer's private working index."""
-
-    def __init__(self, path: Path):
-        self.path = path
-        path.mkdir(parents=True, exist_ok=True)
-        self.index = tantivy.Index(SCHEMA, path=str(path), reuse=True)
-
-    def update(self, notes, doc_ids: set[str], removed: set[str]) -> None:
-        """Re-index every section of the given documents and drop removed ones."""
-        import json
-        writer = self.index.writer(heap_size=50_000_000, num_threads=1)
-        for doc_id in doc_ids | removed:
-            writer.delete_documents_by_term("doc_id", doc_id)
-        for doc_id in doc_ids:
-            doc = notes.document(doc_id)
-            if doc is None:
-                continue
-            for s in notes.sections(doc_id):
-                enrichment = notes.enrichment_text(s["section_id"])
-                writer.add_document(section_document(doc, s, json.loads(s["people"]), enrichment))
-        writer.commit()
-        writer.wait_merging_threads()
-
-    def rebuild(self, notes) -> None:
-        writer = self.index.writer(heap_size=50_000_000, num_threads=1)
-        writer.delete_all_documents()
-        writer.commit()
-        writer.wait_merging_threads()
-        self.update(notes, notes.doc_ids(), set())
-
-    def collect_garbage(self) -> None:
-        writer = self.index.writer(heap_size=15_000_000, num_threads=1)
-        writer.garbage_collect_files()
-        writer.wait_merging_threads()
-
-
-def publish(index_dir: Path, notes, published: Path) -> str:
-    """Copy the working index and a consistent copy of notes.db into a new snapshot, then point CURRENT at it."""
+def publish(index, notes, published: Path) -> str:
+    """Copy the working search index and a consistent copy of notes.db into a new snapshot, then point CURRENT at it."""
     snaps = published / "snapshots"
     snaps.mkdir(parents=True, exist_ok=True)
     snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     tmp = snaps / f".tmp-{snap_id}"
-    shutil.copytree(index_dir, tmp / "index", ignore=shutil.ignore_patterns(".tantivy-*.lock"))
+    index.copy_to(tmp / "index")
     notes.copy_to(tmp / "notes.db")  # a consistent, self-contained copy for read-only readers
     for root, dirs, files in os.walk(tmp):
         os.chmod(root, 0o755)
@@ -140,7 +60,7 @@ def _prune(snaps: Path, current: str) -> None:
 class Snapshot:
     id: str
     path: Path
-    index: tantivy.Index
+    search: TantivyNotesSearch  # the notes search index (repos/notes_search.py)
 
     def notes(self) -> SqliteNotesSnapshot:
         """The snapshot's notes.db (repos/notes_snapshot.py), to use in a with block."""
@@ -179,10 +99,8 @@ class SnapshotReader:
         if local.exists():
             shutil.rmtree(local)
         shutil.copytree(self.published / "snapshots" / snap_id, local)
-        index = tantivy.Index.open(str(local / "index"))
-        index.reload()
         old = self._snapshot
-        self._snapshot = Snapshot(snap_id, local, index)
+        self._snapshot = Snapshot(snap_id, local, TantivyNotesSearch(local / "index"))
         log.info("loaded snapshot %s", snap_id)
         if old:
             # open searchers keep working: on Linux, deleted files stay readable while open

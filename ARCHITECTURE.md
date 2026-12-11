@@ -293,12 +293,13 @@ appears anywhere else.
 |---|---|---|
 | `hub.db` | `hub/repos/`: hub (items, connectors, settings, users), Focus, reviews, Ask, documents, tokens and the change log, chat summaries, day links, activities, reports, items (read side) | `hub/repos/__init__.py` (`HubDB.repo(name)`) |
 | `code.db` | `hub/repos/code.py` (written by the hub), `repos/code_snapshot.py` (read by code search) | `hub/code.py` |
+| search indexes | `repos/notes_search.py` (notes: written by the indexer, read by search), `repos/code_index.py` (code: written by the hub, read by code search); Tantivy today | `indexer.py` and `searchindex.py`; `hub/code.py` and `codesearch.py` |
 | `enrich.db` | `enrich/repos/enrich.py` | `enrich/db.py` |
 | `notes.db` | `repos/notes.py` (the indexer's working copy), `repos/notes_snapshot.py` (published copies) | `indexer.py`, `searchindex.py` |
 | snapshots | `repos/sources_snapshot.py` (`sources.db`), `repos/enrich_snapshot.py` (`annotations.db`) | their writers and readers |
 
-Rules: SQL, schema and engine-specific syntax (`INSERT OR ...`, `ON CONFLICT`, `PRAGMA`, `rowid`, FTS5) live only in
-implementations; repositories hand back plain values (dicts, lists, numbers), never cursors or `sqlite3.Row`; and a
+Rules: SQL, schema and engine-specific syntax (`INSERT OR ...`, `ON CONFLICT`, `PRAGMA`, `rowid`) and the search
+engine's API live only in implementations; repositories hand back plain values (dicts, lists, numbers), never cursors or `sqlite3.Row`; and a
 repository method commits before it returns, except the indexer's `notes.db`, which is one unit of work per sync
 (`commit()` once at the end). SQLite plumbing shared by implementations (connections, schema migration, file copies,
 table sizes) is in `notesearch/persistence/`.
@@ -690,12 +691,18 @@ the hub's code.db holds the repository catalog and the code of searchable reposi
   chosen since the last run gets `days_back` of history. Azure DevOps work items belong to projects, so they are
   collected either way. A collector from before this (no `selected_repos`) collects everything; the snapshot still
   hides unchosen repositories.
-- **Code:** one row per text file, with an FTS5 trigram index.
+- **Code:** one row per text file in code.db, and the code search index beside it (`repos/code_index.py`, Tantivy, in
+  `code-index/` next to code.db). Path and content are cut into lowercase trigrams, so any piece of 3+ characters is
+  found (identifiers included); a search finds files holding every trigram of each term, ranked by BM25 with the path
+  weighted 8 times the content, then keeps only files where each term really appears (trigrams can come together by
+  chance). The hub keeps the index in step as files arrive and go, and rebuilds it from code.db when it was never
+  built or doesn't hold the same number of files (a restart in the middle of a sync).
 - **Collectors:** fetch a repository's branch as an archive when its head commit changed, and upload the files in a
   begin, files, end sync. The hub upserts the files (unchanged ones are not reindexed) and deletes files missing
   from the sync.
-- **Publishing:** code.db is published as a SQLite backup to `hub-published/code/`, which the server opens read-only,
-  for `search_code`, `read_code_file`, `list_repos`, `/api/v1/code/*` and the Code tab.
+- **Publishing:** a code snapshot in `hub-published/code/` holds a SQLite backup of code.db, which the server opens
+  read-only, and a copy of the search index, which it copies into its own `/tmp` first. Both serve `search_code`,
+  `read_code_file`, `list_repos`, `/api/v1/code/*` and the Code tab.
 - **PRs and issues:** ingested items that belong to a repository carry its key. The sources snapshot leaves out items
   from repositories that are not searchable, which makes it an allow-list. It adds the repository's label, project,
   version, status and aliases to the rest, so earlier names find them too.
