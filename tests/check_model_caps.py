@@ -73,7 +73,7 @@ ok(pool.generate_on("cloud", "hi", purpose="ask", model="gemini-3.5-flash") == "
 edb.update_cloud_settings({"model_limits": {"gemini-3.1-pro-preview": [5, 10]}})
 ok(pool.generate_on("cloud", "hi", purpose="ask", model="gemini-3.1-pro-preview") == "ok", "a raised cap lets it run")
 edb.update_cloud_settings({"model_limits": {"gemini-3.1-pro-preview": None}})
-ok(edb.model_cap("gemini-3.1-pro-preview") == [1.0, 4.0], "a removed stored cap returns to the default row")
+ok(edb.model_cap("gemini-3.1-pro-preview") == edb.cloud_settings()["other_model_limit"], "a removed cap falls back to the default for other models")
 
 # the monthly cap: an unpriced other model ($2 / $12 too) with a small monthly cap
 edb.update_cloud_settings({"model_limits": {"gemini-4-carbon": [10, 0.4]}})

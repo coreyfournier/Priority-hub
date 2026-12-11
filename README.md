@@ -123,7 +123,9 @@ In that folder, create `.env` with long random values (32+ characters each; for 
 
 ```
 MCP_TOKEN=...          # Claude's first token for /mcp (moved into Settings › Tokens on start; optional after)
-ADMIN_TOKEN=...        # between the server, enricher and hub; never sent to the browser
+ADMIN_TOKEN=...        # between the server and hub; never sent to the browser
+ENRICHER_ADMIN_TOKEN=... # the enricher's settings, prices and keys (only the server and enricher hold it)
+LLM_TOKEN=...          # the hub's model calls through the enricher, and nothing else there
 INGEST_TOKEN=...       # collectors and push agents
 AGENT_TOKEN=...        # GPU offload agents (leave empty to turn them off)
 CLOUD_API_KEY=         # optional: Gemini API key for the cloud model

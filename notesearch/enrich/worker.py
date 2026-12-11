@@ -219,18 +219,24 @@ class Worker:
                 n += 1
             batch, todo = todo[:n], todo[n:]
             self.status[name]["current"] = batch[0][0].key
+            pool = getattr(self, "ollama", None)  # the AI pool, which notes the model that answers
+            if hasattr(pool, "reset_used"):
+                pool.reset_used()
             try:
                 results = as_user(owner, enricher.process_batch, [item for item, _ in batch], settings)
             except Exception as e:
                 log.exception("%s failed on a batch", name)
                 self.status[name]["last_error"] = f"{type(e).__name__}: {e}"[:300]
                 results = None
+            used = pool.used() if hasattr(pool, "used") else None  # the model that answered, if any
+            model_id = self.edb.model_id(used[0]) if used else None
+            endpoint_id = self.edb.endpoint_id(used[1], used[2]) if used else None
             for i, (item, fp) in enumerate(batch):
                 r = results[i] if results else None
                 if r is None:
                     self.edb.save(name, item.key, fp, "failed", "batch_error")
                     continue
-                self.edb.save(name, item.key, fp, r.status, r.reason, r.text, r.data, r.vector)
+                self.edb.save(name, item.key, fp, r.status, r.reason, r.text, r.data, r.vector, model_id, endpoint_id)
                 if r.status == "failed":
                     self.status[name]["last_error"] = f"{item.key}: {r.reason}"
             done += len(batch)
@@ -252,22 +258,29 @@ class Worker:
         out = sqlite3.connect(tmp / "annotations.db")
         out.executescript("""
             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE annotations (enricher TEXT, key TEXT, text TEXT, data TEXT, PRIMARY KEY (enricher, key));
+            CREATE TABLE annotations (enricher TEXT, key TEXT, text TEXT, data TEXT, model_id INTEGER,
+                                      endpoint_id INTEGER, PRIMARY KEY (enricher, key));
+            CREATE TABLE models (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE endpoints (id INTEGER PRIMARY KEY, name TEXT, local INTEGER);
             CREATE TABLE vectors (key TEXT PRIMARY KEY, model TEXT, vector BLOB);
         """)
         import json
         out.execute("INSERT INTO meta VALUES ('enabled', ?)", (json.dumps(enabled),))
         with self.edb.lock:
+            out.executemany("INSERT INTO models VALUES (?, ?)", [(m["id"], m["name"]) for m in self.edb.models()])
+            out.executemany("INSERT INTO endpoints VALUES (?, ?, ?)",
+                            [(e["id"], e["name"], e["local"]) for e in self.edb.endpoints()])
             for name in enabled:
-                rows = self.edb.conn.execute("SELECT key, text, data, vector FROM results WHERE enricher = ? AND "
+                rows = self.edb.conn.execute("SELECT key, text, data, vector, model_id, endpoint_id FROM results WHERE enricher = ? AND "
                                              "status = 'done'", (name,)).fetchall()
                 if name == "embeddings":
                     model = self.edb.settings(name)["model"]
                     out.executemany("INSERT INTO vectors VALUES (?, ?, ?)",
                                     [(r["key"], model, r["vector"]) for r in rows if r["vector"]])
                 else:
-                    out.executemany("INSERT INTO annotations VALUES (?, ?, ?, ?)",
-                                    [(name, r["key"], r["text"], r["data"]) for r in rows if r["text"]])
+                    out.executemany("INSERT INTO annotations VALUES (?, ?, ?, ?, ?, ?)",
+                                    [(name, r["key"], r["text"], r["data"], r["model_id"], r["endpoint_id"])
+                                     for r in rows if r["text"]])
         out.commit()
         out.close()
         for root, dirs, files in os.walk(tmp):

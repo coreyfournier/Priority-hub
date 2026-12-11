@@ -18,7 +18,7 @@ import pytest
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 CHECKS = sorted(p.name for p in TESTS.glob("check_*.py"))
-END_TO_END = {"check_end_to_end.py", "check_end_to_end_enrich.py"}  # these take a working folder as their argument
+END_TO_END = {"check_end_to_end.py", "check_end_to_end_enrich.py", "check_model_stamp.py"}  # these take a working folder as their argument
 
 
 def _enricher_ready() -> str | None:

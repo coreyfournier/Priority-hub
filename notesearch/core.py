@@ -288,7 +288,9 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
     with snap.db() as db:
         for doc, match, more in page:
             g = lambda f: doc[f][0] if doc[f] else ""
-            summary = db.execute("SELECT text FROM section_enrichment WHERE section_id = ? AND enricher = 'summaries'",
+            summary = db.execute("SELECT e.text, m.name, p.local FROM section_enrichment e LEFT JOIN ai_models m "
+                                 "USING (model_id) LEFT JOIN ai_endpoints p USING (endpoint_id) WHERE e.section_id = ? "
+                                 "AND e.enricher = 'summaries'",
                                  (g("section_id"),)).fetchone()
             snippet, source = _snippet(searcher, q, doc)
             results.append({
@@ -296,12 +298,18 @@ def search(query: str = "", person: str | None = None, on: str | None = None, af
                 "date": f"{g('date'):%Y-%m-%d}", "notebook": g("notebook"), "kind": g("kind"),
                 "people": _people_list(g("people")), "snippet": snippet, "snippet_source": source, "match": match,
                 "more_parts": more, "summary": " ".join(summary[0].split()) if summary else "",
+                "summary_model": _model(summary["name"], summary["local"]) if summary else None,
             })
     return {"total": total, "offset": offset, "limit": limit, "results": results,
             "more": len(hits) > offset + limit}
 
 
 # ---------------------------------------------------------------- notes
+
+def _model(name, local) -> dict | None:
+    """The AI model that made an enrichment result: {"name", "local"}; None when it wasn't recorded or wasn't AI."""
+    return {"name": name, "local": bool(local)} if name else None
+
 
 def note(note_id: str, *, user: int) -> dict:
     """A whole note: metadata, full text, sections, attachments, links and enrichment."""
@@ -313,8 +321,10 @@ def note(note_id: str, *, user: int) -> dict:
         sections = db.execute("SELECT * FROM sections WHERE doc_id = ? ORDER BY seq", (note_id,)).fetchall()
         links = db.execute("SELECT DISTINCT l.url, l.label FROM links l JOIN sections s USING (section_id) "
                            "WHERE s.doc_id = ?", (note_id,)).fetchall()
-        enrich = db.execute("SELECT e.section_id, e.enricher, e.label, e.text, s.heading FROM section_enrichment e "
-                            "JOIN sections s USING (section_id) WHERE s.doc_id = ? ORDER BY s.seq, e.seq",
+        enrich = db.execute("SELECT e.section_id, e.enricher, e.label, e.text, s.heading, m.name AS model, p.local "
+                            "FROM section_enrichment e JOIN sections s USING (section_id) LEFT JOIN ai_models m "
+                            "USING (model_id) LEFT JOIN ai_endpoints p USING (endpoint_id) WHERE s.doc_id = ? "
+                            "ORDER BY s.seq, e.seq",
                             (note_id,)).fetchall()
         todo = json.loads(doc["todo"])
         linked_note = None
@@ -342,7 +352,8 @@ def note(note_id: str, *, user: int) -> dict:
                         for att_id, a in json.loads(doc["attachments"]).items()],
         "links": [{"url": l["url"], "label": l["label"] or ""} for l in links],
         "enrichment": [{"section_id": e["section_id"], "heading": e["heading"] or "", "enricher": e["enricher"],
-                        "label": e["label"], "text": e["text"]} for e in enrich],
+                        "label": e["label"], "text": e["text"], "model": _model(e["model"], e["local"])}
+                       for e in enrich],
         "transcript_links": _links_for(note_id, doc["category"], user),
     }
 

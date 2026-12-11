@@ -125,4 +125,69 @@ assert allowed("GET", "cloud") and allowed("PATCH", "config/endpoints/cloud") an
 assert not allowed("PUT", "config/ollama") and not allowed("POST", "setup/code") and not allowed("POST", "enrichers/x/purge")
 assert not allowed("GET", "agent/claim") and not allowed("GET", "items")
 print("proxy allow-list ok")
+
+# LLM_TOKEN: model calls only; the admin token still does everything
+L = "l" * 40
+lc = TestClient(build_app(edb, Worker(), T, endpoints, "", today, llm_token=L))
+LH, AH = {"Authorization": f"Bearer {L}"}, {"Authorization": f"Bearer {T}"}
+assert lc.post("/llm/generate", headers=LH, json={}).status_code == 400  # past auth: the prompt is missing
+assert lc.post("/llm/web_search", headers=LH, json={}).status_code == 400
+for method, path in (("GET", "/cloud"), ("PATCH", "/cloud"), ("GET", "/config"), ("PUT", "/config/ollama"),
+                     ("POST", "/setup/code"), ("GET", "/broker/jobs"), ("POST", "/agent/claim")):
+    assert lc.request(method, path, headers=LH, json={}).status_code == 401, (method, path)
+assert lc.get("/cloud", headers=AH).status_code == 200 and lc.post("/llm/generate", headers=AH, json={}).status_code == 400
+assert c.post("/llm/generate", headers=LH, json={}).status_code == 401  # without LLM_TOKEN set, it is refused
+print("LLM_TOKEN: model calls only ok")
+
+# the web server forwards the Settings pages to the enricher with its own admin token, never ADMIN_TOKEN
+import asyncio  # noqa: E402
+import os  # noqa: E402
+from notesearch import web  # noqa: E402
+sent = {}
+
+
+class _Resp:
+    status_code, headers, content = 200, {"content-type": "application/json"}, b"{}"
+
+
+class _Client:
+    def __init__(self, *a, **k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def request(self, method, url, headers=None, **k):
+        sent["auth"] = headers.get("Authorization")
+        return _Resp()
+
+
+class _Req:
+    method, query_params = "GET", {}
+    scope = {"notesearch.user": 1}
+    path_params = {"path": "cloud"}
+    headers = {}
+
+    async def body(self):
+        return b""
+
+
+import httpx  # noqa: E402
+httpx.AsyncClient = _Client  # _forward imports httpx when called
+os.environ.update(ENRICHER_URL="http://enricher", ADMIN_TOKEN="h" * 40, ENRICHER_ADMIN_TOKEN="e" * 40)
+asyncio.run(web._forward(_Req(), "ENRICHER_URL", web.ADMIN_ALLOWED, "enricher"))
+assert sent["auth"] == "Bearer " + "e" * 40, sent
+os.environ.update(HUB_URL="http://hub")
+_Req.path_params = {"path": "notes"}
+asyncio.run(web._forward(_Req(), "HUB_URL", [("GET", __import__("re").compile("notes"))], "hub"))
+assert sent["auth"] == "Bearer " + "h" * 40, sent
+del os.environ["ENRICHER_ADMIN_TOKEN"]  # no fallback to the hub's token
+sent.clear()
+_Req.path_params = {"path": "cloud"}
+r = asyncio.run(web._forward(_Req(), "ENRICHER_URL", web.ADMIN_ALLOWED, "enricher"))
+assert r.status_code == 503 and not sent, (r.status_code, sent)
+print("forwarding tokens ok")
 print("ALL ADMIN TESTS PASSED")

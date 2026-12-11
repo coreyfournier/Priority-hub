@@ -73,15 +73,48 @@ ok([r for r in edb.cloud_settings()["price_list"] if r[0] == "gemini-3.5-flash-l
 edb.update_cloud_settings({"prices": {"gemini-3.5-flash-lite": None}})
 ok(edb.price("gemini-3.5-flash-lite") == [2.0, 12.0], "prices: null removes the model's prices")
 
-# a database saved before the list: its one price per model is kept, for all time, next to the default changes
-old = EnrichDB(Path(tempfile.mkdtemp()) / "enrich.db")
-with old.lock:
-    old.conn.execute("INSERT INTO config VALUES ('_cloud', ?)", (json.dumps({"prices": {"gemini-3.5-flash-lite": [0.2, 2.0]}, "daily_limit_usd": 3.0}),))
-    old.conn.commit()
+# a database from before the tables: prices and caps in the settings, costs naming their model and endpoint as text
+import sqlite3  # noqa: E402
+path = Path(tempfile.mkdtemp()) / "enrich.db"
+raw = sqlite3.connect(path)
+raw.executescript("""
+CREATE TABLE config (name TEXT PRIMARY KEY, settings TEXT NOT NULL);
+CREATE TABLE usage (user_id INTEGER NOT NULL, day TEXT NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL,
+    operation TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, endpoint, model, operation, user_id));
+""")
+raw.execute("INSERT INTO config VALUES ('_cloud', ?)", (json.dumps(
+    {"prices": {"gemini-3.5-flash-lite": [0.2, 2.0]}, "model_limits": {"model-pro": [2.0, 5.0]}, "daily_limit_usd": 3.0}),))
+raw.executemany("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+    (1, "2026-12-05", "cloud", "gemini-3.5-flash", "ask", 3, 1000, 100, 0.25),
+    (2, "2026-12-05", "cloud", "gemini-3.5-flash-lite", "next_steps", 2, 500, 50, 0.05)])
+raw.commit()
+raw.close()
+old = EnrichDB(path)
 ok(old.price("gemini-3.5-flash-lite", "2026-01-01") == [0.2, 2.0], "an older saved price is kept")
-ok(old.price("gemini-3.5-flash", "2027-01-02") == [1.5, 7.5], "with the default changes")
-old.update_cloud_settings({"daily_limit_usd": 4.0})
+ok(old.price("gemini-3.5-flash", "2027-01-02") == [1.5, 7.5], "with the default prices")
+s = old.cloud_settings()
+ok(s["model_limits"]["model-pro"] == [2.0, 5.0] and s["model_limits"]["gemini-3.1-pro-preview"] == [1.0, 4.0],
+   "caps moved to their table, with the defaults", s["model_limits"])
+ok(s["daily_limit_usd"] == 3.0, "the overall limits stay settings")
 stored = json.loads(old.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()[0])
-ok("prices" not in stored and ["gemini-3.5-flash-lite", ALWAYS, 0.2, 2.0] in stored["price_list"], "saved as a list", stored)
+ok(not {"prices", "price_list", "model_limits"} & set(stored), "no prices or caps left in the settings", stored)
+cols = [r[1] for r in old.conn.execute("PRAGMA table_info(usage)")]
+ok("model_id" in cols and "endpoint_id" in cols and "model" not in cols, "costs point at models and endpoints", cols)
+rows = sorted((r["user_id"], r["endpoint"], r["model"], r["requests"], r["cost_usd"]) for r in old.usage_rows("2026-12-01"))
+ok(rows == [(1, "cloud", "gemini-3.5-flash", 3, 0.25), (2, "cloud", "gemini-3.5-flash-lite", 2, 0.05)],
+   "earlier costs kept", rows)
+ok(abs(old.spent("2026-12-01", "gemini-3.5-flash") - 0.25) < 1e-9, "spend by model through the join")
+old.record_usage("2026-12-05", "cloud", "gemini-3.5-flash", "ask", 0, 0, 1)
+ok(old.conn.execute("SELECT requests FROM usage u JOIN models m ON m.id = u.model_id WHERE m.name = 'gemini-3.5-flash'"
+                    ).fetchone()[0] == 4, "new calls add to the same row")
+again = EnrichDB(path)  # opening it again changes nothing
+ok(again.usage_rows("2026-12-01") == old.usage_rows("2026-12-01") and again.cloud_settings() == old.cloud_settings(),
+   "the move happens once")
+
+# deleting every price is kept: the defaults don't come back
+again.update_cloud_settings({"price_list": []})
+ok(EnrichDB(path).cloud_settings()["price_list"] == [], "an empty list stays empty")
 
 print(f"check_price_dates: {checks} checks passed")

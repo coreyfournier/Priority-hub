@@ -1,7 +1,7 @@
 # NoteSearch: search and local enrichment of Synology Note Station notes for Claude (see ARCHITECTURE.md).
 # Synology Container Manager project "notes", folder /volume1/docker/notes.
-# Secrets come from .env in the same folder: MCP_TOKEN, ADMIN_TOKEN, AGENT_TOKEN, INGEST_TOKEN (and optionally
-# OWNER_NAMES, TZ).
+# Secrets come from .env in the same folder: MCP_TOKEN, ADMIN_TOKEN, ENRICHER_ADMIN_TOKEN, LLM_TOKEN, AGENT_TOKEN,
+# INGEST_TOKEN (and optionally OWNER_NAMES, TZ).
 # Data that can't be recreated lives in ./data next to this file (back up this folder): data/hub (hub.db, code.db,
 # the new notes), data/enricher (enrich.db), data/collector; each service also writes nightly consistent copies of its
 # databases to its backups/ folder. Everything in named volumes is rebuilt automatically.
@@ -51,10 +51,11 @@ services:
       MCP_PORT: "8765"
       WEB_OPEN: "1"  # web UI and REST API without a token (LAN/VPN only); /mcp still needs MCP_TOKEN
       MCP_TOKEN: ${MCP_TOKEN:-}   # Claude's first token; moved into Settings › Tokens on start, optional after
-      ENRICHER_URL: http://notesearch-enricher:8766   # the UI's Admin page, forwarded with ADMIN_TOKEN
-      HUB_URL: http://notesearch-hub:8767             # the UI's Notes tab and Sources admin, same way
+      ENRICHER_URL: http://notesearch-enricher:8766   # the UI's Admin page, forwarded with ENRICHER_ADMIN_TOKEN
+      HUB_URL: http://notesearch-hub:8767             # the UI's Notes tab and Sources admin, with ADMIN_TOKEN
       OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: which meeting next steps are yours
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      ENRICHER_ADMIN_TOKEN: ${ENRICHER_ADMIN_TOKEN:?set ENRICHER_ADMIN_TOKEN in .env}  # the enricher's settings
     volumes:
       - published:/published:ro
       - hub-published:/hub-published:ro   # code snapshot (code search) from the hub
@@ -78,7 +79,9 @@ services:
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
       ADMIN_PORT: "8766"
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      # its admin token (settings, prices, keys): ENRICHER_ADMIN_TOKEN, so the hub's ADMIN_TOKEN can't change them
+      ADMIN_TOKEN: ${ENRICHER_ADMIN_TOKEN:?set ENRICHER_ADMIN_TOKEN in .env}
+      LLM_TOKEN: ${LLM_TOKEN:?set LLM_TOKEN in .env}  # model calls only (/llm/*), for the hub
       AGENT_TOKEN: ${AGENT_TOKEN:-}  # lets remote GPU agents (offload/) take AI jobs; empty turns them off
       BROKER_TOKEN: ${BROKER_TOKEN:-}  # lets other projects queue AI jobs for the GPU PC (POST /broker/jobs); empty: off
       CLOUD_API_KEY: ${CLOUD_API_KEY:-}  # Gemini API key (paid tier) for the cloud fallback; empty keeps it off
@@ -111,6 +114,7 @@ services:
       HUB_DATA_DIR: /hub-data
       HUB_OUT_DIR: /hub-published
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      LLM_TOKEN: ${LLM_TOKEN:?set LLM_TOKEN in .env}  # the enricher's model calls (/llm/* only)
       INGEST_TOKEN: ${INGEST_TOKEN:-}   # collectors' token; empty turns ingestion off
       SEARCH_URL: http://notesearch-mcp:8765          # PR reviews search notes, sources and code here
       ENRICHER_URL: http://notesearch-enricher:8766   # PR reviews call the AI model through the enricher (metered)

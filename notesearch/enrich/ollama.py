@@ -70,6 +70,14 @@ class BaseEndpoint:
     def generate(self, model, prompt, system, images, max_tokens, context, purpose="", cloud_model="") -> str:
         raise NotImplementedError
 
+    def served_model(self, model: str, cloud_model: str = "") -> str:
+        """The model this endpoint runs for a request (a cloud endpoint has its own, or the request's cloud_model)."""
+        return model
+
+    @property
+    def local(self) -> bool:
+        return self.kind in ("ollama", "agent")
+
     def close(self) -> None:
         pass
 
@@ -403,6 +411,9 @@ class AgentEndpoint(BaseEndpoint):
 class AnthropicEndpoint(BaseEndpoint):
     kind = "anthropic"
 
+    def served_model(self, model: str, cloud_model: str = "") -> str:
+        return self.model
+
     def __init__(self, name: str, api_key: str = "", model: str = "claude-opus-5-5", effort: str = "low"):
         super().__init__(name)
         self.api_key = api_key
@@ -512,6 +523,9 @@ class OpenAICompatEndpoint(BaseEndpoint):
         return self._set_health(True)
 
     RETRY_WAITS = (2, 5, 10)  # seconds between retries on HTTP 429/503 (Retry-After wins when given)
+
+    def served_model(self, model: str, cloud_model: str = "") -> str:
+        return cloud_model or self.model
 
     def generate(self, model, prompt, system, images, max_tokens, context, purpose="", cloud_model="",
                  json_mode=False) -> str:
@@ -734,6 +748,17 @@ class Ollama:
         self.meter = meter
         self.endpoints: list[BaseEndpoint] = []
         self.set_endpoints(endpoints)
+        self._used = threading.local()  # per thread: the last model that answered, for stamping results
+
+    def reset_used(self) -> None:
+        self._used.value = None
+
+    def used(self) -> tuple[str, str, bool] | None:
+        """(model, endpoint name, local) of the last successful generate on this thread since reset_used."""
+        return getattr(self._used, "value", None)
+
+    def _note_used(self, e: BaseEndpoint, model: str, cloud_model: str) -> None:
+        self._used.value = (e.served_model(model, cloud_model), e.name, e.local)
 
     def has_agent(self) -> bool:
         with self._lock:
@@ -786,8 +811,10 @@ class Ollama:
         errors = []
         for e in self._candidates():
             try:
-                return e.generate(model, prompt, system, images, max_tokens, context, purpose=purpose,
-                                  cloud_model=cloud_model)
+                out = e.generate(model, prompt, system, images, max_tokens, context, purpose=purpose,
+                                 cloud_model=cloud_model)
+                self._note_used(e, model, cloud_model)
+                return out
             except Unreachable as err:
                 # e.g. the PC went to sleep mid-request: skip it and retry on the next endpoint
                 e._set_health(False, str(err))
@@ -807,7 +834,9 @@ class Ollama:
         kwargs = {"purpose": purpose, "cloud_model": model}
         if e.kind == "openai":
             kwargs["json_mode"] = json_mode
-        return e.generate(model, prompt, system, None, max_tokens, 32768, **kwargs)
+        out = e.generate(model, prompt, system, None, max_tokens, 32768, **kwargs)
+        self._note_used(e, model, model)
+        return out
 
     def web_search_on(self, endpoint: str, query: str, model: str = "") -> dict:
         """Search the web on one named endpoint (Gemini only), within the spending limits."""

@@ -1,6 +1,7 @@
-"""Admin REST API of the enricher. Every route except /health needs 'Authorization: Bearer <ADMIN_TOKEN>', apart
-from /agent/* (AGENT_TOKEN), POST and GET /broker/jobs (also BROKER_TOKEN: other projects' AI jobs for the GPU PC)
-and /setup/cloud-key (a one-time code from POST /setup/code)."""
+"""Admin REST API of the enricher. Every route except /health needs 'Authorization: Bearer <ADMIN_TOKEN>' (the
+enricher's admin token: settings, prices, keys), apart from /agent/* (AGENT_TOKEN), POST and GET /broker/jobs (also
+BROKER_TOKEN: other projects' AI jobs for the GPU PC), /llm/* (also LLM_TOKEN: model calls only, for the hub) and
+/setup/cloud-key (a one-time code from POST /setup/code)."""
 import hmac
 import logging
 import os
@@ -137,9 +138,10 @@ def _agent_info(info: dict | None) -> dict | None:
 
 
 def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list[dict],
-              agent_token: str = "", today=None, broker_token: str = "") -> Starlette:
+              agent_token: str = "", today=None, broker_token: str = "", llm_token: str = "") -> Starlette:
     today = today or (lambda: datetime.now().date())
     expected = f"Bearer {token}".encode()
+    expected_llm = f"Bearer {llm_token}".encode() if llm_token else None
     expected_agent = f"Bearer {agent_token}".encode() if agent_token else None
     expected_broker = f"Bearer {broker_token}".encode() if broker_token else None
 
@@ -590,6 +592,8 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             elif scope["path"] == "/broker/jobs" and scope["method"] in ("GET", "POST") and expected_broker \
                     and hmac.compare_digest(given, expected_broker):
                 ok = True  # other projects: submit jobs and see the queue, nothing else
+            elif scope["path"].startswith("/llm/") and expected_llm and hmac.compare_digest(given, expected_llm):
+                ok = True  # the hub: model calls (metered, within the limits), nothing else
             else:
                 ok = hmac.compare_digest(given, expected)
             if not ok:

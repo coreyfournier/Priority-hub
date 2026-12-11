@@ -1387,7 +1387,11 @@ def main() -> None:
     db = HubDB(data / "hub.db")
     code = CodeStore(data / "code.db")
     events = Events()
-    people = People(db, code, data, cfg, admin_token, events)
+    # model calls go to the enricher with LLM_TOKEN, which can do nothing else there
+    llm_token = os.environ.get("LLM_TOKEN", "")
+    if len(llm_token) < 32 or llm_token == admin_token:
+        raise SystemExit("LLM_TOKEN must be at least 32 characters and differ from ADMIN_TOKEN")
+    people = People(db, code, data, cfg, admin_token, events, llm_token=llm_token)
     publisher = Publisher(db, None, out, code, notes_for=lambda user: people.get(user).notes)
     people.publisher = publisher
     publisher.notes = people.get(OWNER).notes
@@ -1416,8 +1420,10 @@ class People:
     theirs in Settings (my_names).
     """
 
-    def __init__(self, db: HubDB, code: CodeStore, data: Path, cfg, admin_token: str, events: Events | None = None):
+    def __init__(self, db: HubDB, code: CodeStore, data: Path, cfg, admin_token: str, events: Events | None = None,
+                 llm_token: str = ""):
         self.db, self.code, self.data, self.cfg, self.admin_token = db, code, data, cfg, admin_token
+        self.llm_token = llm_token  # for the enricher's /llm/* routes (its only access there)
         self.events = events or Events()
         self.search_url = os.environ.get("SEARCH_URL", "http://notesearch-mcp:8765")
         self.enricher_url = os.environ.get("ENRICHER_URL", "http://notesearch-enricher:8766")
@@ -1447,16 +1453,17 @@ class People:
         folder = self.data / "notes" if user == OWNER else self.data / "users" / str(user) / "notes"
         notes = NoteStore(folder, tz, on_change=self._notes_changed)
         names = cfg.owner_names if user == OWNER else []
-        # calls to the search server and the enricher carry ADMIN_TOKEN and the person (X-User-Id)
+        # calls carry the person (X-User-Id): to the search server with ADMIN_TOKEN, to the enricher's model calls
+        # with LLM_TOKEN
         reviews = Reviews(db, self.code, settings, lambda: db.connectors_with_secrets(user), search_url=self.search_url,
-                          search_token=self.admin_token, enricher_url=self.enricher_url, admin_token=self.admin_token,
+                          search_token=self.admin_token, enricher_url=self.enricher_url, admin_token=self.llm_token,
                           user=user)
         threading.Thread(target=reviews.watch_loop, name=f"review-watcher-{user}", daemon=True).start()
-        priorities = Priorities(db, settings, self.search_url, self.admin_token, self.enricher_url, self.admin_token,
+        priorities = Priorities(db, settings, self.search_url, self.admin_token, self.enricher_url, self.llm_token,
                                 names, reviews, today=today, user=user)
-        priorities.reports = Reports(db, settings, self.enricher_url, self.admin_token, today=today, user=user)
+        priorities.reports = Reports(db, settings, self.enricher_url, self.llm_token, today=today, user=user)
         priorities.tz = tz
-        ask = Ask(db, settings, self.search_url, self.admin_token, self.enricher_url, self.admin_token, priorities,
+        ask = Ask(db, settings, self.search_url, self.admin_token, self.enricher_url, self.llm_token, priorities,
                   today=today, owner_names=names, user=user)
         ask.reviews = reviews  # questions about a PR review
         documents = Documents(db, user=user)
@@ -1464,7 +1471,7 @@ class People:
         ask.documents = documents  # Ask writes and revises the person's documents
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
         from .digest import Digests
-        digests = Digests(db, settings, self.enricher_url, self.admin_token, tz, names, user=user)
+        digests = Digests(db, settings, self.enricher_url, self.llm_token, tz, names, user=user)
         digests.on_change = lambda topic: self.events.publish(user, topic)
         # background changes (a review finishing, new PR comments, new Focus items) reach this person's open pages
         reviews.on_change = priorities.on_change = lambda topic: self.events.publish(user, topic)

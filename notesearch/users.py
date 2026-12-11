@@ -4,8 +4,9 @@ Every per-person row carries a user_id. For now there is one person, the owner (
 the search server maps the MCP token and the open web UI to user 1. Signing in comes later; this module is where a
 request's user is decided and passed between services, so that only one place changes then.
 
-Between services the user travels in the X-User-Id header, which is trusted only together with ADMIN_TOKEN (the
-internal services' token), never from a browser.
+Between services the user travels in the X-User-Id header, which is trusted only together with an internal token
+(ADMIN_TOKEN between the hub and the search server; the enricher's admin token or LLM_TOKEN at the enricher), never
+from a browser.
 """
 import re
 

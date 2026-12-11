@@ -35,6 +35,9 @@ class Indexer:
         self.index = IndexBuilder(self.index_dir)
         self.blobs = cfg.published_dir / "blobs"
         self._enrichment = None  # (snapshot id, annotations by kind, vectors)
+        self._model_of: dict[tuple[str, str], tuple] = {}  # (enricher, key) -> (model id, endpoint id)
+        self._ai_models: list[tuple] = []  # (id, name), from the same snapshot
+        self._ai_endpoints: list[tuple] = []  # (id, name, local)
         self._enrich_enabled: set[str] = set()  # the enrichers turned on in that snapshot
         self.hub_dir = Path(os.environ.get("HUB_DIR", "/hub"))
 
@@ -312,13 +315,22 @@ class Indexer:
             return self._enrichment
         by_kind: dict[str, dict[str, tuple[str, dict]]] = {}
         vectors = []
+        self._model_of, self._ai_models, self._ai_endpoints = {}, [], []
         self._enrich_enabled = set()
         if enrich_id:
             path = self.cfg.enrich_dir / "snapshots" / enrich_id / "annotations.db"
             try:
                 src = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
-                for enricher, key, text, data in src.execute("SELECT enricher, key, text, data FROM annotations"):
+                cols = {r[1] for r in src.execute("PRAGMA table_info(annotations)")}
+                made_by = "model_id, endpoint_id" if "endpoint_id" in cols else "NULL, NULL"  # older snapshots don't say
+                for enricher, key, text, data, mid, eid in src.execute(
+                        f"SELECT enricher, key, text, data, {made_by} FROM annotations"):
                     by_kind.setdefault(enricher, {})[key] = (text, json.loads(data or "{}"))
+                    if mid is not None:
+                        self._model_of[(enricher, key)] = (mid, eid)
+                if "endpoint_id" in cols:
+                    self._ai_models = src.execute("SELECT id, name FROM models").fetchall()
+                    self._ai_endpoints = src.execute("SELECT id, name, local FROM endpoints").fetchall()
                 vectors = src.execute("SELECT key, model, vector FROM vectors").fetchall()
                 row = src.execute("SELECT value FROM meta WHERE key = 'enabled'").fetchone()
                 self._enrich_enabled = set(json.loads(row[0])) if row else set()
@@ -331,6 +343,9 @@ class Indexer:
     def _merge_enrichment(self, enrich_id: str, doc_ids: set[str] | None) -> set[str]:
         """Copy enrichment results onto sections. doc_ids=None means all sections. Returns documents that changed."""
         _, by_kind, vectors = self._load_enrichment(enrich_id)
+        self.conn.executemany("INSERT OR REPLACE INTO ai_models VALUES (?, ?)", self._ai_models)
+        self.conn.executemany("INSERT OR REPLACE INTO ai_endpoints VALUES (?, ?, ?)", self._ai_endpoints)
+        mid = lambda kind, key: self._model_of.get((kind, key), (None, None))
         if doc_ids is None:
             rows = self.conn.execute("SELECT section_id, doc_id, text, enrichment_hash FROM sections").fetchall()
             self.conn.execute("DELETE FROM vectors")
@@ -351,7 +366,7 @@ class Indexer:
             parts = []
             for kind, label in (("summaries", "Summary"), ("entities", "Mentions")):
                 if sid in by_kind.get(kind, {}):
-                    parts.append((kind, label, by_kind[kind][sid][0]))
+                    parts.append((kind, label, by_kind[kind][sid][0], *mid(kind, sid)))
             att_ids = re.findall(r"attachment_id=([\w\-]+)", r["text"])
             if att_ids:
                 if doc_id not in attachments:
@@ -362,17 +377,19 @@ class Indexer:
                     md5 = att.get("md5")
                     for kind, label in (("ocr", "Text in image"), ("image_descriptions", "Image")):
                         if md5 and md5 in by_kind.get(kind, {}):
-                            parts.append((kind, f"{label} {att.get('name', att_id)}", by_kind[kind][md5][0]))
+                            parts.append((kind, f"{label} {att.get('name', att_id)}", by_kind[kind][md5][0],
+                                          *mid(kind, md5)))
             for url in dict.fromkeys(textproc.normalize_url(u) for u in links.get(sid, [])):
                 if url in by_kind.get("links", {}):
-                    parts.append(("links", f"Linked page {url}", by_kind["links"][url][0]))
+                    parts.append(("links", f"Linked page {url}", by_kind["links"][url][0], *mid("links", url)))
             if doc_id in by_kind.get("next_steps", {}) and sid == self._first_section(doc_id):
-                parts.append(("next_steps", "Next steps", by_kind["next_steps"][doc_id][0]))
+                parts.append(("next_steps", "Next steps", by_kind["next_steps"][doc_id][0], *mid("next_steps", doc_id)))
             digest = hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16] if parts else ""
             if digest != r["enrichment_hash"]:
                 self.conn.execute("DELETE FROM section_enrichment WHERE section_id = ?", (sid,))
-                self.conn.executemany("INSERT INTO section_enrichment VALUES (?, ?, ?, ?, ?)",
-                                      [(sid, i, kind, label, text) for i, (kind, label, text) in enumerate(parts)])
+                self.conn.executemany("INSERT INTO section_enrichment (section_id, seq, enricher, label, text, "
+                                      "model_id, endpoint_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                      [(sid, i, *part) for i, part in enumerate(parts)])
                 self.conn.execute("UPDATE sections SET enrichment_hash = ? WHERE section_id = ?", (digest, sid))
                 changed_docs.add(doc_id)
         docs = {r["doc_id"] for r in rows}

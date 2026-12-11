@@ -55,7 +55,10 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
 
 - **Where a request's user comes from:** the server's auth (`notesearch/server.py`) decides and puts it in the
   request (`notesearch/users.py`). The MCP token and the open web UI (`WEB_OPEN`) are the owner's. Internal services
-  call each other with `ADMIN_TOKEN` and `X-User-Id`; the header counts only with that token, never from a browser.
+  call each other with `ADMIN_TOKEN` and `X-User-Id`; the header counts only with an internal token, never from a
+  browser. The enricher has tokens of its own: `ENRICHER_ADMIN_TOKEN` for its settings (held by the enricher and the
+  server, which forwards the Settings pages) and `LLM_TOKEN` for model calls only (held by the hub). So the hub, which
+  only calls models there, can't change endpoints, prices, caps or keys. All three are required and must differ.
   The collectors' `INGEST_TOKEN` is the owner's.
 - **Storage:** every per-person table has a `user_id` column, and every query filters on it: hub.db (items,
   connectors and their status, settings, reviews and rules, Focus state and notes, questions, Day links, reports),
@@ -396,7 +399,7 @@ Web UI views (each is a shareable URL such as `#/search?q=...&note=<id>&s=<secti
   AI endpoints in priority order with live health, the cloud model and API key (write-only), and cloud spend: today,
   this month, by operation and model, with daily and monthly limits and editable prices; and spending by month
   and person for the last 12 months (each person opens to their models and operations). The server forwards a fixed
-  allow-list of admin calls to the enricher (`/api/v1/admin/...`), adding `ADMIN_TOKEN` itself over a private
+  allow-list of admin calls to the enricher (`/api/v1/admin/...`), adding `ENRICHER_ADMIN_TOKEN` itself over a private
   `admin` network; the browser never sees the token.
 
 Cloud spend is estimated from each response's token counts (thinking tokens count as output) and the price list in
@@ -492,7 +495,7 @@ To turn on the cloud fallback, either:
   list, in priority order:
 
 ```sh
-curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" http://NAS:8766/config/ollama -d '{"endpoints": [
+curl -X PUT -H "Authorization: Bearer $ENRICHER_ADMIN_TOKEN" -H "Content-Type: application/json" http://NAS:8766/config/ollama -d '{"endpoints": [
     {"name": "gpu-agent", "type": "agent"},
     {"name": "nas", "type": "ollama", "url": "http://ollama:11434", "num_thread": 4},
     {"name": "cloud", "type": "openai", "api_key": "AIza...",
@@ -524,17 +527,27 @@ NAS's Ollama are unavailable.
 ### Enrichment snapshot
 
 The enricher publishes `enrich-published/snapshots/<id>/annotations.db` the same way the indexer publishes notes
-snapshots. It holds only results of enrichers that are turned on: `annotations(enricher, key, text, data)` keyed by
-section id (summaries, entities), image md5 (ocr, image_descriptions) or URL (links), and `vectors(key, model,
-vector)` for embeddings. When `CURRENT` changes, the indexer re-attaches results to sections, stores them in
-`section_enrichment` and `vectors` in notes.db, and re-indexes only sections whose enrichment changed.
+snapshots. It holds only results of enrichers that are turned on: `annotations(enricher, key, text, data, model_id)`
+keyed by section id (summaries, entities), image md5 (ocr, image_descriptions) or URL (links), `models(id, name,
+endpoint, local)`, and `vectors(key, model, vector)` for embeddings. When `CURRENT` changes, the indexer re-attaches
+results to sections, stores them in `section_enrichment` and `vectors` in notes.db, and re-indexes only sections whose
+enrichment changed.
+
+Each AI-made result names the model that made it. enrich.db has a `models` table (one row per model and endpoint, such
+as `gemini-3.5-flash-lite` on `cloud` or `qwen2.5:3b` on `gpu-agent`, with whether it runs on the user's own machines),
+and `results.model_id` points at the row for the model that answered: the AI pool notes which endpoint and model served
+each call, and the worker stamps the batch's results with it. The ids carry through the snapshot into notes.db
+(`ai_models`, `section_enrichment.model_id`), so the reader shows "Made by gemini-3.5-flash-lite (cloud)" under a
+result, search results show it on hover, and the MCP text says "(by …, local|cloud)". Results made before models were
+recorded, and non-AI steps (OCR, entities, page text), name no model.
 
 Meaning-based matches use cosine similarity with a cut-off (`SEMANTIC_MIN_SCORE`, default 0.62 for bge-small, where
 related sections score about 0.65-0.8 and unrelated ones up to about 0.6).
 
 ### Admin API
 
-Served by the enricher on its own port, protected by `ADMIN_TOKEN` (separate from the MCP token).
+Served by the enricher on its own port, protected by its admin token (`ENRICHER_ADMIN_TOKEN`;
+separate from the MCP token).
 
 - `GET /config`: all enrichers and their settings.
 - `PATCH /config/enrichers/{name}`: `{"enabled": true|false, ...settings}`.
@@ -544,6 +557,9 @@ Served by the enricher on its own port, protected by `ADMIN_TOKEN` (separate fro
 - `GET /items?enricher=links&status=skipped`: inspect individual results.
 - `GET /config/ollama`, `PUT /config/ollama`: the AI endpoint list in priority order (secrets are write-only).
 - `POST /agent/claim`, `POST /agent/result`: for offload agents only, with `AGENT_TOKEN` instead of `ADMIN_TOKEN`.
+- `POST /llm/generate`, `POST /llm/web_search` (also `LLM_TOKEN`): one metered model call or web search for the hub
+  (Ask, Focus, reports, digests, PR reviews), on a named endpoint, within the spending limits. `LLM_TOKEN` opens
+  nothing else.
 - `GET`/`PATCH /config/wake`, `POST /wake`: wake-on-LAN for the GPU PC (below).
 - `POST /broker/jobs` (also `BROKER_TOKEN`): another project's AI job, answered when done. `GET /broker/jobs` (also
   `BROKER_TOKEN`): the queue. `DELETE /broker/jobs/{id}`, `POST /broker/clear`, `POST /broker/pause`: admin only.

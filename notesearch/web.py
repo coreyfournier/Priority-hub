@@ -298,12 +298,14 @@ TOKEN_BLOCKED = {"tokens", "changes", "admin", "me"}
 
 
 async def _forward(request: Request, url_env: str, allowed: list, what: str):
-    """Forward an allow-listed call to an internal service, adding ADMIN_TOKEN. The browser never sees the token."""
+    """Forward an allow-listed call to an internal service, adding its admin token. The browser never sees it."""
     import httpx
 
-    url, token = os.environ.get(url_env, ""), os.environ.get("ADMIN_TOKEN", "")
+    # the enricher's settings have their own token, so the hub's ADMIN_TOKEN can't change them
+    token_env = "ENRICHER_ADMIN_TOKEN" if url_env == "ENRICHER_URL" else "ADMIN_TOKEN"
+    url, token = os.environ.get(url_env, ""), os.environ.get(token_env, "")
     if not url or not token:
-        return JSONResponse({"error": f"{what} is not configured ({url_env} and ADMIN_TOKEN)"}, 503)
+        return JSONResponse({"error": f"{what} is not configured ({url_env} and {token_env})"}, 503)
     path = request.path_params["path"]
     if not any(m == request.method and rx.fullmatch(path) for m, rx in allowed):
         return JSONResponse({"error": f"{request.method} {path} is not available here"}, 404)

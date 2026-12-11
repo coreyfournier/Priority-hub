@@ -53,7 +53,8 @@ ok(seen["body"]["tools"] == [{"google_search": {}}], "with the Google Search too
 ok(r["text"] == "Example CDN offers bot scoring and device signals.", f"thoughts are left out {r['text']!r}")
 ok(r["sources"] == [{"title": "docs.example.com", "url": "https://docs.example.com/bots"}], f"https pages, once {r['sources']}")
 ok(r["queries"] == ["example cdn bot detection", "example cdn device signals"], "the searches it ran")
-row = edb.conn.execute("SELECT operation, model, input_tokens, output_tokens, cost_usd FROM usage").fetchone()
+row = edb.conn.execute("SELECT u.operation, m.name AS model, u.input_tokens, u.output_tokens, u.cost_usd FROM usage u "
+                       "JOIN models m ON m.id = u.model_id").fetchone()
 p_in, p_out = edb.price("gemini-3.5-flash")
 want = (150 * p_in + 50 * p_out) / 1e6 + 2 * ollama.SEARCH_USD
 ok(row[0] == "web_search" and row[1] == "gemini-3.5-flash" and row[2] == 150 and row[3] == 50

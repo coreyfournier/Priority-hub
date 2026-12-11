@@ -94,17 +94,41 @@ CREATE TABLE IF NOT EXISTS results (
     PRIMARY KEY (enricher, key)
 );
 CREATE INDEX IF NOT EXISTS results_status ON results (enricher, status);
+-- the AI endpoints and models that answer requests: results, costs, prices and caps point at these
+CREATE TABLE IF NOT EXISTS endpoints (
+    id    INTEGER PRIMARY KEY,
+    name  TEXT NOT NULL UNIQUE,     -- as configured: gpu-agent, nas, cloud
+    local INTEGER NOT NULL          -- 1: on the user's own machines; 0: a cloud service
+);
+CREATE TABLE IF NOT EXISTS models (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE       -- e.g. gemini-3.5-flash-lite, qwen2.5:3b
+);
+-- USD per million tokens from an effective day: a call is charged at its model's latest row on or before its day
+CREATE TABLE IF NOT EXISTS prices (
+    model_id      INTEGER NOT NULL REFERENCES models (id),
+    effective_day TEXT NOT NULL,    -- YYYY-MM-DD
+    input_usd     REAL NOT NULL,
+    output_usd    REAL NOT NULL,
+    PRIMARY KEY (model_id, effective_day)
+);
+-- a non-Flash model's own [daily, monthly] cap (others use the default for other models)
+CREATE TABLE IF NOT EXISTS model_caps (
+    model_id    INTEGER PRIMARY KEY REFERENCES models (id),
+    daily_usd   REAL NOT NULL,
+    monthly_usd REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS usage (
     user_id       INTEGER NOT NULL,     -- who asked (X-User-Id from the hub); 0: the enricher's own work, for everyone
     day           TEXT NOT NULL,        -- YYYY-MM-DD, local time
-    endpoint      TEXT NOT NULL,
-    model         TEXT NOT NULL,
+    endpoint_id   INTEGER NOT NULL REFERENCES endpoints (id),
+    model_id      INTEGER NOT NULL REFERENCES models (id),
     operation     TEXT NOT NULL,        -- summaries, links, image_descriptions, ...
     requests      INTEGER NOT NULL DEFAULT 0,
     input_tokens  INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd      REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, endpoint, model, operation, user_id)
+    PRIMARY KEY (day, endpoint_id, model_id, operation, user_id)
 );
 """
 
@@ -121,9 +145,85 @@ class EnrichDB:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
-        migrate.add_users(self.conn, SCHEMA, ("usage",), owner_value=0)  # earlier spending: not attributed
         self.lock = threading.RLock()  # the worker and the admin API share the connection
         self.config_version = 0
+        self._usage_to_ids()  # costs from before endpoints and models had tables: names become ids
+        migrate.add_users(self.conn, SCHEMA, ("usage",), owner_value=0)  # earlier spending: not attributed
+        # which model and endpoint made each result (empty for results made before they were recorded, and for
+        # steps that aren't AI)
+        migrate.add_columns(self.conn, {"results": {"model_id": "INTEGER REFERENCES models (id)",
+                                                    "endpoint_id": "INTEGER REFERENCES endpoints (id)"}})
+        self.conn.commit()
+        self._prices_to_tables()
+
+    def _usage_to_ids(self) -> None:
+        """One-time: usage named its endpoint and model as text; rebuild it with ids into endpoints and models."""
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(usage)")]
+        if "model" not in cols:
+            return
+        self.conn.executescript(SCHEMA.split("CREATE TABLE IF NOT EXISTS usage")[0])  # endpoints and models
+        self.conn.execute("ALTER TABLE usage RENAME TO _usage_by_name")
+        user = "user_id" if "user_id" in cols else "0"
+        self.conn.executescript(SCHEMA)
+        self.conn.execute("INSERT OR IGNORE INTO endpoints (name, local) SELECT DISTINCT endpoint, 0 FROM _usage_by_name")
+        self.conn.execute("INSERT OR IGNORE INTO models (name) SELECT DISTINCT model FROM _usage_by_name")
+        self.conn.execute(
+            f"INSERT INTO usage (user_id, day, endpoint_id, model_id, operation, requests, input_tokens, output_tokens, "
+            f"cost_usd) SELECT {user}, u.day, e.id, m.id, u.operation, u.requests, u.input_tokens, u.output_tokens, "
+            f"u.cost_usd FROM _usage_by_name u JOIN endpoints e ON e.name = u.endpoint JOIN models m ON m.name = u.model")
+        self.conn.execute("DROP TABLE _usage_by_name")
+        self.conn.commit()
+
+    def _prices_to_tables(self) -> None:
+        """One-time: prices and caps lived in the _cloud settings (or only in the defaults); move them to tables."""
+        with self.lock:
+            row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
+            stored = json.loads(row[0]) if row else {}
+            if stored.get("tables"):
+                return
+            rows = copy.deepcopy(CLOUD_DEFAULTS["price_list"])
+            legacy = stored.pop("prices", None) or {}  # before the dated list: one price per model, always
+            if "price_list" in stored:
+                rows = stored["price_list"]
+            elif legacy:
+                rows = [r for r in rows if r[0] not in legacy] + [[m, ALWAYS, v[0], v[1]] for m, v in legacy.items()]
+            caps = {**CLOUD_DEFAULTS["model_limits"], **stored.pop("model_limits", {})}
+            for name, day, price_in, price_out in rows:
+                self.conn.execute("INSERT OR REPLACE INTO prices VALUES (?, ?, ?, ?)",
+                                  (self.model_id(name), day, float(price_in), float(price_out)))
+            for name, (daily, monthly) in caps.items():
+                self.conn.execute("INSERT OR REPLACE INTO model_caps VALUES (?, ?, ?)",
+                                  (self.model_id(name), float(daily), float(monthly)))
+            for key in ("price_list", "price_from"):
+                stored.pop(key, None)
+            stored["tables"] = True
+            self.conn.execute("INSERT INTO config VALUES ('_cloud', ?) ON CONFLICT (name) DO UPDATE SET "
+                              "settings = excluded.settings", (json.dumps(stored),))
+            self.conn.commit()
+
+    # ------------------------------------------------------------ endpoints and models
+
+    def model_id(self, name: str) -> int:
+        """A model's id, added the first time it is seen."""
+        with self.lock:
+            self.conn.execute("INSERT OR IGNORE INTO models (name) VALUES (?)", (name,))
+            return self.conn.execute("SELECT id FROM models WHERE name = ?", (name,)).fetchone()[0]
+
+    def endpoint_id(self, name: str, local: bool | None = None) -> int:
+        """An endpoint's id, added the first time it is seen; local, when given, is recorded."""
+        with self.lock:
+            self.conn.execute("INSERT OR IGNORE INTO endpoints (name, local) VALUES (?, ?)", (name, int(bool(local))))
+            if local is not None:
+                self.conn.execute("UPDATE endpoints SET local = ? WHERE name = ?", (int(bool(local)), name))
+            return self.conn.execute("SELECT id FROM endpoints WHERE name = ?", (name,)).fetchone()[0]
+
+    def models(self) -> list[dict]:
+        with self.lock:
+            return [dict(r) for r in self.conn.execute("SELECT id, name FROM models ORDER BY id")]
+
+    def endpoints(self) -> list[dict]:
+        with self.lock:
+            return [dict(r) for r in self.conn.execute("SELECT id, name, local FROM endpoints ORDER BY id")]
 
     # ------------------------------------------------------------ config
 
@@ -194,23 +294,22 @@ class EnrichDB:
     # ------------------------------------------------------------ cloud spending
 
     def cloud_settings(self) -> dict:
-        """The settings, with price_list sorted by model and day, and prices: each model's price today."""
+        """The settings: price_list ([model, effective day, input, output], sorted), model_limits ({model: [daily,
+        monthly]}), prices (each model's price today) and the overall limits."""
         with self.lock:
             row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
-        merged = copy.deepcopy(CLOUD_DEFAULTS)
+            price_list = [list(r) for r in self.conn.execute(
+                "SELECT m.name, p.effective_day, p.input_usd, p.output_usd FROM prices p JOIN models m ON m.id = "
+                "p.model_id ORDER BY m.name, p.effective_day")]
+            caps = {r[0]: [r[1], r[2]] for r in self.conn.execute(
+                "SELECT m.name, c.daily_usd, c.monthly_usd FROM model_caps c JOIN models m ON m.id = c.model_id")}
+        merged = {k: copy.deepcopy(v) for k, v in CLOUD_DEFAULTS.items() if k not in ("price_list", "model_limits")}
         if row:
-            stored = json.loads(row[0])
-            legacy = stored.pop("prices", None) or {}  # before the dated list: one price per model, always
-            stored.pop("price_from", None)
-            if "price_list" not in stored and legacy:
-                rows = [r for r in merged["price_list"] if r[0] not in legacy]
-                stored["price_list"] = rows + [[m, ALWAYS, float(v[0]), float(v[1])] for m, v in legacy.items()]
-            merged["model_limits"].update(stored.pop("model_limits", {}))
-            merged.update(stored)
-        merged["price_list"] = sorted(merged["price_list"], key=lambda r: (r[0], r[1]))
+            merged.update({k: v for k, v in json.loads(row[0]).items() if k in merged})
+        merged["price_list"], merged["model_limits"] = price_list, caps
         today = time.strftime("%Y-%m-%d")
-        merged["prices"] = {m: p for m in {r[0] for r in merged["price_list"]}
-                            if (p := self._price_on(merged["price_list"], m, today)) is not None}
+        merged["prices"] = {m: p for m in {r[0] for r in price_list}
+                            if (p := self._price_on(price_list, m, today)) is not None}
         return merged
 
     @staticmethod
@@ -279,30 +378,29 @@ class EnrichDB:
             if (not isinstance(pair, list) or len(pair) != 2
                     or any(isinstance(x, bool) or not isinstance(x, (int, float)) or x < 0 for x in pair)):
                 raise ValueError(f"price for {model} must be [input, output] USD per million tokens")
-        if prices:
+        if prices:  # the older form edits the current list
             rows = new_list if new_list is not None else self.cloud_settings()["price_list"]
             rows = [r for r in rows if r[0] not in prices]
             new_list = rows + [[m, ALWAYS, float(v[0]), float(v[1])] for m, v in prices.items() if v is not None]
         with self.lock:
-            row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
-            stored = json.loads(row[0]) if row else {}
-            if new_list is None and "price_list" not in stored:
-                new_list = self.cloud_settings()["price_list"]  # keeps an older one-price-per-model setting
-            stored.pop("prices", None)
-            stored.pop("price_from", None)
-            if new_list is not None:
-                stored["price_list"] = new_list
-            stored_caps = stored.get("model_limits", {})
-            for model, pair in (changes.get("model_limits") or {}).items():
+            if new_list is not None:  # the whole list: replaces every price
+                self.conn.execute("DELETE FROM prices")
+                for name, day, price_in, price_out in new_list:
+                    self.conn.execute("INSERT INTO prices VALUES (?, ?, ?, ?)",
+                                      (self.model_id(name), day, price_in, price_out))
+            for name, pair in (changes.get("model_limits") or {}).items():
                 if pair is None:
-                    stored_caps.pop(model, None)
+                    self.conn.execute("DELETE FROM model_caps WHERE model_id = (SELECT id FROM models WHERE name = ?)",
+                                      (name,))
                 else:
-                    stored_caps[model] = [float(pair[0]), float(pair[1])]
+                    self.conn.execute("INSERT OR REPLACE INTO model_caps VALUES (?, ?, ?)",
+                                      (self.model_id(name), float(pair[0]), float(pair[1])))
+            row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
+            stored = json.loads(row[0]) if row else {"tables": True}
             if "other_model_limit" in changes:
                 stored["other_model_limit"] = [float(x) for x in changes["other_model_limit"]]
             stored.update({k: float(v) for k, v in changes.items()
                            if k in ("daily_limit_usd", "monthly_limit_usd")})
-            stored["model_limits"] = stored_caps
             self.conn.execute("INSERT INTO config VALUES ('_cloud', ?) ON CONFLICT (name) DO UPDATE SET "
                               "settings = excluded.settings", (json.dumps(stored),))
             self.conn.commit()
@@ -310,29 +408,36 @@ class EnrichDB:
 
     def price(self, model: str, day: str = "") -> list[float]:
         """USD per million tokens [input, output] for a call on day (YYYY-MM-DD; default today)."""
-        p = self._price_on(self.cloud_settings()["price_list"], model, day or time.strftime("%Y-%m-%d"))
-        return p if p is not None else FALLBACK_PRICE
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT p.input_usd, p.output_usd FROM prices p JOIN models m ON m.id = p.model_id WHERE m.name = ? "
+                "AND p.effective_day <= ? ORDER BY p.effective_day DESC LIMIT 1",
+                (model, day or time.strftime("%Y-%m-%d"))).fetchone()
+        return [float(row[0]), float(row[1])] if row else FALLBACK_PRICE
 
     def record_usage(self, day: str, endpoint: str, model: str, operation: str, input_tokens: int,
-                     output_tokens: int, user: int = 0, extra_usd: float = 0.0) -> float:
-        """extra_usd: charges not priced by tokens, such as web searches."""
+                     output_tokens: int, user: int = 0, extra_usd: float = 0.0, local: bool | None = None) -> float:
+        """extra_usd: charges not priced by tokens, such as web searches. local: whether the endpoint runs on the
+        user's own machines (metered endpoints are cloud ones; recorded the first time the endpoint is seen)."""
         price_in, price_out = self.price(model, day)
         cost = (input_tokens * price_in + output_tokens * price_out) / 1_000_000 + max(0.0, extra_usd)
         with self.lock:
             self.conn.execute(
-                "INSERT INTO usage (user_id, day, endpoint, model, operation, requests, input_tokens, output_tokens, "
-                "cost_usd) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT (day, endpoint, model, operation, user_id) DO "
-                "UPDATE SET requests = requests + 1, input_tokens = input_tokens + excluded.input_tokens, "
-                "output_tokens = output_tokens + excluded.output_tokens, cost_usd = cost_usd + excluded.cost_usd",
-                (user, day, endpoint, model, operation or "other", input_tokens, output_tokens, cost))
+                "INSERT INTO usage (user_id, day, endpoint_id, model_id, operation, requests, input_tokens, "
+                "output_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT (day, endpoint_id, model_id, "
+                "operation, user_id) DO UPDATE SET requests = requests + 1, input_tokens = input_tokens + "
+                "excluded.input_tokens, output_tokens = output_tokens + excluded.output_tokens, cost_usd = cost_usd + "
+                "excluded.cost_usd",
+                (user, day, self.endpoint_id(endpoint, local), self.model_id(model), operation or "other",
+                 input_tokens, output_tokens, cost))
             self.conn.commit()
         return cost
 
     def spent(self, since_day: str, model: str | None = None) -> float:
         with self.lock:
             if model is not None:
-                return self.conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage WHERE day >= ? AND model = ?",
-                                         (since_day, model)).fetchone()[0]
+                return self.conn.execute("SELECT coalesce(sum(u.cost_usd), 0) FROM usage u JOIN models m ON m.id = "
+                                         "u.model_id WHERE u.day >= ? AND m.name = ?", (since_day, model)).fetchone()[0]
             return self.conn.execute("SELECT coalesce(sum(cost_usd), 0) FROM usage WHERE day >= ?",
                                      (since_day,)).fetchone()[0]
 
@@ -348,16 +453,19 @@ class EnrichDB:
         from the daily rows when asked: nothing shared is updated on every call, so people never wait on each other."""
         with self.lock:
             rows = self.conn.execute(
-                "SELECT substr(day, 1, 7) AS month, user_id, model, operation, sum(requests) AS requests, "
-                "sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens, sum(cost_usd) AS cost_usd "
-                "FROM usage WHERE day >= ? GROUP BY month, user_id, model, operation "
-                "ORDER BY month DESC, cost_usd DESC", (since_day,)).fetchall()
+                "SELECT substr(u.day, 1, 7) AS month, u.user_id, m.name AS model, u.operation, sum(u.requests) AS "
+                "requests, sum(u.input_tokens) AS input_tokens, sum(u.output_tokens) AS output_tokens, "
+                "sum(u.cost_usd) AS cost_usd FROM usage u JOIN models m ON m.id = u.model_id WHERE u.day >= ? "
+                "GROUP BY month, u.user_id, u.model_id, u.operation ORDER BY month DESC, cost_usd DESC",
+                (since_day,)).fetchall()
         return [dict(r) for r in rows]
 
     def usage_rows(self, since_day: str) -> list[dict]:
         with self.lock:
-            rows = self.conn.execute("SELECT * FROM usage WHERE day >= ? ORDER BY day DESC, cost_usd DESC",
-                                     (since_day,)).fetchall()
+            rows = self.conn.execute(
+                "SELECT u.user_id, u.day, e.name AS endpoint, m.name AS model, u.operation, u.requests, u.input_tokens, "
+                "u.output_tokens, u.cost_usd FROM usage u JOIN endpoints e ON e.id = u.endpoint_id JOIN models m ON "
+                "m.id = u.model_id WHERE u.day >= ? ORDER BY u.day DESC, u.cost_usd DESC", (since_day,)).fetchall()
         return [dict(r) for r in rows]
 
     def enabled(self) -> list[str]:
@@ -372,7 +480,8 @@ class EnrichDB:
         return {r["key"]: r for r in rows}
 
     def save(self, enricher: str, key: str, fp: str, status: str, reason: str = "", text: str = "",
-             data: dict | None = None, vector: bytes | None = None) -> None:
+             data: dict | None = None, vector: bytes | None = None, model_id: int | None = None,
+             endpoint_id: int | None = None) -> None:
         now = time.time()
         with self.lock:
             prev = self.conn.execute("SELECT attempts, fingerprint FROM results WHERE enricher = ? AND key = ?",
@@ -382,11 +491,15 @@ class EnrichDB:
                 attempts = (prev["attempts"] if prev and prev["fingerprint"] == fp else 0) + 1
             next_try = now + min(3600 * 6, 60 * 2 ** attempts) if status == "failed" else 0
             self.conn.execute(
-                "INSERT INTO results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (enricher, key) DO UPDATE SET "
+                "INSERT INTO results (enricher, key, fingerprint, status, reason, text, data, vector, attempts, updated, "
+                "next_try, model_id, endpoint_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (enricher, "
+                "key) DO UPDATE SET "
                 "fingerprint = excluded.fingerprint, status = excluded.status, reason = excluded.reason, "
                 "text = excluded.text, data = excluded.data, vector = excluded.vector, attempts = excluded.attempts, "
-                "updated = excluded.updated, next_try = excluded.next_try",
-                (enricher, key, fp, status, reason, text, json.dumps(data or {}), vector, attempts, now, next_try))
+                "updated = excluded.updated, next_try = excluded.next_try, model_id = excluded.model_id, "
+                "endpoint_id = excluded.endpoint_id",
+                (enricher, key, fp, status, reason, text, json.dumps(data or {}), vector, attempts, now, next_try,
+                 model_id, endpoint_id))
             self.conn.commit()
 
     def prune(self, enricher: str, keep_keys: set[str]) -> int:

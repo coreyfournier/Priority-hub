@@ -180,7 +180,7 @@ def _enrichment_lines(rows, with_heading: bool = False) -> list[str]:
     """Enrichment results (summaries, text in images, linked pages, mentions), one block per item."""
     if not rows:
         return []
-    out, seen = ["", "Enrichment (generated locally; may contain errors):"], set()
+    out, seen = ["", "Enrichment (machine-made; may contain errors; AI-made items name their model):"], set()
     for r in rows:
         key = (r["enricher"], r["label"], r["text"]) if r["enricher"] != "summaries" else (r["section_id"],)
         if key in seen:
@@ -190,7 +190,9 @@ def _enrichment_lines(rows, with_heading: bool = False) -> list[str]:
         text = " ".join(r["text"].split())
         if r["enricher"] in ("ocr", "links") and len(text) > 800:
             text = text[:800] + " …"
-        out.append(f"- {r['label']}{where}: {text}")
+        m = r.get("model")
+        by = f" (by {m['name']}, {'local' if m['local'] else 'cloud'})" if m else ""
+        out.append(f"- {r['label']}{where}{by}: {text}")
     return out
 
 

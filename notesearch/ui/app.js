@@ -493,7 +493,7 @@ function resultCard(hit, words) {
       hit.snippet_source === "enrichment" ? " " : null,
       marked(hit.snippet)) : null,
     hit.people.length ? h("div", { class: "meta" }, hit.people.map(p => personChip(p))) : null,
-    hit.summary ? h("div", { class: "ai-summary", title: "Generated locally; may contain errors" },
+    hit.summary ? h("div", { class: "ai-summary", title: madeBy(hit.summary_model) },
       hit.summary.length > 240 ? hit.summary.slice(0, 240) + "…" : hit.summary) : null], hit.note_id),
   );
 }
@@ -682,6 +682,12 @@ function withImages(text, noteId, words) {
   return nodes;
 }
 
+// who made an enrichment result: the AI model and where it ran, when the enricher recorded it
+const madeBy = (m, enricher) => m ? `Made by ${m.name} (${m.local ? "local" : "cloud"}); may contain errors.`
+  : enricher === "ocr" ? "Read from the image by OCR; may contain errors."
+  : enricher === "links" ? "Taken from the linked page; may contain errors."
+  : "Made by AI; may contain errors.";
+
 function enrichment(rows) {
   const shown = rows.filter(r => r.enricher !== "entities");
   if (!shown.length) return null;
@@ -692,7 +698,7 @@ function enrichment(rows) {
     return h("details", { class: "enrich" + (r.enricher === "next_steps" ? " steps" : ""), open: r.enricher === "next_steps" },
       h("summary", null, names[r.enricher] === "Summary" ? "AI summary" : r.enricher === "next_steps" ? "Next steps (extracted)" : label),
       h("div", { class: "enrich-text" }, r.text),
-      h("div", { class: "generated" }, "Generated locally; may contain errors."));
+      h("div", { class: "generated" }, madeBy(r.model, r.enricher)));
   });
 }
 

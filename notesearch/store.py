@@ -75,6 +75,17 @@ CREATE TABLE IF NOT EXISTS checklist (
     PRIMARY KEY (section_id, seq)
 );
 
+-- the AI models and endpoints that made enrichment results (copied from the enricher, same ids)
+CREATE TABLE IF NOT EXISTS ai_models (
+    model_id INTEGER PRIMARY KEY,
+    name     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ai_endpoints (
+    endpoint_id INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    local       INTEGER NOT NULL   -- 1: on the user's own machines; 0: a cloud service
+);
+
 -- results merged in from the enricher's snapshot (only enrichers that are turned on)
 CREATE TABLE IF NOT EXISTS section_enrichment (
     section_id TEXT NOT NULL REFERENCES sections (section_id) ON DELETE CASCADE,
@@ -82,6 +93,8 @@ CREATE TABLE IF NOT EXISTS section_enrichment (
     enricher   TEXT NOT NULL,       -- summaries, entities, ocr, image_descriptions, links
     label      TEXT NOT NULL,
     text       TEXT NOT NULL,
+    model_id   INTEGER REFERENCES ai_models (model_id),  -- the AI model that made it; null: not recorded, or not AI
+    endpoint_id INTEGER REFERENCES ai_endpoints (endpoint_id),  -- where that model ran
     PRIMARY KEY (section_id, seq)
 );
 
@@ -148,6 +161,9 @@ def connect(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    from . import migrate
+    migrate.add_columns(conn, {"section_enrichment": {"model_id": "INTEGER REFERENCES ai_models (model_id)",
+                                                      "endpoint_id": "INTEGER REFERENCES ai_endpoints (endpoint_id)"}})
     return conn
 
 
