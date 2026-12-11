@@ -42,6 +42,11 @@ CLOUD_DEFAULTS = {
     "monthly_limit_usd": 10.0,
     "prices": {
         "gemini-3.5-flash-lite": [0.30, 2.50],
+        # Google bills gemini-3.5-flash as Gemini 3.6 Flash (the name is served by the newer model), so it has no
+        # price of its own on Google's pricing page
+        "gemini-3.5-flash": [0.75, 3.75],
+        "gemini-3.6-flash": [0.75, 3.75],
+        "gemini-3.8-flash": [0.75, 3.75],
         "gemini-3.1-flash-lite": [0.25, 1.50],
         "gemini-2.5-flash-lite": [0.10, 0.40],
         # Google's Standard price for prompts up to 200k tokens (longer prompts: $4 / $18); gemini-pro-latest is
@@ -60,6 +65,14 @@ CLOUD_DEFAULTS = {
 def is_flash(model: str) -> bool:
     """Flash models (and Flash-Lite) share the overall limits and have no cap of their own."""
     return "flash" in (model or "").lower()
+# Price changes Google has announced, each [effective day, input, output]: a call is charged at the price in effect on
+# its day. Each call's cost is worked out when it is made and kept, so a change never alters earlier days or months. A
+# price saved in Settings on or after a change's day replaces it.
+PRICE_CHANGES = {
+    "gemini-3.5-flash": [["2027-01-01", 1.50, 7.50]],
+    "gemini-3.6-flash": [["2027-01-01", 1.50, 7.50]],
+    "gemini-3.8-flash": [["2027-01-01", 1.50, 7.50]],
+}
 FALLBACK_PRICE = [2.00, 12.00]  # deliberately high, so an unpriced model reaches the limits early
 MAX_ATTEMPTS = 5
 
@@ -186,12 +199,29 @@ class EnrichDB:
         with self.lock:
             row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
         merged = copy.deepcopy(CLOUD_DEFAULTS)
+        merged["price_from"] = {}
         if row:
             stored = json.loads(row[0])
             merged["prices"].update(stored.pop("prices", {}))
             merged["model_limits"].update(stored.pop("model_limits", {}))
             merged.update(stored)
+        merged["base_prices"] = dict(merged["prices"])
+        merged["prices"] = {m: self._price_on(merged, m, time.strftime("%Y-%m-%d")) for m in merged["prices"]}
+        merged["price_changes"] = PRICE_CHANGES
         return merged
+
+    @staticmethod
+    def _price_on(settings: dict, model: str, day: str) -> list[float]:
+        """The price in effect on day: the latest announced change on or before it, unless the price saved in
+        Settings was saved on or after that change."""
+        base = settings["base_prices"].get(model) if "base_prices" in settings else settings["prices"].get(model)
+        due = [c for c in PRICE_CHANGES.get(model, []) if c[0] <= day]
+        if due:
+            change = max(due, key=lambda c: c[0])
+            saved = settings.get("price_from", {}).get(model, "")
+            if not saved or saved < change[0]:
+                return [float(change[1]), float(change[2])]
+        return base if base is not None else FALLBACK_PRICE
 
     def update_cloud_settings(self, changes: dict) -> dict:
         unknown = set(changes) - set(CLOUD_DEFAULTS)
@@ -228,12 +258,16 @@ class EnrichDB:
         with self.lock:
             row = self.conn.execute("SELECT settings FROM config WHERE name = '_cloud'").fetchone()
             stored = json.loads(row[0]) if row else {}
-            stored_prices = stored.get("prices", {})
+            stored_prices, price_from = stored.get("prices", {}), stored.get("price_from", {})
+            current = self.cloud_settings()["prices"]
             for model, pair in prices.items():
                 if pair is None:
                     stored_prices.pop(model, None)
-                else:
+                    price_from.pop(model, None)
+                elif [float(pair[0]), float(pair[1])] != current.get(model):  # unchanged rows are sent back as is
                     stored_prices[model] = [float(pair[0]), float(pair[1])]
+                    price_from[model] = time.strftime("%Y-%m-%d")
+            stored["price_from"] = price_from
             stored_caps = stored.get("model_limits", {})
             for model, pair in (changes.get("model_limits") or {}).items():
                 if pair is None:
@@ -251,13 +285,14 @@ class EnrichDB:
             self.conn.commit()
         return self.cloud_settings()
 
-    def price(self, model: str) -> list[float]:
-        return self.cloud_settings()["prices"].get(model, FALLBACK_PRICE)
+    def price(self, model: str, day: str = "") -> list[float]:
+        """USD per million tokens [input, output] for a call on day (YYYY-MM-DD; default today)."""
+        return self._price_on(self.cloud_settings(), model, day or time.strftime("%Y-%m-%d"))
 
     def record_usage(self, day: str, endpoint: str, model: str, operation: str, input_tokens: int,
                      output_tokens: int, user: int = 0, extra_usd: float = 0.0) -> float:
         """extra_usd: charges not priced by tokens, such as web searches."""
-        price_in, price_out = self.price(model)
+        price_in, price_out = self.price(model, day)
         cost = (input_tokens * price_in + output_tokens * price_out) / 1_000_000 + max(0.0, extra_usd)
         with self.lock:
             self.conn.execute(

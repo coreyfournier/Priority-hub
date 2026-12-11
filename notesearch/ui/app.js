@@ -1518,6 +1518,9 @@ function pricesCard(cloud, cloudEp, cloudList) {
   const num0 = (v, step) => h("input", { type: "number", min: 0, step, value: v ?? "", style: "width:6em" });
   const inputs = {};
   const used = m => spent[m] || { today_usd: 0, month_usd: 0 };
+  // announced price changes still ahead (a price saved on or after a change's day replaces it)
+  const today = new Date().toISOString().slice(0, 10);
+  const scheduled = m => ((st.price_changes || {})[m] || []).filter(c => c[0] > today && !((st.price_from || {})[m] >= c[0]));
   const rows = names.map(m => {
     const pair = prices[m] || ["", ""], flash = isFlash(m), cap = caps[m] || null, u = used(m);
     const eff = flash ? null : cap || st.other_model_limit;
@@ -1527,7 +1530,8 @@ function pricesCard(cloud, cloudEp, cloudList) {
     const over = eff && (u.today_usd >= eff[0] || u.month_usd >= eff[1]);
     return h("tr", null,
       h("td", null, m, prices[m] ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price"),
-        over ? h("span", { class: "badge warn", style: "margin-left:6px" }, "cap reached") : null),
+        over ? h("span", { class: "badge warn", style: "margin-left:6px" }, "cap reached") : null,
+        ...scheduled(m).map(c => h("div", { class: "muted small" }, `From ${c[0]}: ${usd(c[1])} / ${usd(c[2])}`))),
       h("td", null, inputs[m].price[0]), h("td", null, inputs[m].price[1]),
       flash ? h("td", { colspan: 2, class: "muted small" }, "Flash: shares the overall limits") : h("td", null, inputs[m].cap[0]),
       flash ? null : h("td", null, inputs[m].cap[1]),
@@ -1540,7 +1544,7 @@ function pricesCard(cloud, cloudEp, cloudList) {
   const addSel = modelSelect("", cloudList.filter(m => !names.includes(m)), "Add a model…");
   const note = h("span", { class: "save-note" });
   return card("Models: prices and caps",
-    "Prices (USD per million tokens) estimate spend; check Google's pricing page (ai.google.dev/gemini-api/docs/pricing); thinking tokens count as output. Flash models share the overall daily and monthly limits above. Every other model also has its own cap per day and month (empty: the default for other models), so it can't use up the whole budget; its spend still counts toward the overall limits.",
+    "Prices (USD per million tokens) estimate spend; check Google's pricing page (ai.google.dev/gemini-api/docs/pricing); thinking tokens count as output. Each call's cost is worked out when it is made and kept, so a new price applies from today on and earlier months don't change; announced changes take effect on their day. Flash models share the overall daily and monthly limits above. Every other model also has its own cap per day and month (empty: the default for other models), so it can't use up the whole budget; its spend still counts toward the overall limits.",
     h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Input", "Output", "Own cap / day", "Own cap / month", "Today", "This month"].map(t => h("th", null, t)))), h("tbody", null, rows)),
     h("div", { class: "row" }, addSel,
       h("button", { class: "btn primary", onclick: async () => {

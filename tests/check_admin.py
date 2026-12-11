@@ -63,10 +63,10 @@ print("usage recorded:", round(rows[0]["cost_usd"], 4))
 # per-operation cloud model override
 pool.generate("qwen2.5:3b", "hi", purpose="links", cloud_model="gemini-3.5-flash")
 assert seen[-1]["model"] == "gemini-3.5-flash"
-print("cloud_model override ok (unpriced model counted at fallback price)")
+print("cloud_model override ok (3.5 Flash at 3.6 Flash prices: 0.075 + 0.1875)")
 
 # limits: daily 1.0 default; push over it
-edb.update_cloud_settings({"daily_limit_usd": 0.5})
+edb.update_cloud_settings({"daily_limit_usd": 0.4})  # spent: 0.155 + 0.2625
 assert meter.blocked() and "daily" in meter.blocked(), meter.blocked()
 try:
     pool.generate("x", "hi", purpose="summaries")
