@@ -433,6 +433,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         if result["added"] or result["updated"]:
             publisher.wake.set()
             events.publish(U(request), "items")
+            focus = S(request).priorities
+            if focus is not None:  # work out what the new messages say for Focus now, not when the list is opened
+                threading.Thread(target=focus.warm, name="focus-signals", daemon=True).start()
             logged(request, "items.upsert", connector, f"{result['added']} added, {result['updated']} updated")
         return JSONResponse({**result, "rejected": rejected})
 

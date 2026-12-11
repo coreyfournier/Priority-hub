@@ -17,6 +17,7 @@ pinned, snoozed, or done.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import html
 import json
@@ -98,6 +99,7 @@ SUMMARY_SYSTEM = ("You help a busy engineering leader decide whether to open a m
 CHAT_LINE = re.compile(r"^(\d\d:\d\d) ([^:]{1,80}): (.*)$")
 CONTEXT_LINES = 60
 AI_EVERY = 600
+SIGNAL_RULES = "1"  # bump when the request rules change: stored message facts are worked out again
 SMALL_CHAT = 3  # chats with more people than this count for Focus only when someone tags you ...
 # ... or when they report an outage (ranked high while it's fresh) ...
 OUTAGE_WORDS = re.compile(r"\b(outages?|incidents?|prod(uction)? (is )?down|sev ?1|p0|customer impact)\b", re.I)
@@ -206,6 +208,7 @@ class Priorities:
         self._ai_last = 0.0  # at most one assessment call every AI_EVERY seconds, so page loads don't add cost
         self.reports = None  # automated reports in chats (reports.Reports), set by the app
         self.focus, self.items, self.review_data = db.repo("focus"), db.repo("items"), db.repo("reviews")
+        self._signals_lock = threading.Lock()  # one refresh of the stored message facts at a time
 
     def _search_headers(self) -> dict:
         return users.headers(self.user, self.search_token) if self.search_token else {}
@@ -263,8 +266,16 @@ class Priorities:
 
     def _steps(self) -> list[dict]:
         days = int(self.settings_fn().get("priority_days", 30))
-        out = []
         steps = sorted(self.next_steps(days, mine_only=True)["items"], key=lambda i: (i["date"] or "", i["key"]))
+        # merging repeats compares every step with every other: done again only when the steps change (a new search
+        # snapshot, or your names)
+        memo_key = hashlib.sha1(json.dumps([[i["key"], i["text"], i["date"], i.get("due"), i["meeting"],
+                                             i["note_id"], i.get("section_id"), i.get("url"), i.get("quote")]
+                                            for i in steps]).encode()).hexdigest()
+        memo = getattr(self, "_steps_memo", None)
+        if memo and memo[0] == memo_key:
+            return copy.deepcopy(memo[1])
+        out = []
         for i in steps:
             dup = next((o for o in out if same_step(o["title"], i["text"])), None)
             if dup:  # said again (in the same or a later meeting): one item, which remembers the others
@@ -278,6 +289,7 @@ class Priorities:
                         "detail": f"from {i['meeting']}", "date": i["date"], "due": i.get("due"), "people": [],
                         "note_id": i["note_id"], "section_id": i.get("section_id") or "", "url": i.get("url") or "",
                         "waiting": False, "text": i.get("quote", ""), "extra": {"meeting": i["meeting"]}})
+        self._steps_memo = (memo_key, copy.deepcopy(out))
         return out
 
     # ------------------------------------------------------------ candidates
@@ -393,99 +405,151 @@ class Priorities:
     def tz_or_none(self):
         return getattr(self, "tz", None)
 
-    def _requests(self) -> list[dict]:
+    def _signals_fp(self) -> str:
+        """What a message's facts depend on besides the message: your names, the watched reports, the rules."""
+        watched = self.reports.watched() if self.reports else []
+        return hashlib.sha1(json.dumps([SIGNAL_RULES, sorted(self.owners), sorted(self._names()), watched]).encode()
+                            ).hexdigest()[:16]
+
+    def _request_facts(self, r: dict) -> dict:
+        """What one email or chat day says for Focus, from that item alone (stored, so it's worked out once):
+        chat and day (a chat day's title is "<chat> (YYYY-MM-DD)"), mine (you wrote in it that day), group (a chat
+        that gives Focus one item, its latest day: an alert channel, or a group chat's blockers), group_any (its latest
+        day counts even when it holds nothing), item (the Focus candidate, or None)."""
+        title = r["title"] or ""
+        facts = {"chat": re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", title),
+                 "day": (re.search(r"\((\d{4}-\d\d-\d\d)\)$", title) or [None, ""])[1],
+                 "mine": False, "group": "", "group_any": False, "item": None}
+        body = r["body"]
+        if r["kind"] == "chat":
+            facts["mine"] = any(re.search(rf"^\d\d:\d\d {re.escape(o)}:", body, re.M | re.I) for o in self.owners)
+            if self.reports:
+                body = self.reports.strip(body)  # automated reports are scored on their own (reports.py)
+        day = datetime.fromtimestamp(r["occurred"]).date().isoformat()
+        people = json.loads(r["people"] or "[]")
+        if r["kind"] == "chat" and r["container"] == "Teams channel":
+            # an alert channel: only alerts still firing, one item per channel (its latest day)
+            name = facts["chat"]
+            facts["group"], facts["group_any"] = name, True
+            lines = body.splitlines()
+            last_mine = max((i for i, l in enumerate(lines) if any(f" {o}:" in l.lower() for o in self.owners)),
+                            default=-1)
+            firing, names = active_alerts(lines[last_mine + 1:])
+            if not firing:
+                return facts
+            who = (re.match(r"^\d\d:\d\d ([^:]+):", firing[-1]) or [None, ""])[1]
+            title = ("Alert: " + "; ".join(names[:3]) + (f" (+{len(names) - 3} more)" if len(names) > 3 else "")
+                     if names else r["title"])
+            facts["item"] = {"key": f"item:{r['item_id']}", "kind": "chat",
+                             "title": f"{title} · {name}" if names else title,
+                             "detail": f"{name} · from {who}" if who else name, "text": chr(10).join(firing)[:3000],
+                             "date": day, "due": None, "people": people, "note_id": "", "section_id": "",
+                             "url": r["url"], "waiting": False,
+                             "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "", "alert": "outage",
+                                       "channel": name, "alerts": names}}
+            return facts
+        if r["kind"] == "email":
+            sender = (re.search(r"^From:\s*(.+)$", body, re.M) or [None, ""])[1].strip()
+            if sender.lower() in self.owners:
+                return facts  # sent by you
+            text = body.split("\n\n", 1)[-1]
+            tagger = ""
+        else:
+            # Teams chat day: only what others wrote, after your last message
+            lines = body.splitlines()
+            last_mine = max((i for i, l in enumerate(lines)
+                             if any(f" {o}:" in l.lower() for o in self.owners)), default=-1)
+            others = [l for l in lines[last_mine + 1:] if not any(f" {o}:" in l.lower() for o in self.owners)]
+            if not others:
+                return facts
+            text = "\n".join(others)
+            sender = (re.match(r"^\d\d:\d\d ([^:]+):", others[-1]) or [None, ""])[1]
+            named = self._named()
+            tag_lines = [l for l in others if named and named.search(l.split(":", 2)[-1])]
+            tagger = (re.match(r"^\d\d:\d\d ([^:]+):", tag_lines[-1]) or [None, ""])[1] if tag_lines else ""
+            if len(people) > SMALL_CHAT:
+                # a group chat: only messages that call you out are for you
+                if not tag_lines:
+                    outage = [l for l in others if OUTAGE_WORDS.search(l.split(":", 2)[-1])]
+                    blockers = outage or [l for l in others if BLOCKER_WORDS.search(l.split(":", 2)[-1])]
+                    asks = [] if blockers else [l for l in others if GROUP_ASK.search(l.split(":", 2)[-1])]
+                    blockers = blockers or asks
+                    if not blockers:
+                        return facts
+                    facts["group"] = facts["chat"]
+                    who = (re.match(r"^\d\d:\d\d ([^:]+):", blockers[-1]) or [None, ""])[1]
+                    facts["item"] = {"key": f"item:{r['item_id']}", "kind": "chat", "title": r["title"],
+                                     "detail": f"From {who}" if who else r["container"],
+                                     "text": chr(10).join(blockers)[:3000], "date": day, "due": None,
+                                     "people": people, "note_id": "", "section_id": "", "url": r["url"],
+                                     "waiting": False,
+                                     "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "",
+                                               "alert": "outage" if outage else "request" if asks else "blocker"}}
+                    return facts
+                text, sender = chr(10).join(tag_lines), tagger
+            elif len(people) > 2 and last_mine < 0 and not tag_lines:
+                return facts  # a small group chat you haven't joined in that day and nobody named you in
+        tagged_by = tagger if r["kind"] == "chat" else ""
+        if not REQUEST.search(text[:4000]) and not tagged_by:
+            return facts  # neither a request nor a tag
+        facts["item"] = {"key": f"item:{r['item_id']}", "kind": r["kind"], "title": r["title"],
+                         "detail": f"{'From ' + sender if sender else r['container']}", "text": text[:3000],
+                         "date": day, "due": None, "people": people, "note_id": "", "section_id": "", "url": r["url"],
+                         "waiting": True, "extra": {"sender": sender, "item_id": r["item_id"], "tagged_by": tagged_by}}
+        return facts
+
+    def refresh_signals(self) -> list[tuple[dict, dict]]:
+        """The recent emails and chat days, newest first, each with its facts: stored ones where the item and what it
+        was read with are unchanged, worked out (and stored) for the rest. Run when items arrive, so the list doesn't
+        have to."""
         days = int(self.settings_fn().get("priority_request_days", 7))
         since = time.time() - days * 86400
-        rows = self.items.messages_since(self.user, ("email", "chat"), since, 400)
-        out = []
-        chat_name = lambda title: re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", title or "")
-        chat_day = lambda title: (re.search(r"\((\d{4}-\d\d-\d\d)\)$", title or "") or [None, ""])[1]
-        # the days you wrote in each chat: a chat day is answered once you've written there on a later day
-        mine_on = {}
-        for r in rows:
-            if r["kind"] == "chat" and any(re.search(rf"^\d\d:\d\d {re.escape(o)}:", r["body"], re.M | re.I)
-                                           for o in self.owners):
-                mine_on.setdefault(chat_name(r["title"]), set()).add(chat_day(r["title"]))
-        group_seen = set()  # group requests and blockers: one item per chat, the latest day (rows are newest first)
-        for r in rows:
-            body = r["body"]
-            if r["kind"] == "chat" and any(d > chat_day(r["title"]) for d in mine_on.get(chat_name(r["title"]), ())):
+        heads = self.items.message_heads(self.user, ("email", "chat"), since, 400)
+        fp = self._signals_fp()
+        with self._signals_lock:
+            stored = self.focus.signals(self.user, [h["item_id"] for h in heads])
+            stale = [h["item_id"] for h in heads
+                     if (s := stored.get(h["item_id"])) is None or s["hash"] != h["hash"] or s["fp"] != fp]
+            if stale:
+                fresh = []
+                for r in self.items.messages(self.user, stale):
+                    facts = self._request_facts(r)
+                    stored[r["item_id"]] = {"hash": r["hash"], "fp": fp, "facts": facts}
+                    fresh.append({"item_id": r["item_id"], "hash": r["hash"], "fp": fp, "occurred": r["occurred"],
+                                  "facts": facts})
+                self.focus.save_signals(self.user, fresh)
+                self.focus.prune_signals(self.user, since - 30 * 86400)
+        return [(h, stored[h["item_id"]]["facts"]) for h in heads if h["item_id"] in stored]
+
+    def warm(self) -> None:
+        """Work out what newly arrived messages say (requests, automated reports), so the list doesn't have to."""
+        try:
+            self.refresh_signals()
+            if self.reports:
+                self.reports.scan()
+        except Exception:
+            log.exception("working out Focus facts for new messages failed (the list will do it)")
+
+    def _requests(self) -> list[dict]:
+        """Requests waiting on you in recent emails and chats. Each message's facts are stored (refresh_signals);
+        what depends on other messages is applied here: a chat day is answered once you've written there on a later
+        day, and an alert channel or a group chat's blockers give one item, from their latest day."""
+        rows = self.refresh_signals()
+        mine_on: dict[str, set[str]] = {}
+        for h, f in rows:
+            if h["kind"] == "chat" and f["mine"]:
+                mine_on.setdefault(f["chat"], set()).add(f["day"])
+        group_seen, out = set(), []
+        for h, f in rows:  # newest first
+            if h["kind"] == "chat" and any(d > f["day"] for d in mine_on.get(f["chat"], ())):
                 continue  # you've written in this chat since
-            if r["kind"] == "chat" and self.reports:
-                body = self.reports.strip(body)  # automated reports are scored on their own (reports.py)
-            if r["kind"] == "chat" and r["container"] == "Teams channel":
-                # an alert channel: only alerts still firing, one item per channel (its latest day)
-                name = chat_name(r["title"])
-                if name in group_seen:
+            if f["group"]:
+                if f["group"] in group_seen:
                     continue
-                lines = body.splitlines()
-                last_mine = max((i for i, l in enumerate(lines) if any(f" {o}:" in l.lower() for o in self.owners)),
-                                default=-1)
-                firing, names = active_alerts(lines[last_mine + 1:])
-                group_seen.add(name)
-                if not firing:
-                    continue
-                who = (re.match(r"^\d\d:\d\d ([^:]+):", firing[-1]) or [None, ""])[1]
-                title = ("Alert: " + "; ".join(names[:3]) + (f" (+{len(names) - 3} more)" if len(names) > 3 else "")
-                         if names else r["title"])
-                out.append({"key": f"item:{r['item_id']}", "kind": "chat", "title": f"{title} · {name}" if names else title,
-                            "detail": f"{name} · from {who}" if who else name, "text": chr(10).join(firing)[:3000],
-                            "date": datetime.fromtimestamp(r["occurred"]).date().isoformat(), "due": None,
-                            "people": json.loads(r["people"] or "[]"), "note_id": "", "section_id": "",
-                            "url": r["url"], "waiting": False,
-                            "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "", "alert": "outage",
-                                      "channel": name, "alerts": names}})
-                continue
-            if r["kind"] == "email":
-                sender = (re.search(r"^From:\s*(.+)$", body, re.M) or [None, ""])[1].strip()
-                if sender.lower() in self.owners:
-                    continue  # sent by you
-                text = body.split("\n\n", 1)[-1]
-                tagger = ""
-            else:
-                # Teams chat day: only what others wrote, after your last message
-                lines = body.splitlines()
-                last_mine = max((i for i, l in enumerate(lines)
-                                 if any(f" {o}:" in l.lower() for o in self.owners)), default=-1)
-                others = [l for l in lines[last_mine + 1:] if not any(f" {o}:" in l.lower() for o in self.owners)]
-                if not others:
-                    continue
-                text = "\n".join(others)
-                sender = (re.match(r"^\d\d:\d\d ([^:]+):", others[-1]) or [None, ""])[1]
-                named = self._named()
-                tag_lines = [l for l in others if named and named.search(l.split(":", 2)[-1])]
-                tagger = (re.match(r"^\d\d:\d\d ([^:]+):", tag_lines[-1]) or [None, ""])[1] if tag_lines else ""
-                if len(json.loads(r["people"] or "[]")) > SMALL_CHAT:
-                    # a group chat: only messages that call you out are for you
-                    if not tag_lines:
-                        outage = [l for l in others if OUTAGE_WORDS.search(l.split(":", 2)[-1])]
-                        blockers = outage or [l for l in others if BLOCKER_WORDS.search(l.split(":", 2)[-1])]
-                        asks = [] if blockers else [l for l in others if GROUP_ASK.search(l.split(":", 2)[-1])]
-                        blockers = blockers or asks
-                        if not blockers or chat_name(r["title"]) in group_seen:
-                            continue
-                        group_seen.add(chat_name(r["title"]))
-                        who = (re.match(r"^\d\d:\d\d ([^:]+):", blockers[-1]) or [None, ""])[1]
-                        out.append({"key": f"item:{r['item_id']}", "kind": "chat", "title": r["title"],
-                                    "detail": f"From {who}" if who else r["container"], "text": chr(10).join(blockers)[:3000],
-                                    "date": datetime.fromtimestamp(r["occurred"]).date().isoformat(), "due": None,
-                                    "people": json.loads(r["people"] or "[]"), "note_id": "", "section_id": "",
-                                    "url": r["url"], "waiting": False,
-                                    "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "",
-                                              "alert": "outage" if outage else "request" if asks else "blocker"}})
-                        continue
-                    text, sender = chr(10).join(tag_lines), tagger
-                elif len(json.loads(r["people"] or "[]")) > 2 and last_mine < 0 and not tag_lines:
-                    continue  # a small group chat you haven't joined in that day and nobody named you in
-            tagged_by = tagger if r["kind"] == "chat" else ""
-            if not REQUEST.search(text[:4000]) and not tagged_by:
-                continue  # neither a request nor a tag
-            out.append({"key": f"item:{r['item_id']}", "kind": r["kind"], "title": r["title"],
-                        "detail": f"{'From ' + sender if sender else r['container']}", "text": text[:3000],
-                        "date": datetime.fromtimestamp(r["occurred"]).date().isoformat(), "due": None,
-                        "people": json.loads(r["people"] or "[]"), "note_id": "", "section_id": "", "url": r["url"],
-                        "waiting": True, "extra": {"sender": sender, "item_id": r["item_id"],
-                                                   "tagged_by": tagged_by}})
+                if f["group_any"] or f["item"]:
+                    group_seen.add(f["group"])
+            if f["item"]:
+                out.append(f["item"])
         return out
 
     # ------------------------------------------------------------ scoring

@@ -97,11 +97,18 @@ class Reports:
         return "\n".join(keep)
 
     def scan(self) -> None:
-        """Record the report messages in recent chat days (new ones, and ones whose text changed)."""
+        """Record the report messages in recent chat days (new ones, and ones whose text changed). Each version of a
+        chat day is looked through once per set of watched reports, so this is cheap to run often."""
         if not self.watched():
             return
         since = time.time() - (HISTORY_DAYS + 1) * 86400
-        rows = self.items.of_kind_since(self.user, "chat", since, with_body=True)
+        fp = hashlib.sha1(json.dumps(sorted(self.watched())).encode()).hexdigest()[:16]
+        heads = self.items.message_heads(self.user, ("chat",), since, 5000)
+        done = self.runs.scanned(self.user, [h["item_id"] for h in heads])
+        todo = [h["item_id"] for h in heads if done.get(h["item_id"]) != (h["hash"], fp)]
+        if not todo:
+            return
+        rows = self.items.messages(self.user, todo)
         known = self.runs.hashes_since(self.user, since - 86400)
         new = []
         for r in rows:
@@ -119,6 +126,7 @@ class Reports:
                 new.append({"key": key, "report": name, "day": day, "at": at, "hash": h, "text": msg["text"][:12000]})
         if new:
             self.runs.save(self.user, new, time.time())
+        self.runs.mark_scanned(self.user, [(r["item_id"], r["hash"], fp) for r in rows])
 
     # ------------------------------------------------------------ reading a report (planner model, cached)
 

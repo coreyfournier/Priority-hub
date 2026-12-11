@@ -790,6 +790,15 @@ in the search snapshot as its own document, kind `action_note` (container "Focus
 title. Search, Ask's `search_notes` and the MCP find it by words or meaning, and the `kind` filter can pick only these.
 Adding or deleting a note publishes a new snapshot; notes are never edited, so the id and time are the signature.
 
+**Worked out when things change, scored on read.** What each email or chat day says for Focus (a request? from whom?
+does it name you? an alert or blocker?) is worked out once and stored in `focus_signals` (hub.db), with the item's
+hash and a fingerprint of what it was read with (your names, the watched reports, `SIGNAL_RULES`): the hub does it in
+the background as items arrive, and the list redoes only items that are new, changed or read under older settings or
+rules. What depends on other messages (a chat answered on a later day, one item per alert channel) and on the clock
+(due dates, age), the AI ratings and your own choices are applied each time the list is read. Automated reports keep
+which version of each chat day they have looked through (`report_scans`), and merged next steps are kept until the
+steps change.
+
 ## Next steps from meetings and notes
 
 The enricher's `next_steps` step reads every meeting transcript, plus meeting summaries that mention next steps

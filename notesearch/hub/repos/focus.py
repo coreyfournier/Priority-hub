@@ -26,6 +26,10 @@ class FocusRepository(Protocol):
     def all_notes(self, user: int) -> list[dict]: ...  # oldest first
     def done_between(self, user: int, start: float, end: float) -> list[dict]: ...  # key, title, done_at
     def notes_between(self, user: int, start: float, end: float) -> list[dict]: ...  # id, key, title, text, created
+    # what each email or chat day says for Focus, worked out once per version of the item (hub/priority.py)
+    def signals(self, user: int, item_ids: list[str]) -> dict[str, dict]: ...  # item id -> hash, fp, facts
+    def save_signals(self, user: int, rows: list[dict]) -> None: ...  # item_id, hash, fp, occurred, facts
+    def prune_signals(self, user: int, before: float) -> None: ...
 
 
 SCHEMA = """
@@ -79,6 +83,19 @@ CREATE TABLE IF NOT EXISTS priority_summary (
     PRIMARY KEY (user_id, hash)
 );
 """
+SIGNALS_SCHEMA = """
+-- what an email or chat day says for Focus (a request? from whom? an alert?), worked out when it arrives or changes,
+-- so the list doesn't reread every message each time; hash: the item's, fp: the settings and rules it was read with
+CREATE TABLE IF NOT EXISTS focus_signals (
+    user_id  INTEGER NOT NULL,
+    item_id  TEXT NOT NULL,
+    hash     TEXT NOT NULL,
+    fp       TEXT NOT NULL,
+    occurred REAL NOT NULL,
+    facts    TEXT NOT NULL,
+    PRIMARY KEY (user_id, item_id)
+);
+"""
 TABLES = ("priority_state", "priority_ai", "priority_seen", "priority_notes", "priority_summary")
 STATE_FIELDS = {"override_score", "band", "pinned", "snoozed_until", "done", "done_at", "closed_as", "note", "title",
                 "updated"}
@@ -89,6 +106,7 @@ class SqliteFocus:
         self.db = db
         db.migrate_users(SCHEMA, TABLES)
         db.add_columns({"priority_state": {"closed_as": "TEXT NOT NULL DEFAULT ''"}})
+        db.script(SIGNALS_SCHEMA)
 
     def states(self, user: int) -> dict[str, dict]:
         return {r["key"]: r for r in self.db.rows("SELECT * FROM priority_state WHERE user_id = ?", (user,))}
@@ -177,6 +195,24 @@ class SqliteFocus:
         # closed as a duplicate (closed_as) isn't work done
         return self.db.rows("SELECT key, title, done_at FROM priority_state WHERE user_id = ? AND done = 1 AND "
                             "closed_as = '' AND done_at >= ? AND done_at < ?", (user, start, end))
+
+    def signals(self, user: int, item_ids: list[str]) -> dict[str, dict]:
+        out = {}
+        for i in range(0, len(item_ids), 500):
+            part = item_ids[i:i + 500]
+            for r in self.db.rows(f"SELECT item_id, hash, fp, facts FROM focus_signals WHERE user_id = ? AND item_id IN "
+                                  f"({','.join('?' * len(part))})", (user, *part)):
+                out[r["item_id"]] = {"hash": r["hash"], "fp": r["fp"], "facts": json.loads(r["facts"])}
+        return out
+
+    def save_signals(self, user: int, rows: list[dict]) -> None:
+        with self.db.tx() as c:
+            c.executemany("INSERT OR REPLACE INTO focus_signals (user_id, item_id, hash, fp, occurred, facts) "
+                          "VALUES (?, ?, ?, ?, ?, ?)",
+                          [(user, r["item_id"], r["hash"], r["fp"], r["occurred"], json.dumps(r["facts"])) for r in rows])
+
+    def prune_signals(self, user: int, before: float) -> None:
+        self.db.run("DELETE FROM focus_signals WHERE user_id = ? AND occurred < ?", (user, before))
 
     def notes_between(self, user: int, start: float, end: float) -> list[dict]:
         return self.db.rows("SELECT id, key, title, text, created FROM priority_notes WHERE user_id = ? AND "

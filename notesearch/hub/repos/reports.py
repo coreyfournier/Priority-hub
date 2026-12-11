@@ -17,6 +17,8 @@ class ReportRunRepository(Protocol):
     def read_runs(self, user: int, report: str) -> list[dict]: ...  # key, day, at, result; oldest first
     def last_result_before(self, user: int, report: str, before: float) -> dict | None: ...
     def latest_per_report(self, user: int, since_day: str) -> list[dict]: ...  # with the chat's title, url, people
+    def scanned(self, user: int, item_ids: list[str]) -> dict[str, tuple[str, str]]: ...  # item -> (hash, fp)
+    def mark_scanned(self, user: int, rows: list[tuple[str, str, str]]) -> None: ...  # (item_id, hash, fp)
 
 
 SCHEMA = """
@@ -33,6 +35,14 @@ CREATE TABLE IF NOT EXISTS report_runs (
     PRIMARY KEY (user_id, key)
 );
 CREATE INDEX IF NOT EXISTS report_runs_report ON report_runs (user_id, report, day);
+-- the chat days already looked through for report messages: each version (hash) once, per set of watched reports (fp)
+CREATE TABLE IF NOT EXISTS report_scans (
+    user_id INTEGER NOT NULL,
+    item_id TEXT NOT NULL,
+    hash    TEXT NOT NULL,
+    fp      TEXT NOT NULL,
+    PRIMARY KEY (user_id, item_id)
+);
 """
 
 
@@ -72,6 +82,20 @@ class SqliteReportRuns:
         r = self.db.value("SELECT result FROM report_runs WHERE user_id = ? AND report = ? AND at < ? AND "
                           "result IS NOT NULL ORDER BY at DESC LIMIT 1", (user, report, before))
         return json.loads(r) if r else None
+
+    def scanned(self, user: int, item_ids: list[str]) -> dict[str, tuple[str, str]]:
+        out = {}
+        for i in range(0, len(item_ids), 500):
+            part = item_ids[i:i + 500]
+            for r in self.db.rows(f"SELECT item_id, hash, fp FROM report_scans WHERE user_id = ? AND item_id IN "
+                                  f"({','.join('?' * len(part))})", (user, *part)):
+                out[r["item_id"]] = (r["hash"], r["fp"])
+        return out
+
+    def mark_scanned(self, user: int, rows: list[tuple[str, str, str]]) -> None:
+        with self.db.tx() as c:
+            c.executemany("INSERT OR REPLACE INTO report_scans (user_id, item_id, hash, fp) VALUES (?, ?, ?, ?)",
+                          [(user, *r) for r in rows])
 
     def latest_per_report(self, user: int, since_day: str) -> list[dict]:
         # the key is item:<item_id>#HH:MM: the chat item is the part between "item:" and "#"
