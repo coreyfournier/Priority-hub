@@ -637,7 +637,9 @@ the NAS, which is always on, so jobs can wait while the PC sleeps; the PC's agen
 enricher (summaries, the sensitive check, image descriptions) and, with `BROKER_TOKEN` set, from other projects
 (`POST /broker/jobs` with `model`, `prompt`, `submitter`, optional `system`, `images`, `max_tokens`, `context`,
 `purpose`, `timeout_seconds`; the call returns `{"text"}` when the job is done). Jobs run one at a time, oldest
-first, and live in memory: a restart of the enricher drops them (the enricher's own work is simply redone).
+first, and live in memory: a restart of the enricher drops them (the enricher's own work is simply redone). An agent
+reports each job before asking for the next, so a job it still holds when it asks was lost on the way (a broken
+connection, a restart): it goes back to the front of the queue, and fails after being lost 3 times.
 
 Settings › System shows each job's place, who sent it and what holds it up (the queue is paused, the PC is asleep or
 waking, or the jobs ahead of it), and can cancel a job, clear the queue or pause it. A paused queue gives the PC

@@ -162,6 +162,60 @@ def held():
 t = threading.Thread(target=held); t.start(); time.sleep(0.1)
 assert q2.list_jobs()[0]["blocked_by"] == "the GPU PC is waking up"
 q2.clear(); t.join(10)
+
+# a job lost on its way to the agent (the connection broke) goes back to the front when the agent asks again,
+# instead of holding the queue up until it times out
+q3 = o.AgentQueue(wake.Events())
+got = {}
+
+
+def ask(key):
+    try:
+        got[key] = q3.run({"model": "m", "prompt": key}, 30)
+    except Exception as e:
+        got[key] = e
+
+
+def wait_for(cond):
+    end = time.monotonic() + 5
+    while not cond():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.02)
+
+
+first = threading.Thread(target=ask, args=("first",)); first.start(); wait_for(lambda: len(q3.pending) == 1)
+second = threading.Thread(target=ask, args=("second",)); second.start(); wait_for(lambda: len(q3.pending) == 2)
+lost = q3.claim("pc", 0)
+assert lost["prompt"] == "first"
+again = q3.claim("pc", 1)
+assert again["id"] == lost["id"] and len(q3.pending) == 1, "the lost job comes first"
+assert q3.claim("laptop", 0)["prompt"] == "second", "another agent's asking takes nothing back"
+assert len(q3.pending) == 0 and q3.describe()["running_jobs"] == 2
+assert q3.complete("pc", again["id"], "one", None)
+assert "lost a m job" in str(q3.events.list() if hasattr(q3.events, "list") else vars(q3.events))
+# its answer may still arrive after it was taken back: used, and not run twice
+q3._take_back("laptop")
+late = q3.pending[0].id
+assert q3.complete("laptop", late, "two", None) and not q3.pending
+first.join(10); second.join(10)
+assert got == {"first": "one", "second": "two"}, got
+
+# a claim whose connection broke stops waiting once the agent asks again, so it can't swallow the next job
+stale = []
+old = threading.Thread(target=lambda: stale.append(q3.claim("pc", 20))); old.start()
+wait_for(lambda: q3.polls["pc"] == 3)
+fresh = []
+new = threading.Thread(target=lambda: fresh.append(q3.claim("pc", 20))); new.start()
+old.join(5)
+assert stale == [None], "the older claim ends at once, empty"
+third = threading.Thread(target=ask, args=("third",)); third.start(); new.join(5)
+assert fresh[0]["prompt"] == "third"
+
+# lost every time (the PC crashes on it?): it fails instead of going round for ever
+assert q3.claim("pc", 0)["id"] == fresh[0]["id"] and q3.claim("pc", 0)["id"] == fresh[0]["id"]
+assert q3.claim("pc", 0) is None
+third.join(10)
+assert isinstance(got["third"], o.OllamaError) and "lost 3 times" in str(got["third"]), got["third"]
 print("broker queue ok")
 
 # ---------------------------------------------------------------- the admin and broker routes

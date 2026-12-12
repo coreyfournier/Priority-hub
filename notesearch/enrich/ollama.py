@@ -28,6 +28,7 @@ log = logging.getLogger("notesearch.enricher")
 HEALTH_RECHECK = 30     # seconds before an endpoint's health is checked again
 AGENT_STALE = 60        # an agent that has not checked in for this long counts as gone
 AGENT_JOB_TIMEOUT = 900
+AGENT_JOB_TRIES = 3     # a job its agent lost this many times (the PC crashes on it?) fails instead of going round again
 
 
 class OllamaError(Exception):
@@ -177,6 +178,7 @@ class Job:
     claimed_at: float | None = None
     response: str | None = None
     error: str | None = None
+    lost: int = 0                 # times its agent asked for new work without having answered it
     done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -192,6 +194,7 @@ class AgentQueue:
         self.pending: deque[Job] = deque()
         self.jobs: dict[str, Job] = {}
         self.agents: dict[str, float] = {}  # agent name -> last check-in (monotonic)
+        self.polls: dict[str, int] = {}  # agent name -> its newest claim; older ones still waiting get nothing
         self.completed = 0
         self.cancelled = 0
         self.paused = False  # agents get no jobs; the enricher's agent endpoint counts as unavailable
@@ -246,15 +249,35 @@ class AgentQueue:
         deadline = time.monotonic() + wait
         with self.cond:
             self._checked_in(agent, info)
+            poll = self.polls[agent] = self.polls.get(agent, 0) + 1
+            self._take_back(agent)
+            self.cond.notify_all()  # an older claim of this agent (its connection broke) stops waiting
             while not self.pending or self.paused:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
                 self.cond.wait(remaining)
+                if self.polls[agent] != poll:
+                    return None  # nobody is listening to this one any more: a job given here would be lost
                 self.agents[agent] = time.monotonic()
             job = self.pending.popleft()
             job.claimed_by, job.claimed_at = agent, time.monotonic()
             return {"id": job.id, **job.payload}
+
+    def _take_back(self, agent: str) -> None:
+        """Under self.cond. An agent runs one job at a time and reports it before asking for the next, so a job it
+        still has when it asks was lost on the way (the connection broke, the agent restarted): back to the front of
+        the queue, instead of holding everything up until it times out."""
+        for job in [j for j in self.jobs.values() if j.claimed_by == agent and not j.done.is_set()]:
+            job.lost += 1
+            if job.lost >= AGENT_JOB_TRIES:
+                job.error = f"lost {job.lost} times without an answer"
+                self._event(f"gave up on a {job.payload.get('model')} job agent {agent} lost {job.lost} times")
+                job.done.set()
+                continue
+            job.claimed_by = job.claimed_at = None
+            self.pending.appendleft(job)
+            self._event(f"agent {agent} lost a {job.payload.get('model')} job; it is queued again")
 
     def complete(self, agent: str, job_id: str, response: str | None, error: str | None) -> bool:
         with self.cond:
@@ -262,6 +285,8 @@ class AgentQueue:
             job = self.jobs.get(job_id)
             if not job or job.done.is_set():  # unknown, or cancelled while it ran
                 return False
+            if job in self.pending:  # taken back, but the answer made it after all
+                self.pending.remove(job)
             job.response, job.error = response, error
             self.completed += 1
             self._count(agent, job)
