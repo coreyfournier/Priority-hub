@@ -32,6 +32,7 @@ from types import SimpleNamespace
 
 from .. import config, users
 from ..repos import sources_snapshot
+from ..sources import IMAGE_EXTS, note_file_id
 from ..users import OWNER, scoped_id
 from .documents import Documents
 from .documents import for_snapshot as documents_for_snapshot
@@ -88,6 +89,42 @@ class Publisher:
         self.code_published = None
         self.code_changed_at = 0.0
         self.wake = threading.Event()
+        self._hashes: dict[str, tuple] = {}  # a note's file -> ((mtime_ns, size), md5)
+
+    def _note_files(self, store, note_id: str) -> dict[str, dict]:
+        """A note's files for the indexer: id -> name, type, ext, md5, size. Each is copied once to files/<md5> next to
+        the snapshots, where the indexer reads pictures (for OCR and descriptions), PDFs and transcripts."""
+        out = {}
+        for p in store.files_of(note_id):
+            try:
+                st = p.stat()
+                sig, hit = (st.st_mtime_ns, st.st_size), self._hashes.get(str(p))
+                md5 = hit[1] if hit and hit[0] == sig else hashlib.md5(p.read_bytes(), usedforsecurity=False).hexdigest()
+                self._hashes[str(p)] = (sig, md5)
+                target = self.out / "files" / md5
+                if not target.exists():
+                    target.parent.mkdir(exist_ok=True)
+                    os.chmod(target.parent, 0o755)
+                    tmp = target.with_name(f".{md5}")
+                    shutil.copyfile(p, tmp)
+                    os.chmod(tmp, 0o644)
+                    tmp.replace(target)
+            except OSError:
+                log.warning("could not publish a file of note %s", note_id)
+                continue
+            ext = p.suffix.lower().lstrip(".")
+            out[note_file_id(p.name)] = {"name": p.name, "type": "image" if ext in IMAGE_EXTS else "binary", "ext": ext,
+                                         "md5": md5, "size": st.st_size}
+        return out
+
+    def _prune_files(self, used: set[str]) -> None:
+        """Files no note has any more go after a day (the indexer may still be reading the snapshot before)."""
+        for p in (self.out / "files").glob("*"):
+            try:
+                if p.name not in used and time.time() - p.stat().st_mtime > 86400:
+                    p.unlink()
+            except OSError:
+                pass
 
     def notes_changed(self):
         self.notes_version += 1
@@ -175,7 +212,7 @@ class Publisher:
         tmp = snaps / f".{snap_id}"
         tmp.mkdir()
         snap = sources_snapshot.SqliteSnapshotWriter(tmp / "sources.db")
-        repo_cache = {}
+        repo_cache, files_used = {}, set()
         for u in self.db.users():
             user = u["id"]
             settings = self.db.settings(user)
@@ -197,11 +234,14 @@ class Publisher:
             store = self._notes_of(user)
             if settings["index_notes"] and store:
                 for n in store.for_snapshot():
-                    sig = f"{n['modified']:.3f}"
+                    files = self._note_files(store, n["id"])
+                    files_used |= {f["md5"] for f in files.values()}
+                    tags, files = json.dumps(n["tags"] or []), json.dumps(files, sort_keys=True)
+                    sig = f"{n['modified']:.3f}|{hashlib.sha1((tags + files).encode()).hexdigest()[:10]}"
                     snap.add_doc(
                                  (scoped_id(user, f"hub:{n['id']}"), user, "notes", "notes", "note", n["title"],
                                   n["body"], "markdown", "", n["notebook"], json.dumps([]), float(n["created"] or 0),
-                                  float(n["modified"] or 0), sig))
+                                  float(n["modified"] or 0), sig, "", tags, files))
             for d in documents_for_snapshot(self.db, user):
                 # the signature carries what the text is made of (DOCUMENT_TEXT), so the indexer reads every document
                 # again when that changes, not only ones updated since
@@ -228,6 +268,7 @@ class Publisher:
         os.chmod(new, 0o644)
         new.replace(current)
         self._prune(snaps, snap_id)
+        self._prune_files(files_used)
         return snap_id
 
     @staticmethod

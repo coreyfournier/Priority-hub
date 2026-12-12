@@ -693,7 +693,11 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
   ordinary documents and sections:
   - **Transcripts** are split into parts of about 3,000 characters, with time stamps, and each speaker counts as a
     person in that part.
-  - **New notes** are split by Markdown headings, and their checkboxes count as to-dos.
+  - **New notes** (the Notes tab) are indexed as Note Station's are: a section per heading, where a short, mostly bold
+    line counts as one; people from tags, 1:1 headings and names; the date in the title; checkboxes as to-dos. Their
+    tags and files travel in the snapshot (`tags`, `attachments`), and each file is copied once to
+    `hub-published/files/<md5>`: pictures go on to the enricher (OCR, descriptions) and attached PDFs and transcripts
+    become documents of their own. `NOTE_VERSION` in `sources.py` reads every note again when the conversion changes.
   - **PDFs** from a folder connector arrive as `document` items in Markdown, one `## Page N` heading per page, so each
     page is a section.
   - **Everything else** is split by length.

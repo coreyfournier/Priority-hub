@@ -278,6 +278,7 @@ class NoteStore:
             n += 1
             target = folder / f"{stem}-{n}{suffix}"
         target.write_bytes(data)
+        self.on_change()  # its text and pictures are searched
         return target.name
 
     def file_path(self, note_id: str, name: str) -> Path:
@@ -287,6 +288,10 @@ class NoteStore:
         if not _FILE.fullmatch(name) or not path.is_file():
             raise NoteError("no such file", 404)
         return path
+
+    def files_of(self, note_id: str) -> list[Path]:
+        folder = self.root / "files" / note_id
+        return sorted(p for p in folder.glob("*") if p.is_file()) if folder.exists() else []
 
     def for_snapshot(self) -> list[dict]:
         return [self._read(p.stem) for p in self.root.glob("n_*.md")]

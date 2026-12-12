@@ -10,6 +10,7 @@ import re
 import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import config, linker, sensitivity, sources, textproc
 from .repos import enrich_snapshot
@@ -185,22 +186,39 @@ class Indexer:
         known = self.notes.hub_signatures()
         touched, removed = set(), set(known) - set(docs)
         for doc_id in removed:
+            touched |= self.notes.attached_ids(doc_id)  # a note's PDFs and transcripts leave search with it
             self.notes.delete_item(doc_id)
         for doc_id, row in docs.items():
             # an HTML item's text depends on the converter too: a new conversion indexes it again
             sig = row["signature"] + (f"|html{textproc.HTML_TEXT_VERSION}" if row["format"] == "html" else "")
             if "thread" in row.keys() and row["thread"]:
                 sig += "|thread"  # chats published before threads existed are read again once, to get theirs
+            note = sources.is_note(row)
+            if note:
+                sig += f"|note{sources.NOTE_VERSION}"
             if known.get(doc_id) == sig:
                 continue
             user = row["user_id"] if "user_id" in row.keys() else OWNER
             doc, rows = sources.document(row, self.cfg.tz, self._names(user))
+            if note:
+                touched |= self.notes.attached_ids(doc_id)  # re-created below from its current files
+                self.notes.delete_document(doc_id)
             self.notes.put_document(doc, rows)
+            if note:
+                it = SimpleNamespace(id=doc_id, attachments=doc["attachments"], mtime=row["modified"])
+                self._put_attached_transcripts(it, row["container"], doc["meeting_date"], user, "notes")
+                self._put_attached_pdfs(it, row["container"], doc["meeting_date"], user, "notes")
+                touched |= self.notes.attached_ids(doc_id)
             self.notes.set_item(doc_id, "hub", sig, "indexed")
             touched.add(doc_id)
         if touched or removed:
             log.info("hub snapshot %s: %d documents added or changed, %d removed", hub_id, len(touched), len(removed))
         return touched, removed
+
+    def _attachment_file(self, doc_id: str, name: str) -> Path:
+        """Where a note's attached file is: published by the hub (Notes tab), or in Note Station's folder."""
+        published = self.hub_dir / "files" / name
+        return published if name and published.exists() else self.files.attachment_file(doc_id, name)
 
     def _put(self, it: Item, notebooks: dict[str, str]) -> None:
         user = self.cfg.note_station_user(it.id)
@@ -243,7 +261,7 @@ class Indexer:
 
     TRANSCRIPT_SUFFIXES = (".txt", ".vtt", ".srt", ".docx", ".md")
 
-    def _put_attached_transcripts(self, it: Item, notebook: str, mdate: str, user: int) -> None:
+    def _put_attached_transcripts(self, it, notebook: str, mdate: str, user: int, source: str = "notestation") -> None:
         """Transcript files attached to a note (.txt/.vtt/.srt/.docx in a timed-cue or "Speaker: text" format) become
         transcript documents of their own: searchable, with speakers, next steps, and linked to the note."""
         from datetime import datetime as _dt
@@ -253,7 +271,7 @@ class Indexer:
             name = att.get("name") or ""
             if att.get("type") == "image" or not name.lower().endswith(self.TRANSCRIPT_SUFFIXES):
                 continue
-            path = self.files.attachment_file(it.id, att.get("md5") or "")
+            path = self._attachment_file(it.id, att.get("md5") or "")
             try:
                 if not path.exists() or path.stat().st_size > 5_000_000:
                     continue
@@ -267,17 +285,18 @@ class Indexer:
             if not sources.looks_like_transcript(text):
                 continue
             noon = _dt.fromisoformat(mdate).replace(hour=12, tzinfo=self.cfg.tz).timestamp()
-            row = {"doc_id": f"{it.id}{notes_repo.ATTACHED}{att_id}", "user_id": user, "source": "notestation",
+            row = {"doc_id": f"{it.id}{notes_repo.ATTACHED}{att_id}", "user_id": user, "source": source,
                    "kind": "transcript",
                    "title": re.sub(r"\.[A-Za-z0-9]+$", "", name).strip(), "body": text, "format": "vtt", "url": "",
-                   "container": notebook or "Note Station", "people": "[]", "occurred": noon, "modified": it.mtime}
+                   "container": notebook or ("Notes" if source == "notes" else "Note Station"), "people": "[]",
+                   "occurred": noon, "modified": it.mtime}
             tdoc, trows = sources.document(row, self.cfg.tz, self._names(user))
             tdoc["meeting_date"] = mdate
             for r in trows:
                 r["meeting_date"] = mdate
             self.notes.put_document(tdoc, trows)
 
-    def _put_attached_pdfs(self, it: Item, notebook: str, mdate: str, user: int) -> None:
+    def _put_attached_pdfs(self, it, notebook: str, mdate: str, user: int, source: str = "notestation") -> None:
         """PDFs attached to a note become documents of their own: their text, one section per page, so a search finds
         what is inside them. No OCR: a scanned PDF has no text and is left out. Re-read whenever the note changes."""
         from datetime import datetime as _dt
@@ -287,7 +306,7 @@ class Indexer:
             name = att.get("name") or ""
             if att.get("type") == "image" or not name.lower().endswith(".pdf"):
                 continue
-            path = self.files.attachment_file(it.id, att.get("md5") or "")
+            path = self._attachment_file(it.id, att.get("md5") or "")
             try:
                 if not path.exists():
                     continue
@@ -298,10 +317,10 @@ class Indexer:
             if not body:
                 continue  # a scan: no text to search
             noon = _dt.fromisoformat(mdate).replace(hour=12, tzinfo=self.cfg.tz).timestamp()
-            row = {"doc_id": f"{it.id}{notes_repo.ATTACHED}{att_id}", "user_id": user, "source": "notestation",
+            row = {"doc_id": f"{it.id}{notes_repo.ATTACHED}{att_id}", "user_id": user, "source": source,
                    "kind": "document", "title": re.sub(r"\.pdf$", "", name, flags=re.I).strip() or name,
-                   "body": body, "format": "markdown", "url": "", "container": notebook or "Note Station",
-                   "people": "[]", "occurred": noon, "modified": it.mtime}
+                   "body": body, "format": "markdown", "url": "",
+                   "container": notebook or ("Notes" if source == "notes" else "Note Station"), "people": "[]", "occurred": noon, "modified": it.mtime}
             pdoc, prows = sources.document(row, self.cfg.tz, self._names(user))
             pdoc["meeting_date"] = mdate
             for r in prows:
@@ -506,7 +525,7 @@ class Indexer:
                 for name in (att.get("md5"), att.get("thumb")):
                     if not name or (self.blobs / name).exists():
                         continue
-                    src = self.files.attachment_file(doc_id, name)
+                    src = self._attachment_file(doc_id, name)
                     if not src.exists():
                         continue
                     tmp = self.blobs / f".tmp-{name}"

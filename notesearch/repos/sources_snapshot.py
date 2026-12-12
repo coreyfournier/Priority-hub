@@ -24,18 +24,20 @@ CREATE TABLE docs (
     occurred  REAL NOT NULL,
     modified  REAL NOT NULL,
     signature TEXT NOT NULL,
-    thread    TEXT NOT NULL DEFAULT ''  -- the conversation it is a day of (a Teams chat or channel), for search
+    thread    TEXT NOT NULL DEFAULT '',  -- the conversation it is a day of (a Teams chat or channel), for search
+    tags      TEXT NOT NULL DEFAULT '',  -- a note's tags (JSON list)
+    attachments TEXT NOT NULL DEFAULT ''  -- a note's files (JSON: id -> name, type, ext, md5, size); see files/<md5>
 );
 CREATE TABLE link_overrides (user_id INTEGER, transcript_id TEXT, section_id TEXT, action TEXT);
 CREATE TABLE sensitivity_marks (user_id INTEGER, doc_id TEXT, mark TEXT);
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- what the indexer should do (e.g. note_station)
 """
 DOC_COLUMNS = ("doc_id", "user_id", "source", "source_type", "kind", "title", "body", "format", "url", "container",
-               "people", "occurred", "modified", "signature", "thread")
+               "people", "occurred", "modified", "signature", "thread", "tags", "attachments")
 
 
 class SnapshotWriter(Protocol):
-    def add_doc(self, values) -> None: ...  # in DOC_COLUMNS order (thread may be left off)
+    def add_doc(self, values) -> None: ...  # in DOC_COLUMNS order (the last ones, from thread on, may be left off)
     def add_link_overrides(self, rows) -> None: ...  # (user_id, transcript_id, section_id, action)
     def add_marks(self, rows) -> None: ...  # (user_id, doc_id, mark)
     def add_settings(self, values: dict) -> None: ...  # key -> text
