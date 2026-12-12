@@ -1046,9 +1046,26 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         days = None if q.get("days") == "all" else int(q.get("days") or 30) if (q.get("days") or "30").isdigit() else 30
         return JSONResponse(await run_in_threadpool(S(request).priorities.next_steps, days, q.get("mine") == "1"))
 
+    def focus_writer(request):
+        """Focus changes from Claude (X-Written-By, from the MCP server) need the person's "mcp_focus_actions"
+        setting and count toward the same hourly limit as note changes. An error response, or None when allowed."""
+        if not request.headers.get("x-written-by"):
+            return None
+        if not db.settings(U(request))["mcp_focus_actions"]:
+            return err("Changing Focus items from Claude is turned off. Turn it on in Settings › Sources "
+                       "(\"Let Claude change Focus items\").", 403)
+        now = time.time()
+        recent = [t for t in claude_writes.get(U(request), []) if now - t < 3600]
+        if len(recent) >= MCP_WRITES_PER_HOUR:
+            return err(f"Claude has made {MCP_WRITES_PER_HOUR} changes in the last hour; try again later.", 429)
+        claude_writes[U(request)] = recent + [now]
+        return None
+
     async def prio_state(request):
         if S(request).priorities is None:
             return err("Focus is not configured", 503)
+        if (refused := focus_writer(request)) is not None:
+            return refused
         try:
             b = await body_json(request)
             changes = b.get("changes") or {}
@@ -1057,6 +1074,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             await run_in_threadpool(S(request).priorities.set_state, str(b.get("key") or ""), changes, str(b.get("title") or ""))
         except ValueError as e:
             return err(str(e))
+        if request.headers.get("x-written-by"):
+            logged(request, "focus.state", str(b.get("key") or ""), json.dumps(changes)[:300])
         return JSONResponse({"ok": True})
 
     async def prio_notes(request):
@@ -1072,12 +1091,16 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     async def prio_note_add(request):
         if S(request).priorities is None:
             return err("Focus is not configured", 503)
+        if (refused := focus_writer(request)) is not None:
+            return refused
         try:
             b = await body_json(request)
             note = await run_in_threadpool(S(request).priorities.add_note, str(b.get("key") or ""), str(b.get("text") or ""),
                                            str(b.get("title") or ""))
         except ValueError as e:
             return err(str(e))
+        if request.headers.get("x-written-by"):
+            logged(request, "focus.note", note["key"], note["text"][:200])
         return JSONResponse(note)
 
     async def prio_note_delete(request):

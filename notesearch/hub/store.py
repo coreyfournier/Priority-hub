@@ -66,6 +66,7 @@ CONNECTOR_TYPES = {
 HUB_DEFAULTS = {
     "index_notes": False,      # the new note store is not searched until this is turned on
     "mcp_write_notes": False,  # Claude may create notes and add to them through the MCP tools (never delete)
+    "mcp_focus_actions": False,  # Claude may mark Focus items done, snooze, pin or prioritize them, and add notes to them
     "index_connectors": {},    # connector name -> bool (default True: ingested items are searched)
     # PR reviews: which AI endpoint and models (the enricher's spend limits apply)
     "review_endpoint": "cloud",

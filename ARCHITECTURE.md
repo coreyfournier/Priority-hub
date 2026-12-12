@@ -432,6 +432,20 @@ MCP tools:
     (an edit from a stale copy fails), and/or the note's metadata.
   - `add_attachment(note_id, file_name, content, encoding, add_link, heading)`: text or base64, up to 10 MB.
   - `get_note` reads a Notes tab note live from the hub, so an edit starts from its current text.
+- The hub's other pages, read through its API on the person's behalf (ADMIN_TOKEN + X-User-Id, like the note tools):
+  - `my_metrics(period, day)`: time by day or week (`/metrics/{day|week}/{day}`): meetings, chats, PRs, outside
+    working hours, during meetings, the longest free stretch, and the day's blocks.
+  - `day_summary(day)`: the Today page (`/day/{day}`) as text, with the latest chat summary (`/day/{day}/digests`).
+  - `pr_reviews(show)`: PRs waiting on your review (`/reviews/requests`), your open PRs and what they need
+    (`/reviews/mine`), or reviews run here (`/reviews`); `get_review(review_id)` gives one review's findings.
+  - `focus_item(key)`: why a Focus item ranks where it does, the chat or email behind it
+    (`/priorities/context`) and your action notes; `whats_next` shows each item's key.
+  - `list_documents`/`read_document` (documents Ask wrote) and `ask_history`/`read_ask` (earlier Ask answers).
+- Changing Focus: `update_focus_item(key, action, until, priority)` (done, reopen, duplicate, snooze to a day at
+  08:00, wake, pin, unpin, priority P1-P4 or auto) and `add_focus_note(key, text)`. Off until the person turns on
+  "Let Claude change Focus items" (`mcp_focus_actions`); the hub checks it on `X-Written-By: claude` requests to
+  `POST /priorities/state` and `POST /priorities/notes`, counts them in the same 60-an-hour limit as note changes
+  and writes them to the change log (`focus.state`, `focus.note`). The token needs the Edit permission.
 
 REST API (`GET`, JSON; `GET /api/v1` lists the endpoints):
 

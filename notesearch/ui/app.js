@@ -2678,7 +2678,7 @@ async function sourcesCard() {
     try { await send("PATCH", `${HUB}/admin/settings`, { [key]: e.target.checked }); flash(note, "Saved"); }
     catch (err) { flash(note, err.message, false); e.target.checked = !e.target.checked; }
   } });
-  const toggleNotes = toggle("index_notes"), toggleWrite = toggle("mcp_write_notes");
+  const toggleNotes = toggle("index_notes"), toggleWrite = toggle("mcp_write_notes"), toggleFocus = toggle("mcp_focus_actions");
   const editor = h("div");
   let repos = [];
   try { repos = (await api(`${HUB}/admin/repos`)).repos; } catch { /* shown per connector as none */ }
@@ -2694,6 +2694,8 @@ async function sourcesCard() {
     h("div", { class: "row" }, h("label", { class: "inline" }, toggleNotes, " Search the new notes (beta Notes tab)"), note),
     h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: create notes, add to them, change exact passages and attach files. Never delete; every change is in the note's history, marked \"by Claude\"; at most 60 changes an hour." },
       toggleWrite, " Let Claude write notes (Notes tab only; never deletes)")),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: mark Focus items done, snooze, pin or set their priority, and add notes about what you did. Each change is in the change log; at most 60 changes an hour, shared with note changes." },
+      toggleFocus, " Let Claude change Focus items (done, snooze, pin, priority, notes)")),
     h("h3", { class: "sub-h" }, "Collectors"), ...collectors,
     collectorSetup(hub),
     h("h3", { class: "sub-h" }, "Connectors"),

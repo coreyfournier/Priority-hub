@@ -219,7 +219,7 @@ class SqliteHub:
                 raise ValueError(f"unknown setting {key}")
             if key in SYSTEM_SETTINGS and not admin:
                 raise ValueError(f"{key} is shared by everyone; only an admin can change it")
-            if key in ("index_notes", "mcp_write_notes") and not isinstance(value, bool):
+            if key in ("index_notes", "mcp_write_notes", "mcp_focus_actions") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
             if key == "ask_max_steps" and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 20):
                 raise ValueError("ask_max_steps must be 1-20")

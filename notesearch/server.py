@@ -45,6 +45,12 @@ server = MCPServer(
         "read the note with get_note first) or the title, notebook or tags; add_attachment attaches a file. Nothing "
         "can be deleted, and every change is kept in the note's history. Prefer a new note, or appending, over "
         "changing existing text, and change only what the user asked for. "
+        "Priority Hub: whats_next is the user's ranked Focus list (each item has a key); focus_item explains one "
+        "item and shows the chat or email behind it; update_focus_item (done, snooze, pin, priority) and "
+        "add_focus_note change it, only when the user asked and has allowed it. my_metrics is the user's time by day "
+        "or week; day_summary is a whole day (meetings, chats, emails, PRs, what got done). pr_reviews lists PRs "
+        "waiting on the user's review, their own open PRs, or AI reviews run in Priority Hub (get_review reads one). "
+        "list_documents/read_document are documents Ask wrote; ask_history/read_ask are earlier Ask answers. "
         "Code: list_repos shows the user's repositories with their aliases, project, version (v1/v2), status and "
         "descriptions (names have changed over time and some projects exist in both GitHub and Azure DevOps); "
         "search_code finds files containing exact identifiers or text; read_code_file reads a file."
@@ -360,18 +366,7 @@ def whats_next(limit: int = 15, ctx: Context = None) -> str:
     Args:
         limit: How many items to return (1-50).
     """
-    import httpx
-
-    url, token = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
-    if not url or not token:
-        raise ToolError("Focus is not configured on this server.")
-    try:
-        r = httpx.get(f"{url.rstrip('/')}/priorities", headers=users.headers(_user(ctx), token), timeout=60,
-                      trust_env=False)
-        r.raise_for_status()
-    except httpx.HTTPError as e:
-        raise ToolError(f"Focus is not reachable: {e}")
-    items = r.json()["items"][:max(1, min(int(limit), 50))]
+    items = _hub("GET", "/priorities", _user(ctx))["items"][:max(1, min(int(limit), 50))]
     if not items:
         return "Nothing is waiting on the user right now."
     lines = []
@@ -379,7 +374,8 @@ def whats_next(limit: int = 15, ctx: Context = None) -> str:
         when = f" | due {i['due']}" if i.get("due") else f" | {i['date']}"
         lines.append(f"- [{i['band']}{' pinned' if i['pinned'] else ''}] {i['title'][:200]} ({i['kind']}: {i['detail']})"
                      f"{when}" + (f"\n  why: {'; '.join(i['reasons'])}" if i["reasons"] else "")
-                     + (f"\n  note_id: {i['note_id']}" if i.get("note_id") else (f"\n  {i['url']}" if i.get("url") else "")))
+                     + f"\n  key: {i['key']}"
+                     + (f" | note_id: {i['note_id']}" if i.get("note_id") else (f" | {i['url']}" if i.get("url") else "")))
     return "\n".join(lines)
 
 
@@ -487,20 +483,20 @@ def _may_write(ctx: Context | None) -> dict | None:
     """The token, when it may change notes; a ToolError when it may not."""
     t = _token(ctx)
     if t is not None and "write" not in t.get("permissions", []):
-        raise ToolError(f"The token '{t.get('name', '')}' may only read. To let it change notes, give it the Edit "
+        raise ToolError(f"The token '{t.get('name', '')}' may only read. To let it change notes or Focus items, give it the Edit "
                         "permission in Settings > Tokens (or make a new token with it).")
     return t
 
 
 def _hub(method: str, path: str, user: int, write: bool = False, token: dict | None = None, **kw) -> dict:
-    """A call to the hub's notes API on behalf of the user; a write says it comes from Claude (the hub checks the
+    """A call to the hub's API on behalf of the user; a write says it comes from Claude (the hub checks the
     user's setting, limits the rate and marks the change in the note's history) and which token it came with, so
     the change can be traced to it."""
     import httpx
 
     url, admin = os.environ.get("HUB_URL", ""), os.environ.get("ADMIN_TOKEN", "")
     if not url or not admin:
-        raise ToolError("Notes are not configured on this server.")
+        raise ToolError("Priority Hub is not configured on this server (HUB_URL and ADMIN_TOKEN).")
     headers = {**users.headers(user, admin), **({"X-Written-By": "claude"} if write else {}), "X-Via": "mcp",
                **({"X-Token-Id": token["token_id"]} if token and token.get("token_id") else {})}
     try:
@@ -641,6 +637,449 @@ def add_attachment(note_id: str, file_name: str, content: str, encoding: str = "
     link = f"{'!' if image else ''}[{name}](files/{quote(name)})"
     n = _hub("POST", f"/notes/{nid}/append", user, write=True, token=_may_write(ctx), json={"text": link, "heading": heading or ""})
     return _done(f"Attached {name} to", n)
+
+
+# ---------------------------------------------------------------- the hub's other pages: time, the day, reviews, Focus,
+# documents and Ask (read through the hub's API on behalf of the user; Focus changes need a setting)
+
+def _today() -> str:
+    from datetime import datetime
+    return datetime.now(cfg.tz).date().isoformat()
+
+
+def _day_arg(day: str | None) -> str:
+    day = (day or "").strip() or _today()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        raise ToolError("day must be YYYY-MM-DD")
+    return day
+
+
+def _hm(minutes) -> str:
+    m = int(round(minutes or 0))
+    return f"{m // 60}h {m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def _when(ts) -> str:
+    from datetime import datetime
+    try:
+        return datetime.fromtimestamp(float(ts), cfg.tz).strftime("%Y-%m-%d %H:%M") if ts else ""
+    except (TypeError, ValueError, OSError):
+        return str(ts or "")
+
+
+def _cut(text, n: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[:n] + " …"
+
+
+@server.tool()
+def my_metrics(period: str = "day", day: str | None = None, ctx: Context = None) -> str:
+    """The user's time: how much went to meetings, chats and pull requests on a day or in a week, outside working
+    hours, during meetings, and the longest free stretch. Meeting time comes from the calendar; chat and PR time is
+    estimated from activity.
+
+    Args:
+        period: "day" or "week" (the week containing day).
+        day: The date (YYYY-MM-DD); default today.
+    """
+    if period not in ("day", "week"):
+        raise ToolError('period must be "day" or "week"')
+    d, user = _day_arg(day), _user(ctx)
+    r = _hub("GET", f"/metrics/{period}/{d}", user)
+    if period == "day":
+        return "\n".join(_metrics_day(r, full=True))
+    lines = [f"Week {r['start']} to {r['end']}:"]
+    m = r["minutes"]
+    lines.append(f"Total {_hm(m.get('total'))}: meetings {_hm(m.get('meetings'))}, chats {_hm(m.get('chats'))}, "
+                 f"PRs {_hm(m.get('prs'))} | outside working hours {_hm(m.get('outside_hours'))} | "
+                 f"chats/PRs during meetings {_hm(m.get('during_meetings'))}")
+    c = r.get("counts") or {}
+    if c:
+        lines.append(_metrics_counts(c))
+    lines.append("By day:")
+    for x in r["days"]:
+        if x.get("future"):
+            continue
+        xm = x["minutes"]
+        lines.append(f"- {x['day']}{'' if x.get('workday') else ' (not a workday)'}: {_hm(xm.get('total'))} "
+                     f"(meetings {_hm(xm.get('meetings'))}, chats {_hm(xm.get('chats'))}, PRs {_hm(xm.get('prs'))})"
+                     + (f", longest free {_hm(xm['longest_free'])}" if xm.get("longest_free") is not None else ""))
+    if r.get("top"):
+        lines.append("Where the time went most:")
+        lines += [f"- {t['kind']}: {t['title']} ({_hm(t['minutes'])})" for t in r["top"]]
+    return "\n".join(lines)
+
+
+def _metrics_counts(c: dict) -> str:
+    names = [("meetings", "meetings"), ("conversations_yours", "chats you took part in"), ("replies", "your replies"),
+             ("prs_reviewed", "PRs reviewed"), ("pr_comments", "PR comments"), ("prs_opened", "PRs opened"),
+             ("pushes", "pushes"), ("prs_merged", "PRs merged")]
+    return "Counts: " + ", ".join(f"{c[k]} {label}" for k, label in names if c.get(k))
+
+
+def _metrics_day(r: dict, full: bool) -> list[str]:
+    m, work = r["minutes"], r.get("work") or {}
+    lines = [f"Time on {r['day']}" + (f" (working hours {work.get('start')}-{work.get('end')})" if r.get("workday")
+                                      else " (not a workday)") + ":",
+             f"Total {_hm(m.get('total'))}: meetings {_hm(m.get('meetings'))}, chats {_hm(m.get('chats'))}, "
+             f"PRs {_hm(m.get('prs'))} | outside working hours {_hm(m.get('outside_hours'))} | chats/PRs during "
+             f"meetings {_hm(m.get('during_meetings'))}"
+             + (f" | longest free stretch {_hm(m['longest_free'])}" if m.get("longest_free") is not None else "")]
+    if r.get("counts"):
+        lines.append(_metrics_counts(r["counts"]))
+    if full and r.get("blocks"):
+        lines.append("Blocks:")
+        lines += [f"- {b['start']}-{b['end']} {b['kind']}: {b['title']} ({_hm(b['minutes'])}"
+                  f"{', estimated' if b.get('basis') == 'estimated' else ''})" for b in r["blocks"]]
+    return lines
+
+
+@server.tool()
+def day_summary(day: str | None = None, ctx: Context = None) -> str:
+    """One day as the user's Today page shows it: meetings with their notes, recordings and next steps, chats,
+    emails, PRs and work items, Focus items done and notes written that day, plus the latest summary of the day's
+    chats. More than notes_on_date, which lists only notes.
+
+    Args:
+        day: The date (YYYY-MM-DD); default today.
+    """
+    d, user = _day_arg(day), _user(ctx)
+    r = _hub("GET", f"/day/{d}", user)
+    c = r.get("counts") or {}
+    lines = [f"# {r.get('weekday', '')} {r['day']}",
+             f"{c.get('events', 0)} meeting(s), {c.get('recordings', 0)} recording(s), {c.get('chats', 0)} chat(s), "
+             f"{c.get('emails', 0)} email(s)"]
+    if (r.get("day_notes") or "").strip():
+        lines += ["", "Day notes:", r["day_notes"].strip()[:3000]]
+    lines += ["", "Timeline:"]
+    for e in r.get("timeline", [])[:200]:
+        t = e.get("time") or "--:--"
+        if e["type"] in ("event", "recording"):  # a recording with no calendar meeting is shown like one
+            people = e.get("people") or []
+            lines.append(f"- {t} {'meeting' if e['type'] == 'event' else 'recorded meeting'}: {e['title']}"
+                         + (f" ({e['response']})" if e.get("response") else "")
+                         + (f" | {', '.join(people[:6])}{' …' if len(people) > 6 else ''}" if people else ""))
+            if (e.get("notes") or "").strip():
+                lines.append(f"    notes: {_cut(e['notes'], 600)}")
+            for rec in e.get("recordings") or []:
+                lines.append(f"    recording: {rec.get('title', '')}")
+                for s in rec.get("next_steps") or []:
+                    lines.append(f"      next step: {s['text']}" + (f" (owner {s['owner']})" if s.get("owner") else "")
+                                 + (f" due {s['due']}" if s.get("due") else ""))
+            for x in e.get("linked") or []:
+                lines.append(f"    linked {x.get('type', '')}: {x.get('title', '')}")
+        else:
+            lines.append(f"- {t} {e['type'].replace('_', ' ')}: {e.get('title', '')}"
+                         + (f" | {_cut(e['detail'], 200)}" if e.get("detail") else ""))
+    if r.get("written"):
+        lines += ["", "Notes written that day:"]
+        lines += [f"- {n['title']}{' (' + n['detail'] + ')' if n.get('detail') else ''} | note_id: {n['note_id']}"
+                  for n in r["written"]]
+    try:
+        digests = _hub("GET", f"/day/{d}/digests", user).get("digests") or []
+    except ToolError:
+        digests = []
+    done = next((g for g in digests if g.get("status") == "done"), None)
+    if done:
+        res = done.get("result") or {}
+        if isinstance(res, str):
+            try:
+                res = json.loads(res)
+            except ValueError:
+                res = {}
+        lines += ["", f"Summary of the day's chats (up to {done.get('upto') or 'the end of the day'}):"]
+        if res.get("headline"):
+            lines.append(str(res["headline"]))
+        for topic in (res.get("topics") or [])[:12]:
+            if not isinstance(topic, dict):
+                lines.append(f"- {_cut(topic, 400)}")
+                continue
+            head, body = topic.get("title") or "", topic.get("summary") or ""
+            lines.append(f"- {head}{' [' + topic['status'] + ']' if topic.get('status') else ''}"
+                         f"{': ' if head and body else ''}{_cut(body, 400)}")
+            for field, label in (("for_me", "for the user"), ("decisions", "decided"), ("open", "open")):
+                for x in (topic.get(field) or [])[:5]:
+                    lines.append(f"    {label}: {_cut(x if isinstance(x, str) else x.get('text', x), 300)}")
+    return "\n".join(lines)
+
+
+@server.tool()
+def pr_reviews(show: str = "waiting", limit: int = 20, ctx: Context = None) -> str:
+    """Pull requests: the ones waiting on the user's review, the user's own open ones and what each needs from them,
+    or the AI reviews the user has run in Priority Hub.
+
+    Args:
+        show: "waiting" (PRs where the user's review is requested, or they were tagged in a chat), "mine" (the
+            user's open PRs: requested changes, new comments, failing checks, conflicts) or "reviews" (reviews run
+            in Priority Hub, with their review_id for get_review).
+        limit: Maximum number to list (1-100).
+    """
+    user, limit = _user(ctx), max(1, min(int(limit), 100))
+    if show == "reviews":
+        rows = _hub("GET", "/reviews", user, params={"limit": limit})["reviews"]
+        if not rows:
+            return "No reviews have been run yet."
+        return "\n".join(f"- {r.get('title') or r['pr_url']} | {r['status']}"
+                         + (f" ({r['step']})" if r["status"] == "running" and r.get("step") else "")
+                         + (f" | error: {_cut(r['error'], 200)}" if r.get("error") else "")
+                         + (f" | PR {r['pr_state']}" if r.get("pr_state") else "")
+                         + (f" | {r['unread']} new on the PR" if r.get("unread") else "")
+                         + f"\n  review_id: {r['id']} | {_when(r.get('created'))} | {r['pr_url']}" for r in rows)
+    if show not in ("waiting", "mine"):
+        raise ToolError('show must be "waiting", "mine" or "reviews"')
+    r = _hub("GET", "/reviews/requests" if show == "waiting" else "/reviews/mine", user)
+    prs, lines = r.get("prs") or [], []
+    for p in prs[:limit]:
+        where = f"{p.get('repo', '')}#{p.get('number', '')}".strip("#")
+        line = f"- {p.get('title', '')} ({where})" if where else f"- {p.get('title', '')}"
+        if show == "waiting":
+            line += (f" by {p['author']}" if p.get("author") else "") + (" [draft]" if p.get("draft") else "")
+            if p.get("tagged"):
+                line += f" | tagged by {p['tagged'].get('by', '')} in {p['tagged'].get('chat', '')}"
+            if p.get("review_id"):
+                line += f" | reviewed in Priority Hub: review_id {p['review_id']}"
+        else:
+            needs = "; ".join(n["text"] for n in p.get("needs") or [])
+            line += f" | needs: {needs}" if needs else " | nothing waiting on the user"
+        lines.append(line + f"\n  {p.get('url', '')}")
+    head = (f"{len(prs)} PR(s) waiting on the user's review:" if show == "waiting"
+            else f"The user's {len(prs)} open PR(s):") if prs else (
+        "No PRs are waiting on the user's review." if show == "waiting" else "The user has no open PRs.")
+    problems = [f"(could not check {p})" for p in r.get("problems") or []]
+    return "\n".join([head] + lines + problems)
+
+
+@server.tool()
+def get_review(review_id: str, ctx: Context = None) -> str:
+    """Read an AI review run in Priority Hub: its summary, risk and findings (severity, file and line, the comment
+    and why). Use the review_id from pr_reviews.
+
+    Args:
+        review_id: The review's id.
+    """
+    r = _hub("GET", f"/reviews/{review_id.strip()}", _user(ctx))
+    lines = [f"# {r.get('title') or r['pr_url']}", f"PR: {r['pr_url']} | status: {r['status']}"
+             + (f" ({r['step']})" if r["status"] == "running" and r.get("step") else "")
+             + (f" | started {_when(r.get('created'))}" if r.get("created") else "")]
+    if r.get("error"):
+        lines.append(f"Error: {r['error']}")
+    res = r.get("result") or {}
+    if res:
+        lines.append(f"Risk: {res.get('risk', '?')}")
+        if res.get("summary"):
+            lines += ["", res["summary"]]
+        findings = res.get("findings") or []
+        lines += ["", f"{len(findings)} finding(s):"]
+        for f in findings:
+            at = f"{f['file']}{':' + str(f['line']) if f.get('line') else ''}" if f.get("file") else "the PR as a whole"
+            lines.append(f"- [{f['severity']}] {f.get('title') or ''} ({at})\n  {f['comment']}"
+                         + (f"\n  why: {_cut(f['rationale'], 500)}" if f.get("rationale") else "")
+                         + (f"\n  already raised by {f['already_raised_by']}" if f.get("already_raised_by") else ""))
+        if res.get("overall_comment"):
+            lines += ["", f"Overall comment: {res['overall_comment']}"]
+    open_threads = [t for t in r.get("threads") or [] if t.get("status") not in ("fixed", "closed", "resolved")]
+    if open_threads:
+        lines.append(f"\n{len(open_threads)} open comment thread(s) on the PR.")
+    return "\n".join(lines)
+
+
+def _focus_items(user: int) -> dict[str, dict]:
+    return {i["key"]: i for i in _hub("GET", "/priorities", user, params={"show": "all"}).get("items", [])}
+
+
+@server.tool()
+def focus_item(key: str, ctx: Context = None) -> str:
+    """The background of one Focus item (the key whats_next shows): why it ranks where it does, the chat or email
+    it came from with its latest messages and any summary, and the notes the user wrote about what they did.
+
+    Args:
+        key: The item's key from whats_next.
+    """
+    user, key = _user(ctx), key.strip()
+    item = _focus_items(user).get(key)
+    if not item:
+        raise ToolError("No Focus item has that key; use whats_next to see the keys.")
+    lines = [f"# {item['title'][:300]}",
+             f"{item['band']}{' pinned' if item.get('pinned') else ''} | {item['status']} | {item['kind']}: {item.get('detail', '')}"
+             + (f" | due {item['due']}" if item.get("due") else f" | {item.get('date', '')}")]
+    if item.get("reasons"):
+        lines.append("Why: " + "; ".join(item["reasons"]))
+    if item.get("people"):
+        lines.append("People: " + ", ".join(item["people"][:10]))
+    if item.get("note_id"):
+        lines.append(f"From a note: note_id {item['note_id']}" + (f", section_id {item['section_id']}" if item.get("section_id") else "")
+                     + " (read it with get_note)")
+    if item.get("url"):
+        lines.append(f"Link: {item['url']}")
+    if key.startswith("item:"):
+        try:
+            c = _hub("GET", "/priorities/context", user, params={"key": key})
+        except ToolError:
+            c = None
+        if c:
+            s = c.get("summary") or {}
+            if s.get("summary"):
+                lines += ["", f"Summary: {s['summary']}" + (f" | asks: {s['ask']}" if s.get("ask") else "")
+                          + (f" | due {s['due']}" if s.get("due") else "")]
+            if c.get("lines"):
+                earlier = f" ({c['earlier']} earlier not shown)" if c.get("earlier") else ""
+                lines += ["", f"Latest messages{earlier}:"]
+                lines += [f"{l.get('time', '')} {l.get('who', '')}{' (the user)' if l.get('mine') else ''}: {_cut(l.get('text'), 500)}"
+                          for l in c["lines"]]
+            elif c.get("text"):
+                lines += ["", c.get("headers", "")[:600], "", c["text"][:4000]]
+    notes = _hub("GET", "/priorities/notes", user, params={"key": key, "limit": 20}).get("notes") or []
+    if notes:
+        lines += ["", "What the user noted doing:"]
+        lines += [f"- {_when(n.get('created'))}: {n['text']}" for n in notes]
+    return "\n".join(lines)
+
+
+SNOOZE_HOUR = 8  # a snoozed item comes back at this hour of the chosen day, as in the Focus page
+
+
+@server.tool()
+def update_focus_item(key: str, action: str, until: str | None = None, priority: str | None = None,
+                      ctx: Context = None) -> str:
+    """Change a Focus item, only when the user asked for it (needs "Let Claude change Focus items" in Settings).
+
+    Args:
+        key: The item's key from whats_next.
+        action: "done", "reopen", "duplicate" (closed: it was the same as another item), "snooze" (needs until),
+            "wake" (end a snooze), "pin", "unpin", or "priority" (needs priority).
+        until: For snooze: the day it comes back (YYYY-MM-DD, in the future).
+        priority: For priority: P1, P2, P3, P4, or "auto" to go back to the automatic ranking.
+    """
+    from datetime import datetime, time as dtime
+
+    user, key = _user(ctx), key.strip()
+    simple = {"done": {"done": True}, "reopen": {"done": False}, "duplicate": {"duplicate": True},
+              "wake": {"snoozed_until": None}, "pin": {"pinned": True}, "unpin": {"pinned": False}}
+    if action in simple:
+        changes = simple[action]
+    elif action == "snooze":
+        try:
+            day = datetime.strptime((until or "").strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise ToolError("snooze needs until, the day it comes back (YYYY-MM-DD)")
+        at = datetime.combine(day, dtime(SNOOZE_HOUR), cfg.tz).timestamp()
+        if day.isoformat() <= _today():
+            raise ToolError("until must be a day after today")
+        changes = {"snoozed_until": at}
+    elif action == "priority":
+        band = (priority or "").strip().upper()
+        if band not in ("P1", "P2", "P3", "P4", "AUTO"):
+            raise ToolError('priority must be P1, P2, P3, P4 or "auto"')
+        changes = {"band": None if band == "AUTO" else band}
+        if band == "AUTO":
+            changes["override_score"] = None
+    else:
+        raise ToolError("action must be done, reopen, duplicate, snooze, wake, pin, unpin or priority")
+    item = _focus_items(user).get(key)
+    if not item:
+        raise ToolError("No Focus item has that key; use whats_next to see the keys.")
+    _hub("POST", "/priorities/state", user, write=True, token=_may_write(ctx),
+         json={"key": key, "changes": changes, "title": item["title"][:300]})
+    said = {"done": "Marked done", "reopen": "Reopened", "duplicate": "Closed as a duplicate",
+            "wake": "Woke up", "pin": "Pinned", "unpin": "Unpinned",
+            "snooze": f"Snoozed until {until} {SNOOZE_HOUR:02d}:00",
+            "priority": f"Set the priority to {priority}"}[action]
+    return f"{said}: {item['title'][:200]}"
+
+
+@server.tool()
+def add_focus_note(key: str, text: str, ctx: Context = None) -> str:
+    """Write down what the user did about a Focus item (e.g. "replied, waiting on their numbers"), only when the
+    user asked for it (needs "Let Claude change Focus items" in Settings). Notes show with the item and in search.
+
+    Args:
+        key: The item's key from whats_next.
+        text: What was done (at most 4,000 characters).
+    """
+    user, key = _user(ctx), key.strip()
+    item = _focus_items(user).get(key)
+    if not item:
+        raise ToolError("No Focus item has that key; use whats_next to see the keys.")
+    _hub("POST", "/priorities/notes", user, write=True, token=_may_write(ctx),
+         json={"key": key, "text": text, "title": item["title"][:300]})
+    return f"Noted on '{item['title'][:200]}': {_cut(text, 300)}"
+
+
+@server.tool()
+def list_documents(query: str = "", limit: int = 20, ctx: Context = None) -> str:
+    """List documents Ask has written for the user (reports, plans, tables), newest first, optionally only those
+    whose title or summary contains the words.
+
+    Args:
+        query: Optional words to look for in titles and summaries.
+        limit: Maximum number (1-100).
+    """
+    r = _hub("GET", "/documents", _user(ctx), params={"q": query, "limit": max(1, min(int(limit), 100))})
+    docs = r.get("documents") or []
+    if not docs:
+        return "No documents matched." if query.strip() else "Ask hasn't written any documents yet."
+    lines = [f"{len(docs)} of {r.get('total', len(docs))} document(s):"]
+    lines += [f"- {d['title']} | doc_id: {d['id']} | version {d.get('version')} | updated {_when(d.get('updated'))}"
+              + (f"\n  {_cut(d['summary'], 300)}" if d.get("summary") else "") for d in docs]
+    return "\n".join(lines)
+
+
+MAX_DOCUMENT_CHARS = 60000
+
+
+@server.tool()
+def read_document(doc_id: str, version: int | None = None, ctx: Context = None) -> str:
+    """Read a document Ask wrote (Markdown), by its doc_id from list_documents.
+
+    Args:
+        doc_id: The document's id.
+        version: Optional earlier version number; default the current one.
+    """
+    d = _hub("GET", f"/documents/{doc_id.strip()}", _user(ctx),
+             params={"version": int(version)} if version is not None else None)
+    body = d.get("body") or ""
+    head = [f"# {d['title']}", f"doc_id: {d['id']} | version {d.get('shown_version')} of {d.get('version')} | "
+            f"updated {_when(d.get('updated'))}" + (f" | written by the Ask question {d['ask_id']}" if d.get("ask_id") else "")]
+    if d.get("summary"):
+        head.append(f"About: {d['summary']}")
+    if len(body) > MAX_DOCUMENT_CHARS:
+        body = body[:MAX_DOCUMENT_CHARS] + f"\n\n… (the rest of the {len(d['body'])} characters is not shown)"
+    return "\n".join(head + ["", body])
+
+
+@server.tool()
+def ask_history(query: str = "", limit: int = 20, ctx: Context = None) -> str:
+    """Earlier questions the user asked in Priority Hub's Ask page, newest first, with the start of each answer.
+    With words, every question whose question or answer contains them; without, the latest question of each
+    conversation. Read one with read_ask before asking the same thing again.
+
+    Args:
+        query: Optional words to look for.
+        limit: Maximum number (1-100).
+    """
+    r = _hub("GET", "/ask", _user(ctx), params={"q": query, "limit": max(1, min(int(limit), 100))})
+    rows = r.get("asks") or []
+    if not rows:
+        return "No earlier questions matched." if query.strip() else "No questions have been asked yet."
+    lines = [f"{len(rows)} of {r.get('total', len(rows))} question(s):"]
+    lines += [f"- {_cut(a['question'], 300)} | {a.get('status', '')} | {_when(a.get('created'))} | ask_id: {a['id']}"
+              + (f"\n  {_cut(a['preview'], 240)}" if a.get("preview") else "") for a in rows]
+    return "\n".join(lines)
+
+
+@server.tool()
+def read_ask(ask_id: str, ctx: Context = None) -> str:
+    """Read an earlier Ask conversation, oldest question first, ending at ask_id (from ask_history).
+
+    Args:
+        ask_id: The question's id.
+    """
+    thread = _hub("GET", f"/ask/{ask_id.strip()}", _user(ctx)).get("thread") or []
+    out = []
+    for a in thread:
+        out += [f"## Q ({_when(a.get('created'))}): {a.get('question', '')}", "",
+                (a.get("answer") or f"(no answer: {a.get('status', '')}{' - ' + a['error'] if a.get('error') else ''})")[:20000], ""]
+    return "\n".join(out).strip() or "That conversation is empty."
 
 
 # ---------------------------------------------------------------- HTTP transport
