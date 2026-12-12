@@ -56,7 +56,7 @@ async function api(path, params) {
   const res = await fetch(`${API}${path}${qs}`, { headers: { Accept: "application/json" } });
   let body;
   try { body = await res.json(); } catch { body = {}; }
-  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(body.error || `Request failed (${res.status})`), { status: res.status });
   return body;
 }
 
@@ -266,7 +266,13 @@ function sensBarOf(id, redraw) {
 }
 
 function loading(el, text = "Loading…") { el.replaceChildren(h("div", { class: "loading" }, text)); }
-function failed(el, err) { el.replaceChildren(h("div", { class: "error" }, err.message || String(err))); }
+function failed(el, err) {
+  el.replaceChildren(h("div", { class: "error" }, err.message || String(err),
+    unreachable(err) && route().view !== "notes"
+      ? h("div", { class: "small" }, "Notes still work without the server: ", h("a", { href: "#/notes" }, "open Notes ›")) : null));
+}
+// the server or the network didn't answer (rather than saying no): worth trying again later
+function unreachable(err) { return err instanceof TypeError || [502, 503, 504].includes(err && err.status); }
 
 // ---------------------------------------------------------------- routing
 // #/<view>?<params>; the "note" and "s" params open a note (and section) in the reading pane on any view.
@@ -339,7 +345,7 @@ document.getElementById("menu-close").addEventListener("click", () => setMenu(fa
 scrim.addEventListener("click", () => setMenu(false));
 drawer.addEventListener("click", e => { if (e.target.closest("a")) setMenu(false); });
 
-function markMenu(view, params) {
+function markMenu(view, params, key) {
   const section = params.get("section") || "sources";
   let current = null;
   drawer.querySelectorAll("a[data-view]").forEach(a => {
@@ -347,9 +353,23 @@ function markMenu(view, params) {
     a.classList.toggle("active", on);
     if (on) current = a;
   });
-  const name = current ? current.childNodes[0].textContent.trim() : "";
-  document.getElementById("page-name").textContent = name;
-  document.title = name ? `${name} · Priority Hub` : "Priority Hub";
+  let name = current ? current.childNodes[0].textContent.trim() : "", href = current ? current.getAttribute("href") : "";
+  if (!name && view === "admin") [name, href] = [(ADMIN_SECTIONS.find(([k]) => k === section) || [, "Settings"])[1], `#/admin?section=${section}`];
+  crumbBase = [view === "admin" ? ["Settings", "#/admin"] : null, name ? [name, href] : null].filter(Boolean);
+  if (key !== crumbKey) { crumbKey = key; crumbOpen = ""; }  // a new page: what the last one had open goes
+  drawCrumbs();
+}
+
+// Where you are, in the top bar: Priority Hub › Settings › AI models, or Priority Hub › Notes › the note's title. The
+// menu gives the page; a page names what it has open (a note, a PR, a document) with crumb(text).
+let crumbKey = null, crumbBase = [], crumbOpen = "";
+function crumb(text) { crumbOpen = text || ""; drawCrumbs(); }
+function drawCrumbs() {
+  const parts = [...crumbBase, crumbOpen ? [crumbOpen, null] : null].filter(Boolean);
+  document.getElementById("crumbs").replaceChildren(...parts.map(([label, href], i) => i === parts.length - 1
+    ? h("span", { class: "crumb here", "aria-current": "page", title: label }, label)
+    : h("a", { class: "crumb", href }, label)));
+  document.title = [...parts.map(p => p[0]).reverse(), "Priority Hub"].join(" · ");
 }
 
 let lastListKey = null;
@@ -368,10 +388,10 @@ function render() {
   const { view, params } = route();
   // moved to another page while an item was open: close it, and forget its history step
   if (peekOpen && !(history.state && history.state.peek)) { peekOpen = false; if (!params.get("note")) hidePane(); }
-  markMenu(view, params);
   const listParams = new URLSearchParams(params);
   listParams.delete("note"); listParams.delete("s");
   const listKey = `${view}?${listParams}`;
+  markMenu(view, params, listKey);
   if (listKey !== lastListKey) {
     lastListKey = listKey;
     if (view !== "notes") window.onbeforeunload = null;
@@ -424,6 +444,7 @@ let searchCaret = null;
 
 async function viewSearch(params) {
   const q = params.get("q") || "";
+  crumb(q ? `“${q}”` : "");
   const f = {
     person: params.get("person") || "", notebook: params.get("notebook") || "",
     after: params.get("after") || "", before: params.get("before") || "", kind: params.get("kind") || "",
@@ -1782,6 +1803,136 @@ let notesCache = null;
 // The Notes view (or Import preview) still on screen, so moving between notes keeps its list: { kind, root, side, show(id) }
 let notesView = null;
 
+// ---- notes on this device: drafts and offline notes
+// Every change in the note editor is also kept in this browser (localStorage) until the server has it, so nothing typed
+// is lost when the server or the network is down, the page is left or the browser closes. New notes get their id here
+// (in the server's form, see NoteStore.create), so a note written offline keeps its id and link when it reaches the
+// server. What's waiting is sent when the server answers again: when the app opens, when the browser comes back online,
+// and every SYNC_SECONDS while anything waits. The notes opened lately are kept too, so they open without the server;
+// sw.js keeps the page itself, so the app opens offline.
+const PENDING_KEY = "notesPending.v1", COPIES_KEY = "notesCopies.v1", LIST_KEY = "notesList.v1";
+const OFFLINE_COPIES = 30, OFFLINE_COPY_CHARS = 300000, SYNC_SECONDS = 20, RETRY_MS = 10000;
+
+const deviceNotes = {
+  read(key, empty) { try { return JSON.parse(localStorage.getItem(key) || "null") || empty; } catch { return empty; } },
+  write(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; } },
+  pending() { return this.read(PENDING_KEY, {}); },
+  get(id) { return this.pending()[id] || null; },
+  // keep a note's text until the server has it; rev counts the changes, so a save clears only what it sent
+  put(id, entry) {
+    const all = this.pending();
+    all[id] = { ...entry, id, rev: (all[id]?.rev || 0) + 1 };
+    let ok = this.write(PENDING_KEY, all);
+    if (!ok) { this.write(COPIES_KEY, {}); ok = this.write(PENDING_KEY, all); }  // full: the copies of saved notes go first
+    syncPill();
+    return ok ? all[id] : null;
+  },
+  mark(id, fields) {
+    const all = this.pending();
+    if (all[id]) { Object.assign(all[id], fields); this.write(PENDING_KEY, all); }
+    syncPill();
+  },
+  drop(id, rev) {
+    const all = this.pending();
+    if (all[id] && (rev === undefined || all[id].rev === rev)) { delete all[id]; this.write(PENDING_KEY, all); }
+    syncPill();
+  },
+  // the notes opened lately, newest first, so they open without the server
+  copy(n) {
+    if (!n || !n.id || (n.body || "").length > OFFLINE_COPY_CHARS) return;
+    const all = this.read(COPIES_KEY, {});
+    all[n.id] = { id: n.id, title: n.title, notebook: n.notebook, tags: n.tags || [], body: n.body || "",
+                  created: n.created, modified: n.modified, kept: Date.now() };
+    const newest = Object.values(all).sort((a, b) => b.kept - a.kept);
+    for (let keep = OFFLINE_COPIES; keep > 0; keep = Math.floor(keep / 2))
+      if (this.write(COPIES_KEY, Object.fromEntries(newest.slice(0, keep).map(c => [c.id, c])))) return;
+  },
+  copyOf(id) { return this.read(COPIES_KEY, {})[id] || null; },
+  forget(id) { const all = this.read(COPIES_KEY, {}); delete all[id]; this.write(COPIES_KEY, all); },
+  saveList(r) { this.write(LIST_KEY, { at: Date.now(), notes: r.notes, indexed: r.indexed }); },
+  list() { return this.read(LIST_KEY, null); },
+};
+
+function newNoteId() {
+  const d = new Date(), pad = v => String(v).padStart(2, "0");
+  const hex = [...crypto.getRandomValues(new Uint8Array(3))].map(b => b.toString(16).padStart(2, "0")).join("");
+  return `n_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${hex}`;
+}
+
+// Send a kept note to the server. A new one (local) is created with its own id; when the server already has it (the
+// answer to an earlier try was lost), the text is saved over that. Any other note is saved over the version it started
+// from (base), which fails with 409 when the note was changed elsewhere since.
+const inFlight = new Set();  // notes being sent, so the editor and the background sync never send one twice at once
+async function pushNote(e) {
+  const fields = { title: e.title, notebook: e.notebook, tags: e.tags, body: e.body };
+  inFlight.add(e.id);
+  try {
+    if (!e.local) return await send("PUT", `${HUB}/notes/${encodeURIComponent(e.id)}`, { ...fields, base_modified: e.base });
+    const n = await send("POST", `${HUB}/notes`, { ...fields, id: e.id, created: e.created });
+    if (!n.existed) return n;
+    if (Math.abs(n.created - e.created) > 1e-3)
+      throw Object.assign(new Error("Another note already has this note's id: copy the text into a new note."), { status: 409, taken: true });
+    return await send("PUT", `${HUB}/notes/${encodeURIComponent(e.id)}`, { ...fields, base_modified: n.modified });
+  } finally { inFlight.delete(e.id); }
+}
+
+// The note editor on screen: { id, active(), unsaved(), retry() }; its note is left to it, not to the background sync
+let noteEditor = null;
+const editingHere = id => !!noteEditor && noteEditor.active() && noteEditor.id === id;
+
+let syncing = null;
+function syncNotes() {
+  if (syncing) return syncing;
+  syncing = (async () => {
+    if (noteEditor?.active()) noteEditor.retry();
+    let changed = false;
+    for (const e of Object.values(deviceNotes.pending())) {
+      if (e.conflict || e.error || editingHere(e.id) || inFlight.has(e.id)) continue;
+      try {
+        const n = await pushNote(e);
+        deviceNotes.drop(e.id, e.rev);
+        deviceNotes.copy(n);
+        changed = true;
+      } catch (err) {
+        if (unreachable(err)) break;
+        deviceNotes.mark(e.id, err.status === 409 && !err.taken ? { conflict: true } : { error: err.message });
+        changed = true;
+      }
+    }
+    if (changed) { delete listCache[`${HUB}/notes`]; redrawNoteBadges(); }
+  })().finally(() => { syncing = null; syncPill(); });
+  return syncing;
+}
+
+function pendingBadge(e) {
+  if (!e) return null;
+  const [text, title] = e.conflict ? ["needs a choice", "Changed elsewhere too: open it to choose which text to keep"]
+    : e.error ? ["not saved", e.error]
+    : e.local ? ["on this device", "Not on the server yet: it's saved there when the server can be reached"]
+    : ["not synced", "Changes kept on this device: they're saved when the server can be reached"];
+  return h("span", { class: "badge pending" + (e.conflict || e.error ? " warn" : ""), title }, text);
+}
+function redrawNoteBadges() {
+  const pend = deviceNotes.pending();
+  document.querySelectorAll(".notes-side .note-item[data-id]").forEach(li => {
+    li.querySelector(".badge.pending")?.remove();
+    const b = pendingBadge(pend[li.dataset.id]);
+    if (b) li.querySelector(".card-title")?.append(" ", b);
+  });
+}
+
+// "2 notes waiting to sync" in the top bar (the open note says so itself, in the editor)
+function syncPill() {
+  const el = document.getElementById("sync");
+  if (!el) return;
+  const all = Object.values(deviceNotes.pending()).filter(e => !editingHere(e.id));
+  const stuck = all.filter(e => e.conflict || e.error).length;
+  el.hidden = !all.length;
+  el.textContent = stuck ? `${plural(stuck, "note")} need${stuck === 1 ? "s" : ""} you` : `${plural(all.length, "note")} waiting to sync`;
+  el.title = stuck ? "Open Notes: these couldn't be saved as they are" : "Kept on this device; saved when the server can be reached";
+  el.classList.toggle("warn", !!stuck);
+}
+
 // The note list beside the editor can be hidden for more room (wide screens; phones show one or the other already)
 function notesLayout(id) {
   const root = h("div", { class: "notes-layout" + (id ? " editing" : "") + (localStorage.getItem("notesSide") === "hidden" ? " side-hidden" : "") });
@@ -1847,8 +1998,21 @@ async function cachedList(path, fresh) {
 
 async function drawNoteList(side, currentId) {
   if (!listCache[`${HUB}/notes`]) loading(side);
-  let r;
-  try { r = await cachedList(`${HUB}/notes`); } catch (err) { return failed(side, err); }
+  let r, away = null;  // away: when the list kept on this device is from, when the server can't be reached
+  try { r = await cachedList(`${HUB}/notes`); deviceNotes.saveList(r); }
+  catch (err) {
+    if (!unreachable(err)) return failed(side, err);
+    const kept = deviceNotes.list();
+    r = { notes: kept?.notes || [], indexed: kept?.indexed };
+    away = kept?.at || 0;
+  }
+  // notes waiting on this device: new ones first among their dates, changed ones with the text kept here
+  const pend = deviceNotes.pending();
+  const onServer = new Set(r.notes.map(n => n.id));
+  const summary = e => ({ id: e.id, title: e.title, notebook: e.notebook, tags: e.tags, created: e.created, modified: e.modified,
+    preview: ((e.body || "").split("\n").find(l => l.trim()) || "").replace(/^[#\s]+|[#\s]+$/g, "").slice(0, 160) });
+  r = { ...r, notes: [...Object.values(pend).filter(e => !onServer.has(e.id)).map(summary),
+                      ...r.notes.map(n => (pend[n.id] ? { ...n, ...summary(pend[n.id]) } : n))].sort((a, b) => b.modified - a.modified) };
   notesCache = r.notes;
   const filter = h("input", { type: "search", placeholder: "Filter notes…", "aria-label": "Filter notes" });
   const list = h("ul", { class: "note-list" });
@@ -1858,7 +2022,7 @@ async function drawNoteList(side, currentId) {
       h("li", { class: "note-item" + (n.id === currentId ? " selected" : ""), tabindex: 0, "data-id": n.id,
         onpointerdown: () => prefetch(`${HUB}/notes/${encodeURIComponent(n.id)}`),
         onclick: () => go("notes", { id: n.id }), onkeydown: e => { if (e.key === "Enter") go("notes", { id: n.id }); } },
-        h("div", { class: "card-title" }, veil(n.title || "(untitled)", hubNoteDocId(n.id), true)),
+        h("div", { class: "card-title" }, veil(n.title || "(untitled)", hubNoteDocId(n.id), true), pend[n.id] ? " " : null, pendingBadge(pend[n.id])),
         h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)),
           n.notebook ? h("span", null, n.notebook) : null),
         n.preview ? veil(h("div", { class: "muted small" }, n.preview), hubNoteDocId(n.id)) : null)));
@@ -1867,8 +2031,12 @@ async function drawNoteList(side, currentId) {
   filter.addEventListener("input", draw);
   draw();
   side.replaceChildren(
-    h("div", { class: "beta" }, h("b", null, "Beta. "),
-      r.indexed ? "These notes are included in search." : "Notes here are saved on the NAS (Markdown files with history) but not searched yet. Turn that on in Admin when you're ready."),
+    away !== null
+      ? h("div", { class: "offline-note" }, h("b", null, "Can't reach the server. "),
+          away ? `This list is from ${fmtDateTime(away / 1000)}. ` : "",
+          "New notes and changes are kept on this device and saved when the server is back. Only the notes opened here lately open until then.")
+      : h("div", { class: "beta" }, h("b", null, "Beta. "),
+          r.indexed ? "These notes are included in search." : "Notes here are saved on the NAS (Markdown files with history) but not searched yet. Turn that on in Admin when you're ready."),
     h("div", { class: "row-btns" },
       h("button", { class: "btn primary small", onclick: () => newNote({ title: "", body: "" }) }, "New note"),
       h("button", { class: "btn small", onclick: () => {
@@ -1939,6 +2107,7 @@ async function viewImportPreview(params) {
 }
 
 function drawPreviewNote(main, id, n) {
+  if (route().params.get("id") === id) crumb(n.title || "(untitled)");
   const asText = h("pre", { class: "md-code", hidden: true }, n.body);
   const rendered = h("div", { class: "note-body md-preview" }, ...renderMarkdown(n.body, null, null, `${API}${HUB}/notes-preview/${encodeURIComponent(id)}/`));
   main.replaceChildren(
@@ -1951,26 +2120,54 @@ function drawPreviewNote(main, id, n) {
 }
 
 async function newNote(data) {
+  const now = Date.now() / 1000, id = newNoteId();
+  const fields = { title: data.title || "", notebook: data.notebook || "", tags: data.tags || [], body: data.body || "" };
   try {
-    const n = await send("POST", `${HUB}/notes`, data);
-    delete listCache[`${HUB}/notes`];
-    go("notes", { id: n.id });
-  } catch (err) { alert(err.message); }
+    const n = await send("POST", `${HUB}/notes`, { ...fields, id, created: now });
+    deviceNotes.copy(n);
+  } catch (err) {
+    if (!unreachable(err)) return alert(err.message);
+    // offline: the note starts on this device and is saved on the server when it's back
+    if (!deviceNotes.put(id, { ...fields, created: now, modified: now, local: true, base: null }))
+      return alert("Can't reach the server, and this browser couldn't keep a new note (its storage is full).");
+  }
+  delete listCache[`${HUB}/notes`];
+  go("notes", { id });
 }
 
 async function openEditor(main, id) {
   loading(main);
-  let n;
-  try { n = await fetchNote(`${HUB}/notes/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
-  let base = n.modified, dirty = false, timer = null, saving = false, conflict = false;
+  if (inFlight.has(id)) await syncing;  // being sent in the background: open what the server then has
+  const kept = deviceNotes.get(id);  // text kept on this device that hasn't reached the server
+  let n, reach = true;
+  try { n = await fetchNote(`${HUB}/notes/${encodeURIComponent(id)}`); deviceNotes.copy(n); }
+  catch (err) {
+    reach = !unreachable(err);
+    const copy = deviceNotes.copyOf(id);
+    if (kept?.local && (err.status === 404 || !reach)) n = { ...kept, files: [] };
+    else if (!reach && (kept || copy)) n = { files: [], ...(copy || { ...kept, modified: kept.base }) };
+    else return failed(main, reach ? err : new Error("Can't reach the server, and this note isn't kept on this device (only the notes opened here lately are). It opens when the server is back."));
+  }
+  const from = kept || n;
+  let base = kept && !kept.local ? kept.base : n.modified, local = !!kept?.local, offline = !reach, keptOk = true;
+  let dirty = false, timer = null, saving = false, conflict = false;
+  const me = { id };
+  const gone = () => noteEditor !== me || !main.isConnected;  // another note or page took its place
+  const notice = !reach
+    ? (local ? "Can't reach the server. This note is only on this device for now; it's saved on the server when it's back."
+      : `Can't reach the server. This is ${kept ? "your text kept on this device" : `the copy kept on this device from ${fmtDateTime(n.modified)}`}; changes are kept here and saved when the server is back.`)
+    : kept ? (local ? "This note hadn't reached the server yet; saving it now." : "Changes made on this device hadn't reached the server; they're back in the editor and being saved.") : "";
+  const offlineBar = h("div", { class: "ed-offline", hidden: !notice }, notice);
   const conflictBar = h("div", { class: "ed-conflict", hidden: true });
   const compare = h("div", { class: "ed-compare", hidden: true });
-  const title = h("input", { class: "ed-title", value: n.title, placeholder: "Title" });
-  const notebook = h("input", { value: n.notebook, placeholder: "Notebook", list: "nb-list" });
-  const tags = h("input", { value: n.tags.join(", "), placeholder: "Tags, comma separated" });
+  const title = h("input", { class: "ed-title", value: from.title, placeholder: "Title" });
+  const notebook = h("input", { value: from.notebook, placeholder: "Notebook", list: "nb-list" });
+  const tags = h("input", { value: (from.tags || []).join(", "), placeholder: "Tags, comma separated" });
   const body = h("textarea", { class: "ed-body", spellcheck: "true", placeholder: "Write in Markdown: # heading, - list, - [ ] to-do, **bold**, paste images…" });
-  body.value = n.body;
-  const status = h("span", { class: "muted small" }, `Saved ${fmtTime(n.modified * 1000)}`);
+  body.value = from.body;
+  const status = h("span", { class: "muted small" }, local ? "Not on the server yet" : offline ? "Kept on this device" : `Saved ${fmtTime(n.modified * 1000)}`);
+  if (route().params.get("id") === id) crumb(from.title || "(untitled)");
+  title.addEventListener("input", () => { if (!gone()) crumb(title.value || "(untitled)"); });
   const preview = h("div", { class: "note-body md-preview" });
   const fileInput = h("input", { type: "file", accept: "image/*,.pdf,.txt,.md,.docx,.xlsx,.pptx", hidden: true });
   let mode = localStorage.getItem("noteMode") || "visual";
@@ -2014,28 +2211,59 @@ async function openEditor(main, id) {
     body.value = lines.join("\n");
     changed();
   };
+  // the editor's text as it would be kept or sent
+  const current = () => ({ id, title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
+    body: body.value, base, local, created: n.created || Date.now() / 1000, modified: Date.now() / 1000 });
+  const keep = () => { const e = deviceNotes.put(id, current()); keptOk = !!e; return e; };
+  const notKept = " (not kept on this device: its storage is full; don't close this page)";
   const changed = () => {
     dirty = true; draw(); clearTimeout(timer);
+    keep();
     if (conflict) { status.textContent = "Not saved: choose how to resolve the conflict above"; return; }  // autosave waits
-    status.textContent = "Editing…"; timer = setTimeout(save, 1500);
+    status.textContent = (offline ? "Kept on this device; saved when the server is back" : "Editing…") + (keptOk ? "" : notKept);
+    timer = setTimeout(save, offline ? RETRY_MS : 1500);
   };
+  // Send the text to the server. Once another note or page has taken the editor's place, only what's kept on this
+  // device is sent, once; the background sync (syncNotes) tries again after that.
   async function save() {
-    if (!dirty || saving) return;
-    saving = true; dirty = false; status.textContent = "Saving…";
+    clearTimeout(timer);
+    if ((!dirty && !local) || saving) return;
+    if (inFlight.has(id)) { timer = setTimeout(save, 1000); return; }
+    const left = gone();
+    const sent = left ? deviceNotes.get(id) : keep() || current();
+    if (!sent) { dirty = false; return; }
+    saving = true; dirty = false;
+    if (!offline) { status.textContent = "Saving…"; status.className = "muted small"; }
+    let retry = 0;
     try {
-      const r = await send("PUT", `${HUB}/notes/${encodeURIComponent(id)}`, {
-        title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
-        body: body.value, base_modified: base });
-      base = r.modified;
+      const r = await pushNote(sent);
+      base = r.modified; local = false; offline = false;
+      const now = deviceNotes.get(id);
+      if (now && now.rev !== sent.rev && !left) deviceNotes.put(id, { ...now, base, local: false });  // typed while it was sent
+      else deviceNotes.drop(id, now?.rev);
+      deviceNotes.copy(r);
+      offlineBar.hidden = true;
       delete listCache[`${HUB}/notes`];
       status.textContent = `Saved ${fmtTime(r.modified * 1000)}`;
       status.className = "muted small";
+      if (dirty) retry = 1500;
     } catch (err) {
       dirty = true;
-      status.textContent = err.message;
-      status.className = "save-note bad";
-      if (err.status === 409) showConflict();
-    } finally { saving = false; if (dirty && !conflict && status.className !== "save-note bad") { clearTimeout(timer); timer = setTimeout(save, 1500); } }
+      if (unreachable(err)) {
+        offline = true;
+        status.textContent = "Can't reach the server: kept on this device, saved when it's back" + (keptOk ? "" : notKept);
+        status.className = "save-note warn";
+        retry = RETRY_MS;
+      } else {
+        status.textContent = err.message;
+        status.className = "save-note bad";
+        if (err.status === 409 && !err.taken) showConflict();
+      }
+    } finally {
+      saving = false;
+      if (left) dirty = false;
+      else if (retry && !conflict) timer = setTimeout(save, retry);
+    }
   }
 
   // ---- changed elsewhere: show the other version, then keep mine, use theirs, or merge by hand
@@ -2070,6 +2298,7 @@ async function openEditor(main, id) {
     const mine = body.value;
     title.value = other.title; notebook.value = other.notebook; tags.value = other.tags.join(", "); body.value = other.body;
     base = other.modified; conflict = false; dirty = false; conflictBar.hidden = true;
+    deviceNotes.drop(id);
     status.textContent = `Using the version saved ${fmtTime(other.modified * 1000)}`; status.className = "muted small";
     draw();
     showCompare("Your text (not saved)", mine, other.body,
@@ -2100,6 +2329,12 @@ async function openEditor(main, id) {
     body.focus(); changed();
   };
   async function uploadFile(file) {
+    if (local) await save();  // the server needs the note before its files
+    if (local) {
+      status.textContent = "Pictures and files need the server: add them when it's back";
+      status.className = "save-note warn";
+      return null;
+    }
     status.textContent = `Uploading ${file.name}…`;
     try {
       const res = await fetch(`${API}${HUB}/notes/${encodeURIComponent(id)}/files?name=${encodeURIComponent(file.name.replace(/[^\w.\- ]+/g, "_") || "pasted.png")}`,
@@ -2108,7 +2343,11 @@ async function openEditor(main, id) {
       if (!res.ok) throw new Error(data.error || "upload failed");
       status.textContent = "Uploaded";
       return { name: data.name, link: `files/${encodeURIComponent(data.name)}` };
-    } catch (err) { status.textContent = err.message; status.className = "save-note bad"; return null; }
+    } catch (err) {
+      status.textContent = unreachable(err) ? "Pictures and files need the server: add them when it's back" : err.message;
+      status.className = "save-note bad";
+      return null;
+    }
   }
   async function upload(file) {
     const r = await uploadFile(file);
@@ -2146,7 +2385,10 @@ async function openEditor(main, id) {
     fileInput.value = "";
   });
   visualHost.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); clearTimeout(timer); save(); } });
-  window.onbeforeunload = () => (dirty ? "You have unsaved changes." : undefined);
+  // the text is kept on this device as it changes, so closing the page loses nothing unless that failed
+  window.onbeforeunload = () => (dirty && !keptOk ? "You have unsaved changes." : undefined);
+  noteEditor = Object.assign(me, { active: () => !gone(), unsaved: () => dirty, retry: () => { if (dirty && !conflict && !saving) save(); } });
+  syncPill();
 
   const modeBtns = h("div", { class: "seg" }, [["visual", "Visual"], ["edit", "Markdown"], ["split", "Both"], ["preview", "Preview"]].map(([m, label]) =>
     h("button", { type: "button", "data-mode": m, title: { visual: "Edit formatted text (saved as Markdown)", edit: "Edit the Markdown", split: "Markdown and preview side by side", preview: "Read only" }[m],
@@ -2172,14 +2414,25 @@ async function openEditor(main, id) {
         n.edited_by === "claude" ? h("span", { class: "badge", title: "The last change came from Claude through the MCP tools; History has the version before it" }, "last change by Claude") : null,
         h("button", { class: "btn small", onclick: () => showHistory(main, id, body, changed) }, "History"),
         h("button", { class: "btn small", onclick: async () => {
+          if (local) {  // only on this device: nothing to tell the server
+            if (!confirm("Delete this note? It hasn't reached the server, so it can't be brought back.")) return;
+            dirty = false; clearTimeout(timer); deviceNotes.drop(id); go("notes", {});
+            return;
+          }
           if (!confirm("Move this note to the trash? (It stays in the notes folder's .trash.)")) return;
-          try { dirty = false; await send("DELETE", `${HUB}/notes/${encodeURIComponent(id)}`); delete listCache[`${HUB}/notes`]; go("notes", {}); }
-          catch (err) { alert(err.message); }
+          const was = dirty;
+          try {
+            dirty = false; clearTimeout(timer);
+            await send("DELETE", `${HUB}/notes/${encodeURIComponent(id)}`);
+            deviceNotes.drop(id); deviceNotes.forget(id);
+            delete listCache[`${HUB}/notes`]; go("notes", {});
+          } catch (err) { dirty = was; alert(unreachable(err) ? "Can't reach the server: delete it when it's back." : err.message); }
         } }, "Delete"))),
     h("datalist", { id: "nb-list" }, [...new Set((notesCache || []).map(x => x.notebook).filter(Boolean))].map(v => h("option", { value: v }))),
-    conflictBar, toolbar, fileInput, veil(panes, hubNoteDocId(id)), compare);
+    offlineBar, conflictBar, toolbar, fileInput, veil(panes, hubNoteDocId(id)), compare);
   draw();
-  if (!n.body && !n.title) title.focus(); else body.focus();
+  if (!from.body && !from.title) title.focus(); else body.focus();
+  if (kept) { dirty = true; if (reach) save(); else timer = setTimeout(save, RETRY_MS); }  // kept text: send it
 }
 
 // Lines of b compared with a: [" ", line] in both, ["+", line] only in b, ["-", line] only in a (in reading order)
@@ -3120,6 +3373,7 @@ async function reviewStart(root, prUrl, focusText) {
   try { p = await api(`${HUB}/reviews/prepare`, { pr_url: prUrl }); } catch (err) { return root.replaceChildren(back, h("div", { class: "error" }, err.message)); }
   if (route().params.get("start") !== prUrl) return;  // moved on while it loaded
   const pr = p.pr;
+  crumb(pr.title || "Start a review");
   const head = h("header", { class: "note-head" }, back,
     h("h1", null, pr.title || prUrl),
     h("div", { class: "note-meta" }, h("span", { class: "badge meaning" }, pr.repo_label),
@@ -3189,6 +3443,7 @@ async function reviewStart(root, prUrl, focusText) {
 async function showReview(root, id) {
   let r;
   try { r = await api(`${HUB}/reviews/${id}`); } catch (err) { return failed(root, err); }
+  if (route().params.get("id") === String(id)) crumb(r.title || "Review");
   const back = h("button", { class: "btn small", onclick: () => go("reviews", {}) }, "‹ Reviews");
   const pr = r.pr || {};
   const head = h("header", { class: "note-head" }, back,
@@ -3566,7 +3821,7 @@ let liveStale = false, liveTimer = null, lastTouch = 0;
 function liveBusy() {
   const a = document.activeElement;
   if (a && (/INPUT|TEXTAREA|SELECT/.test(a.tagName) || a.isContentEditable)) return true;
-  if (typeof window.onbeforeunload === "function" && window.onbeforeunload()) return true;  // unsaved note
+  if (noteEditor?.active() && noteEditor.unsaved()) return true;  // a note not saved on the server yet
   if (String(getSelection() || "").trim()) return true;  // selecting text
   return Date.now() - lastTouch < LIVE_IDLE_MS;
 }
@@ -4563,6 +4818,7 @@ async function showAsk(root, id) {
   let r;
   try { r = await api(`${HUB}/ask/${id}`); } catch (err) { return failed(root, err); }
   const thread = r.thread;
+  if (route().params.get("id") === String(id)) crumb((thread[0]?.question || "Question").slice(0, 90));
   const last = thread[thread.length - 1];
   const parts = [h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => go("ask", {}) }, "‹ Ask"), h("span", { class: "grow" }),
     h("button", { class: "btn small", onclick: () => go("ask", {}) }, "New question"))];
@@ -4677,6 +4933,13 @@ window.addEventListener("hashchange", render);
 Promise.all([me().then(r => { DISPLAY = { ...DISPLAY, ...(r.display || {}) }; }), loadSensitive()]).finally(render);
 status();
 setInterval(status, 60000);
+// notes kept on this device go to the server when it answers (see "notes on this device"); sw.js keeps the page itself
+syncPill();
+syncNotes();
+addEventListener("online", () => syncNotes());
+addEventListener("hashchange", () => setTimeout(syncPill));  // the note just left counts again
+setInterval(() => { if (Object.keys(deviceNotes.pending()).length) syncNotes(); }, SYNC_SECONDS * 1000);
+if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
 
 // ---------------------------------------------------------------- Documents: what Ask wrote (cleaned when saved)
 
@@ -4712,6 +4975,7 @@ async function viewDocument(id, version) {
   loading(root);
   let d;
   try { d = await api(`${HUB}/documents/${encodeURIComponent(id)}`, version ? { version } : null); } catch (err) { return failed(root, err); }
+  if (route().params.get("id") === String(id)) crumb(d.title);
   const old = d.shown_version !== d.version;
   const dl = (fmt, label, extra = "") => h("a", { class: "btn small", href: `${API}${HUB}/documents/${d.id}/download/${fmt}?${old ? `version=${d.shown_version}&` : ""}${extra}`, download: "" }, label);
   const csv = d.tables === 1 ? [dl("csv", "CSV")] : Array.from({ length: d.tables }, (_, i) => dl("csv", `CSV table ${i + 1}`, `table=${i + 1}`));

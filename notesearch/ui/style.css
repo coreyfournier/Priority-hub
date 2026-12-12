@@ -52,7 +52,7 @@ button, input, select { font: inherit; color: inherit; }
   padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
   position: sticky; top: 0; z-index: 5;
 }
-.brand { font-weight: 700; font-size: 17px; color: var(--text); letter-spacing: -.01em; }
+.brand { flex: none; white-space: nowrap; font-weight: 700; font-size: 17px; color: var(--text); letter-spacing: -.01em; }
 .brand:hover { text-decoration: none; }
 .tabs { display: flex; gap: 4px; }
 .tabs a {
@@ -80,6 +80,7 @@ button, input, select { font: inherit; color: inherit; }
   .brand { font-size: 15px; }
   .tabs a { padding: 6px 8px; }
   .status { display: none; }
+  .sync-pill { margin-left: auto; }
   .list-pane { padding: 12px; }
   .filters input[list] { width: 140px; }
 }
@@ -258,6 +259,12 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 .save-note { font-size: 13px; }
 .save-note.ok { color: var(--ok); }
 .save-note.bad { color: #c4362c; }
+.save-note.warn { color: var(--warn); }
+/* notes kept on this device: the top bar's count, and the notes saying they're offline */
+.sync-pill { margin-left: 8px; font-size: 12px; white-space: nowrap; padding: 2px 9px; border-radius: 99px; background: var(--chip); color: var(--muted); }
+.sync-pill:hover { text-decoration: none; }
+.sync-pill.warn { color: var(--warn); }
+.offline-note, .ed-offline { font-size: 13px; padding: 8px 10px; margin: 6px 0; border-radius: 8px; background: var(--chip); border-left: 3px solid var(--warn); }
 @media (max-width: 600px) { .grid { font-size: 12.5px; } .grid td, .grid th { padding: 6px 4px; } }
 
 /* ---- notes (beta) */
@@ -453,8 +460,12 @@ a.cite:hover { background: var(--accent); color: #fff; }
   content: ""; position: absolute; top: 7px; right: 6px; width: 9px; height: 9px; border-radius: 50%;
   background: #c4362c; border: 2px solid var(--panel);
 }
-.page-name { color: var(--muted); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.topbar .brand + .page-name::before { content: "›"; margin-right: 10px; color: var(--faint); }
+/* where you are: Priority Hub › Notes › the note's title (each level a link; the last is the page you're on) */
+.crumbs { display: flex; align-items: center; min-width: 0; white-space: nowrap; overflow: hidden; }
+.crumb { flex: 0 0 auto; color: var(--muted); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.crumb::before { content: "›"; margin: 0 9px; color: var(--faint); }
+a.crumb:hover { color: var(--accent); text-decoration: none; }
+.crumb.here { flex: 0 1 auto; min-width: 0; color: var(--text); font-weight: 600; }
 .scrim { position: fixed; inset: 0; background: rgba(10, 14, 20, .35); z-index: 20; }
 .drawer {
   position: fixed; top: 0; bottom: 0; left: 0; width: min(290px, 85vw); z-index: 21; overflow-y: auto;
@@ -479,7 +490,7 @@ body.menu-open { overflow: hidden; }
 .conn-repos > summary { cursor: pointer; font-size: 14px; }
 .conn-repos[open] > summary { margin-bottom: 6px; }
 .repos-panel .repo-list { margin-top: 6px; }
-@media (max-width: 600px) { .page-name { display: none; } }
+@media (max-width: 600px) { .crumb:not(:nth-last-child(-n+2)) { display: none; } }  /* phones: the last two levels */
 
 /* ---- review threads */
 .threads { margin: 10px 0 18px; }

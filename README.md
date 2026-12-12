@@ -214,7 +214,8 @@ shows up under **Settings › AI models** and takes AI work first while it's on.
 Note Station is the current note source, and the plan is to make it optional:
 
 - **A new note store** (Markdown files with history, in the hub) is in beta behind the **Notes** tab. It isn't
-  searched by default yet (**Settings › Sources › Search the new notes**). Once it's solid, Priority Hub can stand on its
+  searched by default yet (**Settings › Sources › Search the new notes**). It works when the server can't be reached:
+  new notes and changes are kept in the browser and saved when it's back. Once it's solid, Priority Hub can stand on its
   own without Note Station, and other note sources (Obsidian folders, plain Markdown) become straightforward to add.
 - **Packaging:** today setup means building images on the NAS. Published images and a setup that doesn't assume a
   Synology are on the list.

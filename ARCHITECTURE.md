@@ -690,6 +690,18 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
   `.history/<id>/`, and deleted notes in `.trash/`. Saves carry the version they started from, so concurrent edits are
   refused instead of overwritten (HTTP 409). The Notes (beta) tab edits it through the server, which forwards an
   allow-list of hub calls with `ADMIN_TOKEN`.
+- **Notes without the server** (the "notes on this device" part of `ui/app.js`, and `ui/sw.js`):
+  - **Kept on the device:** every change in the editor is also kept in the browser (localStorage) until the server has
+    it, so nothing typed is lost when the server or network is down, the page is left or the browser closes.
+  - **Ids made by the page:** a new note gets its id in the page, in the server's `n_YYYYMMDD_xxxxxx` form, and is
+    created with it (`POST /notes` with `id` and `created`). A note written offline keeps its id and link. Sending the
+    same id again returns the existing note with `existed: true` (200), so a lost answer can't make a duplicate.
+  - **Sync:** what's waiting is sent on load, when the browser comes online, and every 20 seconds while anything waits.
+    A change saved over a version changed elsewhere gets the usual 409; the note then waits for a choice (Keep mine /
+    Use theirs) instead of overwriting.
+  - **Opening offline:** the service worker keeps the page's own files (network first, so new versions show up as
+    before; never `api/`), so the app opens with the server down. The note list and the 30 notes opened lately are
+    kept too. Pictures and files need the server. It needs HTTPS (or localhost) for the service worker.
 
 **Repositories and code** (`notesearch/hub/code.py`, `notesearch/hub/repos/code.py`, `notesearch/collect/code.py`, `notesearch/codesearch.py`):
 the hub's code.db holds the repository catalog and the code of searchable repositories.

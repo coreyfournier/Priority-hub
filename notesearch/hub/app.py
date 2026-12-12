@@ -676,6 +676,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     async def notes_create(request):
         by = writer(request)
         n = await run_in_threadpool(S(request).notes.create, await body_json(request), by, T(request)[0])
+        if n.get("existed"):
+            return JSONResponse(n)  # sent again (see NoteStore.create): nothing new was made
         logged(request, "note.create", n["id"], n.get("title", ""))
         return JSONResponse(n, 201)
 

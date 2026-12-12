@@ -1,0 +1,238 @@
+"""Notes when the server can't be reached: kept on the device, written offline, saved when it's back.
+
+1. The note store and the hub: a new note may bring its own id and created time (a note written offline keeps its
+   link); sending it again changes nothing and says it existed.
+2. In a browser (Edge through Playwright; skipped when that isn't installed), with the real web server and hub
+   stopped and started again:
+   - the app opens with the server down (sw.js), shows the note list kept on the device and opens a note opened before;
+   - a new note written with the server down, and a change to an older one, are saved when it's back;
+   - with only the hub down (the web server answers 502), the editor keeps the text and saves it when the hub is back;
+   - a note changed elsewhere while this device was offline waits for a choice instead of being overwritten.
+"""
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+ROOT = Path(tempfile.mkdtemp())
+for n in ("notes", "data", "published", "local", "hub-pub", "enrich"):
+    (ROOT / n).mkdir(parents=True)
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+HUB_PORT, WEB_PORT = free_port(), free_port()
+os.environ.update(NOTES_DIR=str(ROOT / "notes"), DATA_DIR=str(ROOT / "data"), PUBLISHED_DIR=str(ROOT / "published"),
+                  LOCAL_DIR=str(ROOT / "local"), HUB_DIR=str(ROOT / "hub-pub"), ENRICH_DIR=str(ROOT / "enrich"),
+                  OWNER_NAMES="Jordan Lee", TZ="UTC", MCP_TOKEN="m" * 40, ADMIN_TOKEN="a" * 40,
+                  NOTE_STATION_USERS="", HUB_URL=f"http://127.0.0.1:{HUB_PORT}")
+
+from starlette.testclient import TestClient  # noqa: E402
+
+from notesearch.hub.app import Publisher, build_app  # noqa: E402
+from notesearch.hub.notes import NoteError, NoteStore  # noqa: E402
+from notesearch.hub.store import HubDB  # noqa: E402
+
+ADMIN = "a" * 40
+ME = {"Authorization": f"Bearer {ADMIN}", "X-User-Id": "1"}
+
+
+def ok(cond, what):
+    if not cond:
+        print("FAILED:", what)
+        sys.exit(1)
+    print("ok:", what)
+
+
+def refused(fn, *args, words=""):
+    try:
+        fn(*args)
+    except NoteError as e:
+        return words in str(e)
+    return False
+
+
+# ------------------------------------------------------------------ 1. the store and the hub
+
+store = NoteStore(ROOT / "hub-notes", ZoneInfo("UTC"))
+when = time.time() - 3600
+n = store.create({"id": "n_20261211_a1b2c3", "created": when, "title": "Written offline", "body": "- buy stamps"})
+ok(n["id"] == "n_20261211_a1b2c3" and abs(n["created"] - when) < 1e-6 and "existed" not in n,
+   "a new note keeps the id and created time the page chose")
+again = store.create({"id": "n_20261211_a1b2c3", "created": when, "title": "Changed", "body": "other"})
+ok(again.get("existed") and again["title"] == "Written offline" and len(store.list()) == 1,
+   "sending it again changes nothing and says it existed")
+ok(refused(store.create, {"id": "../etc/passwd"}, words="id must look like"), "an id in another form is refused")
+ok(refused(store.create, {"id": "n_20261211_ffffff", "created": time.time() - 400 * 86400}, words="created"),
+   "a created time more than a year back is refused")
+ok(refused(store.create, {"created": True}, words="created"), "so is one that isn't a number")
+plain = store.create({"title": "No id"})
+ok(plain["id"].startswith("n_") and plain["id"] != n["id"], "without an id the server makes one, as before")
+
+db = HubDB(ROOT / "hub" / "hub.db")
+client = TestClient(build_app(db, store, Publisher(db, store, ROOT / "hub-pub"), ADMIN, "i" * 40))
+r = client.post("/notes", headers=ME, json={"id": "n_20261211_0d0d0d", "title": "Via the hub"})
+ok(r.status_code == 201, "the hub creates it (201)")
+r = client.post("/notes", headers=ME, json={"id": "n_20261211_0d0d0d", "title": "Via the hub"})
+ok(r.status_code == 200 and r.json()["existed"], "sent again: 200 with existed")
+
+# ------------------------------------------------------------------ 2. in a browser, with the servers going down
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    print("skipped: playwright is not installed (py -m pip install playwright)")
+    sys.exit(0)
+
+import uvicorn  # noqa: E402
+
+from notesearch import server  # noqa: E402
+
+notes = NoteStore(ROOT / "browser-notes", ZoneInfo("UTC"))
+hub_db = HubDB(ROOT / "browser-hub.db")
+svc = SimpleNamespace(notes=notes, reviews=None, priorities=None, ask=None, day=None, metrics=None, documents=None)
+hub_app = build_app(hub_db, notes, Publisher(hub_db, None, ROOT / "hub-pub", notes_for=lambda u: notes), ADMIN, "i" * 40,
+                    for_user=lambda u: svc)
+web_app = lambda: server.Auth(server.build_http_app(), "m" * 40, web_open=True, admin_token=ADMIN)  # new each start
+
+
+class Running:
+    """A server that can be stopped and started again on the same port (the server going down and coming back)."""
+
+    def __init__(self, make, port):
+        self.make, self.port, self.srv, self.thread = make, port, None, None  # make: a function returning the ASGI app
+        self.start()
+
+    def start(self):
+        self.srv = uvicorn.Server(uvicorn.Config(self.make(), host="127.0.0.1", port=self.port, log_level="error"))
+        self.thread = threading.Thread(target=self.srv.run, daemon=True)
+        self.thread.start()
+        for _ in range(100):
+            if self.srv.started:
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"server on {self.port} didn't start")
+
+    def stop(self):
+        self.srv.should_exit = True
+        self.thread.join(10)
+
+
+hub = Running(lambda: hub_app, HUB_PORT)
+web = Running(web_app, WEB_PORT)
+URL = f"http://127.0.0.1:{WEB_PORT}/"
+by_title = lambda t: next((x for x in notes.list() if x["title"] == t), None)
+
+with sync_playwright() as p:
+    try:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"skipped: Edge didn't start for Playwright ({type(e).__name__})")
+        sys.exit(0)
+    ctx = browser.new_context()
+    ctx.add_init_script("localStorage.setItem('noteMode', 'edit')")  # the Markdown box: simplest to type into
+    page = ctx.new_page()
+    page.on("dialog", lambda d: d.accept())
+    page.goto(URL + "#/notes")
+    page.wait_for_selector(".note-list")
+    ok(page.evaluate("navigator.serviceWorker.ready.then(() => true)"), "the service worker is installed")
+
+    # a note made and saved while everything is up
+    page.click("button:text-is(\"New note\")")
+    page.wait_for_selector(".ed-title")
+    page.fill(".ed-title", "Packing list")
+    page.fill(".ed-body", "- passport")
+    page.wait_for_selector("text=/Saved \\d/", timeout=10000)
+    packing = by_title("Packing list")
+    ok(packing and packing["id"] in page.url, "online: the note is on the server with the id the page made")
+
+    # ---- the whole server goes down
+    web.stop()
+    hub.stop()
+    page.goto(URL + "#/today")
+    page.reload()
+    page.wait_for_selector("text=Notes still work without the server", timeout=15000)
+    ok(True, "with the server down the app still opens (from sw.js) and points to Notes")
+    page.goto(URL + "#/notes")
+    page.wait_for_selector(".offline-note", timeout=10000)
+    ok(page.is_visible(f'.note-item[data-id="{packing["id"]}"]'), "the note list kept on this device is shown")
+
+    page.click("button:text-is(\"New note\")")
+    page.wait_for_selector(".ed-title")
+    ok("Not on the server yet" in page.inner_text(".ed-meta"), "a new note starts on this device")
+    page.fill(".ed-title", "Written offline")
+    page.fill(".ed-body", "- buy stamps\n- call the plumber")
+    page.wait_for_selector("text=Kept on this device")
+    offline_id = page.url.split("id=")[1]
+
+    page.click(f'.note-item[data-id="{packing["id"]}"]')
+    page.wait_for_function("document.querySelector('.ed-title')?.value === 'Packing list'")
+    ok("copy kept on this device" in page.inner_text(".ed-offline"), "a note opened before opens from this device")
+    ok(page.input_value(".ed-body") == "- passport", "with its text")
+    page.fill(".ed-body", "- passport\n- charger")
+    page.wait_for_timeout(300)
+
+    page.goto(URL + "#/today")
+    page.wait_for_selector("#sync:not([hidden])")
+    ok(page.inner_text("#sync") == "2 notes waiting to sync", "the top bar counts what's waiting")
+    page.reload()  # the browser closed and opened again
+    page.wait_for_selector("#sync:not([hidden])", timeout=15000)
+    ok(page.inner_text("#sync") == "2 notes waiting to sync", "still waiting after a reload: nothing was lost")
+    ok(by_title("Written offline") is None, "nothing reached the server while it was down")
+
+    # ---- the server comes back
+    hub.start()
+    web.start()
+    page.wait_for_selector("#sync", state="hidden", timeout=30000)
+    w = notes.get(offline_id)
+    ok(w["title"] == "Written offline" and w["body"] == "- buy stamps\n- call the plumber",
+       "the note written offline is on the server, with the id it had")
+    ok(notes.get(packing["id"])["body"] == "- passport\n- charger", "the change to the older note too")
+
+    # ---- only the hub goes down: the web server answers 502
+    page.goto(URL + f"#/notes?id={packing['id']}")
+    page.wait_for_selector(".ed-body")
+    page.wait_for_timeout(500)
+    hub.stop()
+    page.fill(".ed-body", "- passport\n- charger\n- umbrella")
+    page.wait_for_selector("text=Can't reach the server: kept on this device", timeout=10000)
+    ok(True, "hub down (502): the editor says the text is kept on this device")
+    hub.start()
+    page.wait_for_selector("text=/Saved \\d/", timeout=20000)
+    ok(notes.get(packing["id"])["body"].endswith("- umbrella"), "and saves it by itself when the hub is back")
+
+    # ---- changed elsewhere while this device was offline: a choice, not an overwrite
+    hub.stop()
+    web.stop()
+    page.fill(".ed-body", "- passport\n- charger\n- umbrella\n- my offline line")
+    page.wait_for_selector("text=Can't reach the server: kept on this device", timeout=10000)
+    page.goto(URL + "#/today")
+    notes.update(packing["id"], {"body": "- passport\n- changed on the phone"})
+    hub.start()
+    web.start()
+    page.wait_for_selector("#sync.warn", timeout=30000)
+    ok(page.inner_text("#sync") == "1 note needs you", "the top bar says a note needs a choice")
+    ok(notes.get(packing["id"])["body"] == "- passport\n- changed on the phone", "the other change wasn't overwritten")
+    page.goto(URL + "#/notes")
+    page.wait_for_selector("text=needs a choice")
+    page.click(f'.note-item[data-id="{packing["id"]}"]')
+    page.wait_for_function("document.querySelector('.ed-title')?.value === 'Packing list'")
+    page.wait_for_selector(".ed-conflict:not([hidden])", timeout=10000)
+    ok(page.input_value(".ed-body").endswith("- my offline line"), "opening it shows the conflict, with this device's text")
+    page.click("text=Keep mine")
+    page.wait_for_selector("text=/Saved \\d/", timeout=10000)
+    ok(notes.get(packing["id"])["body"].endswith("- my offline line"), "Keep mine saves it")
+    ok(page.evaluate("Object.keys(JSON.parse(localStorage.getItem('notesPending.v1') || '{}')).length") == 0,
+       "nothing is left waiting on the device")
+    browser.close()
+
+print("all notes-offline checks passed")

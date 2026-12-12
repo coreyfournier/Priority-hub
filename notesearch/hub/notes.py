@@ -120,13 +120,28 @@ class NoteStore:
         return n
 
     def create(self, data: dict, by: str = "", token: str = "") -> dict:
+        """A new note. The page may choose the id (in the usual n_YYYYMMDD_xxxxxx form) and the time it was created,
+        so a note written offline keeps its link and its time when it reaches the server. Sending the same id again
+        (an answer lost on the way back) changes nothing: the note that has it comes back with existed: true, and the
+        page compares its created time to tell its own note from another one."""
         now = time.time()
-        note_id = f"n_{datetime.now(self.tz):%Y%m%d}_{secrets.token_hex(3)}"
-        meta = {"title": "", "notebook": "", "tags": [], "created": now, "modified": now, "edited_by": by,
+        note_id, created = data.get("id"), data.get("created")
+        if note_id is None:
+            note_id = f"n_{datetime.now(self.tz):%Y%m%d}_{secrets.token_hex(3)}"
+        elif not isinstance(note_id, str) or not _ID.fullmatch(note_id):
+            raise NoteError("id must look like n_20261211_a1b2c3")
+        if created is None:
+            created = now
+        elif isinstance(created, bool) or not isinstance(created, (int, float)) or not now - 366 * 86400 <= created <= now + 86400:
+            raise NoteError("created must be a time within the last year")
+        meta = {"title": "", "notebook": "", "tags": [], "created": float(created), "modified": now, "edited_by": by,
                 "edited_token": token}
         meta.update(self._clean(data))
         with self.lock:
-            self._path(note_id).write_text(_front(meta, data.get("body") or ""), encoding="utf-8")
+            path = self._path(note_id)
+            if path.exists():
+                return self.get(note_id) | {"existed": True}
+            path.write_text(_front(meta, data.get("body") or ""), encoding="utf-8")
         self.on_change()
         return self.get(note_id)
 
