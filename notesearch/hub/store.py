@@ -65,6 +65,7 @@ CONNECTOR_TYPES = {
 
 HUB_DEFAULTS = {
     "index_notes": False,      # the new note store is not searched until this is turned on
+    "index_note_station": True,  # Note Station's notes are read and searched (off: left out, and removed from search)
     "mcp_write_notes": False,  # Claude may create notes and add to them through the MCP tools (never delete)
     "mcp_focus_actions": False,  # Claude may mark Focus items done, snooze, pin or prioritize them, and add notes to them
     "index_connectors": {},    # connector name -> bool (default True: ingested items are searched)
@@ -104,7 +105,7 @@ HUB_DEFAULTS = {
 # settings shared by everyone (stored under user 0): which models and endpoints run, and how the hub is reached.
 # Only an admin changes them. Every other setting is each person's own.
 SYSTEM_SETTINGS = {"review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps", "watch_minutes",
-                   "agent_hub_url", "coding_endpoint", "coding_model"}
+                   "agent_hub_url", "coding_endpoint", "coding_model", "index_note_station"}
 
 
 

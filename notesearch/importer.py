@@ -6,7 +6,10 @@ Each Note Station note becomes <id>.md in the target folder, in the note store's
 with its attachments in files/<id>/. The note keeps its notebook, tags and dates, and records where it came from
 (source: notestation:<id>), so running the import again updates notes that changed in Note Station instead of
 duplicating them; a note edited in the target since it was imported is left alone and reported. Note Station's
-standalone to-dos are added to the note they're linked to, or to one "To-dos from Note Station" note.
+standalone to-dos are added to the note they're linked to, or to one "To-dos from Note Station" note. A daily note
+(titled "Daily 12/9/26", or with only a date in the "Daily Notes" notebook) gets that day (front matter day:), so the
+Day page uses it as the day's note; when a day has two, the first written gets it, and a day that already has a note
+in the target keeps that one.
 
 Encrypted notes (their text can't be read) and trashed notes are skipped and listed in the report. Note Station is
 only read, never changed.
@@ -20,7 +23,7 @@ import re
 import shutil
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -28,6 +31,8 @@ from .hub.notes import _front, _parse
 from .notestation import NoteStationFiles
 
 STATE = ".import-state.json"   # in the target: Note Station id -> {note_id, signature, modified}
+FORMAT = "2"                    # a new value writes every imported note again (unless edited since); 2: daily notes' day
+_DAILY = re.compile(r"(?:daily(?:\s+notes?)?\s*[-:]?\s*)?(?:(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})|(\d{4})-(\d{2})-(\d{2}))", re.I)
 _SAFE = re.compile(r"[^\w.\- ]+")
 
 
@@ -262,6 +267,23 @@ def _note_id(ns_id: str, created: float) -> str:
     return f"n_{day}_{hashlib.sha1(ns_id.encode()).hexdigest()[:6]}"
 
 
+def _day_of(title: str, notebook: str) -> str | None:
+    """The day a daily note is for (YYYY-MM-DD): its title is "Daily <date>", or just a date in a Daily notebook."""
+    title = " ".join((title or "").split())
+    m = _DAILY.fullmatch(title)
+    if not m or not (title.lower().startswith("daily") or "daily" in (notebook or "").lower()):
+        return None
+    if m.group(1):
+        month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        year += 2000 if year < 100 else 0
+    else:
+        year, month, day = int(m.group(4)), int(m.group(5)), int(m.group(6))
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
 def _file_name(name: str, used: set[str]) -> str:
     base = _SAFE.sub("_", name or "file").strip(" .")[:100] or "file"
     stem, dot, ext = base.rpartition(".")
@@ -285,10 +307,27 @@ def run(src: Path, dest: Path, log=print) -> dict:
     todos = [it for it in items.values() if it.category == "todo" and not it.recycled]
     report = {"started": time.time(), "source": str(src), "target": str(dest), "notes": 0, "new": 0, "updated": 0,
               "unchanged": 0, "edited_since_import": [], "encrypted": [], "trashed": 0, "attachments": 0,
-              "missing_attachments": [], "todos": len(todos), "features": {}, "spot_check": []}
+              "missing_attachments": [], "todos": len(todos), "features": {}, "spot_check": [], "daily_notes": 0,
+              "days_taken": []}
     todos_by_note = {}
     for t in todos:
         todos_by_note.setdefault(t.todo.get("note_id") or "", []).append(t)
+    # daily notes: one per day; a day that already has a note of its own in the target keeps it
+    taken = set()
+    for p in dest.glob("*.md"):
+        m, _ = _parse(p.read_text(encoding="utf-8"))
+        if m.get("day") and not str(m.get("source") or "").startswith("notestation:"):
+            taken.add(str(m["day"]))
+    day_of = {}
+    for ns_id, it in sorted(items.items(), key=lambda kv: (kv[1].ctime or 0, kv[0])):
+        if it.category != "note" or it.recycled or it.encrypted:
+            continue
+        day = _day_of(it.title, notebooks.get(it.parent_id or "", ""))
+        if day and day in taken:
+            report["days_taken"].append(f"{it.title}: {day} already has a daily note")
+        elif day:
+            taken.add(day)
+            day_of[ns_id] = day
 
     for ns_id, it in sorted(items.items()):
         if it.category != "note":
@@ -300,7 +339,7 @@ def run(src: Path, dest: Path, log=print) -> dict:
         if it.encrypted:
             report["encrypted"].append(it.title or ns_id)
             continue
-        signature = ns.signature(ns_id) + "|" + str(len(todos_by_note.get(ns_id, [])))
+        signature = f"{ns.signature(ns_id)}|{len(todos_by_note.get(ns_id, []))}|{FORMAT}|{day_of.get(ns_id, '')}"
         prior = state.get(ns_id)
         note_id = prior["note_id"] if prior else _note_id(ns_id, it.ctime)
         path = dest / f"{note_id}.md"
@@ -347,6 +386,9 @@ def run(src: Path, dest: Path, log=print) -> dict:
             report["features"][f] = report["features"].get(f, 0) + 1
         meta = {"title": it.title or "Untitled", "notebook": notebooks.get(it.parent_id or "", ""), "tags": it.tags,
                 "created": float(it.ctime or it.mtime), "modified": float(it.mtime), "source": f"notestation:{ns_id}"}
+        if ns_id in day_of:
+            meta["day"] = day_of[ns_id]
+            report["daily_notes"] += 1
         path.write_text(_front(meta, body), encoding="utf-8")
         state[ns_id] = {"note_id": note_id, "signature": signature, "modified": meta["modified"]}
         report["updated" if prior else "new"] += 1
@@ -371,7 +413,7 @@ def run(src: Path, dest: Path, log=print) -> dict:
     log(f"{report['notes']} notes: {report['new']} new, {report['updated']} updated, {report['unchanged']} unchanged, "
         f"{len(report['edited_since_import'])} edited since import (left alone), {len(report['encrypted'])} encrypted "
         f"(skipped), {report['trashed']} in the trash (skipped); {report['attachments']} attachments, "
-        f"{len(report['missing_attachments'])} missing; {report['todos']} to-dos")
+        f"{len(report['missing_attachments'])} missing; {report['todos']} to-dos; {report['daily_notes']} daily notes")
     return report
 
 

@@ -26,6 +26,7 @@ class FocusRepository(Protocol):
     def all_notes(self, user: int) -> list[dict]: ...  # oldest first
     def done_between(self, user: int, start: float, end: float) -> list[dict]: ...  # key, title, done_at
     def notes_between(self, user: int, start: float, end: float) -> list[dict]: ...  # id, key, title, text, created
+    def move_keys(self, user: int, moves: dict[str, str]) -> dict[str, int]: ...  # old key -> new key; rows moved
     # what each email or chat day says for Focus, worked out once per version of the item (hub/priority.py)
     def signals(self, user: int, item_ids: list[str]) -> dict[str, dict]: ...  # item id -> hash, fp, facts
     def save_signals(self, user: int, rows: list[dict]) -> None: ...  # item_id, hash, fp, occurred, facts
@@ -120,6 +121,25 @@ class SqliteFocus:
             if fields:
                 c.execute(f"UPDATE priority_state SET {', '.join(f'{k} = ?' for k in fields)} WHERE user_id = ? "
                           "AND key = ?", (*fields.values(), user, key))
+
+    def move_keys(self, user: int, moves: dict[str, str]) -> dict[str, int]:
+        """Give items new keys (their to-do moved to another note), keeping what was done about them: state (unless
+        the new key already has its own), when it was first seen (the earlier, so it isn't announced as new again)
+        and its notes."""
+        moved = {"state": 0, "seen": 0, "notes": 0}
+        with self.db.tx() as c:
+            for old, new in moves.items():
+                if old == new:
+                    continue
+                moved["state"] += c.execute("UPDATE OR IGNORE priority_state SET key = ? WHERE user_id = ? AND key = ?",
+                                            (new, user, old)).rowcount
+                if c.execute("SELECT 1 FROM priority_seen WHERE user_id = ? AND key = ?", (user, old)).fetchone():
+                    c.execute("DELETE FROM priority_seen WHERE user_id = ? AND key = ?", (user, new))
+                    moved["seen"] += c.execute("UPDATE priority_seen SET key = ? WHERE user_id = ? AND key = ?",
+                                               (new, user, old)).rowcount
+                moved["notes"] += c.execute("UPDATE priority_notes SET key = ? WHERE user_id = ? AND key = ?",
+                                            (new, user, old)).rowcount
+        return moved
 
     def ratings(self, user: int, hashes: list[str]) -> dict[str, dict]:
         if not hashes:

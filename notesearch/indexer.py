@@ -75,7 +75,11 @@ class Indexer:
     def sync(self) -> bool:
         """Bring everything up to date. Returns True when a new snapshot was published."""
         started = time.monotonic()
-        ids = self.files.list_ids()
+        hub_id = sources.snapshot_id(self.hub_dir)
+        # Note Station turned off in the hub (Settings › Sources): none of its items are read, so every one indexed
+        # before is removed below like a deleted note; turned on again, they are all read again
+        note_station = sources.load_settings(self.hub_dir, hub_id).get("note_station", "on") != "off"
+        ids = self.files.list_ids() if note_station else []
         current = {i: self.files.signature(i) for i in ids}
         known = self.notes.item_signatures()
         changed = {i for i, sig in current.items() if known.get(i) != sig}
@@ -88,7 +92,9 @@ class Indexer:
         hub_known = self.notes.item_ids("hub")
         changed -= hub_known
         removed -= hub_known
-        hub_id = sources.snapshot_id(self.hub_dir)
+        if note_station != (self.notes.get_meta("note_station", "on") != "off") and (changed or removed):
+            log.info("Note Station turned %s: %s %d items", *(("on", "adding", len(changed)) if note_station
+                                                            else ("off", "removing", len(removed))))
         hub_changed = hub_id != self.notes.get_meta("hub_snapshot", "")
         enrich_id = self._enrichment_snapshot_id()
         enrichment_changed = enrich_id != self.notes.get_meta("enrich_snapshot")
@@ -158,6 +164,7 @@ class Indexer:
             log.exception("updating sensitive documents failed; keeping the previous ones")
         self.notes.set_meta("enrich_snapshot", enrich_id)
         self.notes.set_meta("attached_pdfs", ATTACHED_PDFS)
+        self.notes.set_meta("note_station", "on" if note_station else "off")
         self.notes.commit()
 
         self.index.update(self.notes, touched - removed, removed)

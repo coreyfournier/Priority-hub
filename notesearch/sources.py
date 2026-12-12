@@ -43,6 +43,11 @@ def load_overrides(hub_dir: Path, snap_id: str) -> list[dict]:
     return sources_snapshot.link_overrides(_path(hub_dir, snap_id)) if snap_id else []
 
 
+def load_settings(hub_dir: Path, snap_id: str) -> dict[str, str]:
+    """What the hub asks of the indexer, e.g. note_station: on or off."""
+    return sources_snapshot.settings(_path(hub_dir, snap_id)) if snap_id else {}
+
+
 def load_marks(hub_dir: Path, snap_id: str) -> dict[tuple[int, str], str]:
     """The user's sensitivity marks, published by the hub: (user_id, doc_id) -> sensitive or clear."""
     return sources_snapshot.marks(_path(hub_dir, snap_id)) if snap_id else {}

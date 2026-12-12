@@ -217,6 +217,10 @@ Note Station is the current note source, and the plan is to make it optional:
   searched by default yet (**Settings › Sources › Search the new notes**). It works when the server can't be reached:
   new notes and changes are kept in the browser and saved when it's back. Once it's solid, Priority Hub can stand on its
   own without Note Station, and other note sources (Obsidian folders, plain Markdown) become straightforward to add.
+- **Moving off Note Station** is built: the importer copies every note into the Notes tab (daily notes become the Day
+  page's notes), Focus keeps what you did about to-dos that moved, and **Settings › Sources › Search Note Station
+  notes** (admin) turns Note Station off. Its notes then leave search, and turning it on again brings them back.
+  The steps are in [ARCHITECTURE.md](ARCHITECTURE.md#moving-off-note-station).
 - **Packaging:** today setup means building images on the NAS. Published images and a setup that doesn't assume a
   Synology are on the list.
 - **Ideas not built yet:** an inbox of questions and requests extracted from incoming items, and a decision log.

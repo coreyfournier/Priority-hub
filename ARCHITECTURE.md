@@ -699,6 +699,11 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
   - **Everything else** is split by length.
 
   Each document's `url` links to the original, and search can filter by the new kinds.
+- **Settings for the indexer** travel in the same snapshot (table `settings`). `note_station` is `off` when the
+  shared setting `index_note_station` is off (Settings › Sources, admins only). The indexer then lists no Note Station
+  items, so everything it indexed from Note Station is removed like deleted notes: documents, sections, notebooks and
+  attached documents. It doesn't read the Note Station folder at all while off. Turned on again, every item is read
+  again; enrichment is kept by the enricher, so that is quick.
 - **The new note store** (`notesearch/hub/notes.py`) keeps one Markdown file per note under `hub-data/notes`, with
   front matter (title, notebook, tags, created, modified), attachments in `files/<id>/`, the last 50 versions in
   `.history/<id>/`, and deleted notes in `.trash/`. Saves carry the version they started from, so concurrent edits are
@@ -747,6 +752,24 @@ the hub's code.db holds the repository catalog and the code of searchable reposi
 - **Why not a separate code-search service:** Sourcebot (built on Zoekt) was considered. It would add three
   containers (Sourcebot, Postgres and Redis, with at least 4 GB) and need API keys created in its own UI. It remains
   an option for regex and symbol navigation later.
+
+### Moving off Note Station
+
+1. **Import:** `python -m notesearch.importer --from /notes --to /hub-data/notes` (with the hub stopped, since it
+   writes into the Notes tab's folder). Each note becomes `<id>.md` with its notebook, tags, dates, attachments and
+   linked to-dos, and keeps `source: notestation:<id>`. `.import-state.json` maps Note Station ids to note ids, so a
+   rerun updates changed notes and leaves ones edited since alone. A daily note gets front matter `day:`, so the Day
+   page uses it. That means a title like `Daily 12/9/26`, or just a date in a "Daily Notes" notebook. One note per
+   day; a day that already has a Day page note keeps it.
+2. **Focus carry-over, record:** to-do keys hash the section id, which changes when a note moves. Before switching,
+   `POST /priorities/carry-over {"step": "record"}` lists the open to-dos Focus has state, a first-seen time or
+   notes for, with each one's note and text.
+3. **Switch:** turn on `index_notes` and turn off `index_note_station`, then wait for the indexer.
+4. **Focus carry-over, apply:** `POST /priorities/carry-over {"step": "apply", "entries": [...]}` (`"dry_run": true`
+   to preview). Each to-do is matched in its new note through `.import-state.json` and the same text, or by text alone
+   when only one open to-do has it. Its state moves unless the new key has its own, and it keeps the earlier first-seen
+   time so it isn't announced again. Its notes move too. The result lists what couldn't be matched; the move is in the
+   change log. Claude can't call it.
 
 ## PR reviews
 

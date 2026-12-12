@@ -36,6 +36,7 @@ log = logging.getLogger("notesearch.hub")
 
 BANDS = (("P1", 70), ("P2", 45), ("P3", 25), ("P4", 0))
 BAND_SCORE = {"P1": 85.0, "P2": 57.0, "P3": 35.0, "P4": 15.0}
+CARRY_DAYS = 3650  # carrying Focus over to moved to-dos looks at open to-dos from this many days (search lists 200 at most)
 URGENT_WORDS = ["urgent", "asap", "as soon as possible", "immediately", "blocker", "blocking", "outage", "incident", "prod down",
                 "sev1", "sev 1", "p0", "p1", "escalat", "critical", "deadline", "overdue", "customer impact",
                 "compliance", "audit", "security"]
@@ -294,8 +295,8 @@ class Priorities:
 
     # ------------------------------------------------------------ candidates
 
-    def _todos(self) -> list[dict]:
-        days = int(self.settings_fn().get("priority_days", 30))
+    def _todos(self, days: int | None = None) -> list[dict]:
+        days = days or int(self.settings_fn().get("priority_days", 30))
         try:
             headers = self._search_headers()
             r = httpx.get(f"{self.search_url}/api/v1/todos", params={"days": days, "limit": 200}, headers=headers,
@@ -317,6 +318,44 @@ class Priorities:
                         "date": t["created"], "due": t.get("due"), "people": [], "note_id": t["note_id"], "section_id": "",
                         "url": "", "waiting": False, "extra": {}})
         return out
+
+    # ------------------------------------------------------------ carrying Focus over when to-dos move
+
+    def carry_record(self) -> list[dict]:
+        """The open to-dos in notes that Focus has done something with (state, seen, notes), by key with their note
+        and text: taken before the notes move (e.g. from Note Station to the Notes tab), for carry_apply after."""
+        known = set(self.focus.states(self.user)) | set(self.focus.seen(self.user)) | set(self.focus.note_counts(self.user))
+        return [{"key": t["key"], "note_id": t["note_id"], "text": t["title"]}
+                for t in self._todos(days=CARRY_DAYS) if t["kind"] == "todo" and t["key"] in known]
+
+    def carry_apply(self, entries: list[dict], note_map: dict[str, str], dry_run: bool = False) -> dict:
+        """Move what Focus knows about each recorded to-do to the same to-do in its new note. note_map: old note id
+        -> new note id (as search knows them). Matched by note and text; failing that, by text alone when only one
+        open to-do has it."""
+        now = self._todos(days=CARRY_DAYS)
+        by_note, by_text = {}, {}
+        for t in now:
+            if t["kind"] == "todo":
+                by_note.setdefault((t["note_id"], t["title"]), []).append(t["key"])
+                by_text.setdefault(t["title"], []).append(t["key"])
+        moves, unmatched, used = {}, [], set()
+        for e in entries:
+            key, text = str(e.get("key") or ""), str(e.get("text") or "")
+            if not key.startswith("todo:"):
+                raise ValueError("each entry needs the key of a to-do (todo:...)")
+            new_note = note_map.get(str(e.get("note_id") or ""))
+            keys = [k for k in by_note.get((new_note, text), []) if k not in used] if new_note else []
+            if not keys and len(by_text.get(text, [])) == 1 and by_text[text][0] not in used:
+                keys = by_text[text]
+            if not keys or keys[0] == key:
+                if not keys:
+                    unmatched.append({"key": key, "text": text[:120]})
+                continue
+            moves[key] = keys[0]
+            used.add(keys[0])
+        moved = {"state": 0, "seen": 0, "notes": 0} if dry_run else self.focus.move_keys(self.user, moves)
+        return {"recorded": len(entries), "matched": len(moves), "moved": moved, "unmatched": unmatched,
+                "dry_run": dry_run}
 
     def _review_activity(self) -> list[dict]:
         """PR review threads that need you (a reply, or checking a change), and other new comments on watched PRs."""

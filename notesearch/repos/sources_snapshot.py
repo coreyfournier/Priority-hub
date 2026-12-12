@@ -28,6 +28,7 @@ CREATE TABLE docs (
 );
 CREATE TABLE link_overrides (user_id INTEGER, transcript_id TEXT, section_id TEXT, action TEXT);
 CREATE TABLE sensitivity_marks (user_id INTEGER, doc_id TEXT, mark TEXT);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- what the indexer should do (e.g. note_station)
 """
 DOC_COLUMNS = ("doc_id", "user_id", "source", "source_type", "kind", "title", "body", "format", "url", "container",
                "people", "occurred", "modified", "signature", "thread")
@@ -37,6 +38,7 @@ class SnapshotWriter(Protocol):
     def add_doc(self, values) -> None: ...  # in DOC_COLUMNS order (thread may be left off)
     def add_link_overrides(self, rows) -> None: ...  # (user_id, transcript_id, section_id, action)
     def add_marks(self, rows) -> None: ...  # (user_id, doc_id, mark)
+    def add_settings(self, values: dict) -> None: ...  # key -> text
     def close(self) -> None: ...
 
 
@@ -55,6 +57,9 @@ class SqliteSnapshotWriter:
 
     def add_marks(self, rows) -> None:
         self.conn.executemany("INSERT INTO sensitivity_marks VALUES (?, ?, ?)", rows)
+
+    def add_settings(self, values: dict) -> None:
+        self.conn.executemany("INSERT INTO settings VALUES (?, ?)", [(k, str(v)) for k, v in values.items()])
 
     def close(self) -> None:
         self.conn.commit()
@@ -101,5 +106,19 @@ def marks(path: Path) -> dict[tuple[int, str], str]:
         return {(r[0], r[1]): r[2] for r in conn.execute("SELECT user_id, doc_id, mark FROM sensitivity_marks")}
     except sqlite3.Error:
         return {}  # a snapshot from before marks existed
+    finally:
+        conn.close()
+
+
+def settings(path: Path) -> dict[str, str]:
+    """What the hub asks of the indexer (key -> text); {} for a snapshot from before settings existed."""
+    try:
+        conn = _open(path)
+    except sqlite3.Error:
+        return {}
+    try:
+        return {r[0]: r[1] for r in conn.execute("SELECT key, value FROM settings")}
+    except sqlite3.Error:
+        return {}
     finally:
         conn.close()

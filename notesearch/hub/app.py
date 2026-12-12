@@ -217,6 +217,7 @@ class Publisher:
                               float(n["created"]), float(n["created"]), f"{n['created']:.3f}|1"))
         snap.add_link_overrides(self.db.link_overrides())
         snap.add_marks(self.db.sensitivity_marks())
+        snap.add_settings({"note_station": "on" if self.db.settings()["index_note_station"] else "off"})
         snap.close()
         os.chmod(tmp / "sources.db", 0o644)
         os.chmod(tmp, 0o755)
@@ -1078,6 +1079,37 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             logged(request, "focus.state", str(b.get("key") or ""), json.dumps(changes)[:300])
         return JSONResponse({"ok": True})
 
+    async def prio_carry_over(request):
+        """Keep what Focus knows about to-dos whose notes move (Note Station -> the Notes tab): step "record" before
+        the move gives the entries; step "apply" after it, with them, moves each one's Focus state to the to-do's
+        new key (notes matched through the import's .import-state.json in the person's note folder)."""
+        p = S(request).priorities
+        if p is None:
+            return err("Focus is not configured", 503)
+        if request.headers.get("x-written-by"):
+            return err("carrying Focus over is not available to Claude", 403)
+        try:
+            b = await body_json(request)
+            if b.get("step") == "record":
+                return JSONResponse({"entries": await run_in_threadpool(p.carry_record)})
+            if b.get("step") != "apply":
+                raise ValueError('step must be "record" or "apply"')
+            entries = b.get("entries")
+            if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+                raise ValueError("entries must be the list step \"record\" gave")
+            root = getattr(S(request).notes, "root", None)
+            state_file = root / ".import-state.json" if root else None
+            if not state_file or not state_file.exists():
+                raise ValueError("no import in your note folder yet (.import-state.json): run the import first")
+            imported = json.loads(state_file.read_text(encoding="utf-8"))
+            note_map = {ns_id: scoped_id(U(request), f"hub:{v['note_id']}") for ns_id, v in imported.items()}
+            result = await run_in_threadpool(p.carry_apply, entries, note_map, bool(b.get("dry_run")))
+        except ValueError as e:
+            return err(str(e))
+        if not result["dry_run"]:
+            logged(request, "focus.carry_over", "", json.dumps({"matched": result["matched"], **result["moved"]}))
+        return JSONResponse(result)
+
     async def prio_notes(request):
         if S(request).priorities is None:
             return err("Focus is not configured", 503)
@@ -1312,6 +1344,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/priorities/state", prio_state, methods=["POST"]),
         Route("/priorities/new", prio_new, methods=["GET"]),
         Route("/priorities/notify-test", prio_notify_test, methods=["POST"]),
+        Route("/priorities/carry-over", prio_carry_over, methods=["POST"]),
         Route("/priorities/notes", prio_notes, methods=["GET"]),
         Route("/priorities/notes", prio_note_add, methods=["POST"]),
         Route("/priorities/notes/{note_id:int}", prio_note_delete, methods=["DELETE"]),
