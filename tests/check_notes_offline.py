@@ -168,7 +168,7 @@ with sync_playwright() as p:
 
     page.click("button:text-is(\"New note\")")
     page.wait_for_selector(".ed-title")
-    ok("Not on the server yet" in page.inner_text(".ed-meta"), "a new note starts on this device")
+    ok("Not on the server yet" in page.inner_text(".ed-toolbar"), "a new note starts on this device")
     page.fill(".ed-title", "Written offline")
     page.fill(".ed-body", "- buy stamps\n- call the plumber")
     page.wait_for_selector("text=Kept on this device")
@@ -311,6 +311,13 @@ with sync_playwright() as p:
                 return { top: r.top, shown: document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b,
                          caret: document.activeElement.matches('.ed-body, [contenteditable="true"]') }; }''')
             ok(at["shown"] and 0 <= at["top"] < 260, f"{mode}, {size['width']}px wide: Bold is in view at the end of a long note ({at})")
+            page.focus(editor)
+            page.keyboard.type("z")
+            page.wait_for_function("document.querySelector('.ed-status').textContent === 'Editing…'", timeout=3000)
+            page.wait_for_function("/^Saved \\d/.test(document.querySelector('.ed-status').textContent)", timeout=10000)
+            seen = page.evaluate('''() => { const r = document.querySelector('.ed-status > *').getBoundingClientRect(), t = document.querySelector('.ed-toolbar').getBoundingClientRect();
+                return { top: r.top, right: r.right, shown: !!document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest('.ed-status'), tall: t.height }; }''')
+            ok(seen["shown"] and 0 <= seen["top"] < 300 and seen["right"] <= size["width"] and seen["tall"] < 130, f"{mode}, {size['width']}px wide: so is whether it's saved ({seen})")
             if size["width"] > 900 and mode == "visual":
                 side = "() => [document.querySelector('.notes-side .btn.primary').getBoundingClientRect().top, document.querySelector('.note-list').scrollTop]"
                 top, was = page.evaluate(side)

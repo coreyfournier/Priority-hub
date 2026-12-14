@@ -2447,13 +2447,13 @@ async function openEditor(main, id) {
     tool("•", "Bullet", () => lineStart("- "), () => vis.run("bullet")),
     tool("🔗", "Link", () => insert("[", "](https://)", "text"), () => { const href = askLink(); if (href) vis.run("link", { href }); }),
     tool("🖼", "Image or file", () => fileInput.click(), () => fileInput.click()),
-    h("span", { class: "grow" }), modeBtns);
+    h("span", { class: "ed-status", role: "status" }, status), modeBtns);  // here it's in view however long the note is
   panes.append(body, preview, visualHost);
   main.replaceChildren(
     h("div", { class: "ed-head" },
       h("button", { class: "btn small back", onclick: () => go("notes", {}) }, "‹ Notes"),
       veil(title, hubNoteDocId(id), true),
-      h("div", { class: "ed-meta" }, notebook, tags, status,
+      h("div", { class: "ed-meta" }, notebook, tags,
         n.edited_by === "claude" ? h("span", { class: "badge", title: "The last change came from Claude through the MCP tools; History has the version before it" }, "last change by Claude") : null,
         h("button", { class: "btn small", onclick: () => showHistory(main, id, body, changed) }, "History"),
         h("button", { class: "btn small", onclick: async () => {

@@ -297,6 +297,7 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 .ed-toolbar { display: flex; gap: 4px; align-items: center; margin-bottom: 6px; flex-wrap: wrap;
   position: sticky; top: 0; z-index: 4; background: var(--bg); padding: 6px 0; }  /* in view however long the note is */
 .ed-toolbar .tool { min-width: 34px; }
+.ed-status { flex: 1 1 150px; min-width: 0; text-align: right; padding: 0 8px; overflow-wrap: anywhere; }
 .grow { flex: 1; }
 .ed-panes { display: grid; gap: 12px; flex: 1 0 auto; min-height: 420px; }
 .ed-panes.split { grid-template-columns: 1fr 1fr; }
