@@ -233,6 +233,52 @@ with sync_playwright() as p:
     ok(notes.get(packing["id"])["body"].endswith("- my offline line"), "Keep mine saves it")
     ok(page.evaluate("Object.keys(JSON.parse(localStorage.getItem('notesPending.v1') || '{}')).length") == 0,
        "nothing is left waiting on the device")
+
+    # "/" opens search, except while typing: in the Visual editor (not a text box) it is just a character
+    page.click('.ed button[data-mode="visual"], button[data-mode="visual"]')
+    page.wait_for_selector('[contenteditable="true"]', timeout=20000)
+    page.click('[contenteditable="true"]')
+    page.keyboard.press("Control+End")
+    page.keyboard.type(" due 12/14")
+    ok("#/notes" in page.url and "due 12/14" in page.inner_text('[contenteditable="true"]'), "/ can be typed in the Visual editor")
+    page.evaluate("document.activeElement.blur()")
+    page.keyboard.press("Control+/")
+    ok("#/notes" in page.url, "Ctrl+/ is left to the browser")
+    # quick search: the header box, over whatever page is open (search itself is stood in for: there's no index here)
+    asked = []
+
+    def answer(route):
+        asked.append(route.request.url)
+        hit = lambda i: {"note_id": f"hub:n_2026120{i}_aaaaaa", "section_id": f"s{i}", "title": f"Result {i}", "heading": "", "kind": "note",
+                         "date": "2026-12-01", "notebook": "Work", "snippet": "the **match** here", "people": [], "summary": ""}
+        route.fulfill(json={"results": [hit(1), hit(2)], "total": 2, "more": False, "facets": {}})
+
+    page.route("**/api/v1/search?*", answer)
+    before = page.url
+    page.keyboard.press("/")
+    ok(page.evaluate("document.activeElement.id") == "quick-q" and page.url == before, "/ goes to the quick search, the page stays")
+    page.keyboard.type("match")
+    page.wait_for_selector("#quick-list li:nth-child(2)", timeout=5000)
+    ok(len(asked) == 1 and page.inner_text("#quick-list li:first-child mark") == "match", "results as you type, one request per pause")
+    page.keyboard.press("Escape")
+    ok(page.is_hidden("#quick-drop"), "Escape closes it")
+    page.click('[contenteditable="true"]')
+    page.keyboard.press("Control+k")
+    ok(page.evaluate("document.activeElement.id") == "quick-q", "Ctrl+K works while typing in a note")
+    page.keyboard.press("Escape")
+    ok(page.evaluate("document.activeElement.isContentEditable"), "and Escape goes back to the note")
+    page.keyboard.press("Control+k")
+    page.wait_for_selector("#quick-drop:not([hidden])", timeout=5000)
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Enter")
+    page.wait_for_function("location.hash.includes('note=hub%3An_20261202_aaaaaa')", timeout=5000)
+    ok("#/notes" in page.url and "due 12/14" in page.inner_text('[contenteditable="true"]'), "Enter opens the chosen result beside the page")
+    page.keyboard.press("Control+k")
+    page.keyboard.press("Control+Enter")
+    page.wait_for_function("location.hash.startsWith('#/search?q=match')", timeout=5000)
+    ok(True, "Ctrl+Enter opens the Search page with the words")
+    page.set_viewport_size({"width": 400, "height": 800})
+    ok(page.is_hidden("#quick"), "phones keep to the Search page")
     browser.close()
 
 print("all notes-offline checks passed")

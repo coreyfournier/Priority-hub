@@ -22,6 +22,11 @@
     </button>
     <a class="brand" href="#/today">Priority Hub</a>
     <nav class="crumbs" id="crumbs" aria-label="Where you are"></nav>
+    <div class="quick" id="quick" role="search">
+      <input id="quick-q" type="search" autocomplete="off" spellcheck="false" placeholder="Quick search" title="Press / or Ctrl+K"
+        aria-label="Quick search" role="combobox" aria-expanded="false" aria-controls="quick-list" aria-autocomplete="list">
+      <div class="quick-drop" id="quick-drop" hidden><ul id="quick-list" role="listbox" aria-label="Results"></ul><div class="quick-foot muted small" id="quick-foot"></div></div>
+    </div>
     <span class="status" id="status" title="Index snapshot"></span>
     <a class="sync-pill" id="sync" href="#/notes" hidden></a>
   </header>

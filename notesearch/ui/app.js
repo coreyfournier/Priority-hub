@@ -4920,6 +4920,58 @@ async function status() {
   } catch { document.getElementById("status").textContent = "index unavailable"; }
 }
 
+// ---------------------------------------------------------------- quick search (the box in the header; hidden on phones)
+// Results drop down under it and open in the reading pane, so the page underneath stays. The Search page has the filters.
+const quick = (() => {
+  const box = document.getElementById("quick"), input = document.getElementById("quick-q");
+  const drop = document.getElementById("quick-drop"), list = document.getElementById("quick-list"), foot = document.getElementById("quick-foot");
+  let hits = [], at = 0, asked = 0, timer, back = null;
+  const open = on => { drop.hidden = !on; input.setAttribute("aria-expanded", String(on)); };
+  const close = () => { clearTimeout(timer); asked++; open(false); };
+  const choose = i => {
+    at = i;
+    [...list.children].forEach((li, n) => { li.setAttribute("aria-selected", String(n === i)); if (n === i) li.scrollIntoView({ block: "nearest" }); });
+    if (list.children[i]) input.setAttribute("aria-activedescendant", list.children[i].id); else input.removeAttribute("aria-activedescendant");
+  };
+  const all = () => { const q = input.value.trim(); close(); input.blur(); go("search", { q }); };
+  const pick = i => { const hit = hits[i]; if (!hit) return; close(); input.blur(); openNote(hit.note_id, hit.section_id); };
+  const say = (text, link) => { foot.replaceChildren(text, link ? h("button", { class: "link", type: "button", onclick: all }, "See all (Ctrl+Enter)") : ""); open(true); };
+  async function search() {
+    const q = input.value.trim(), mine = ++asked;
+    hits = [];
+    if (q.length < 2) { list.replaceChildren(); return open(false); }
+    try {
+      const r = await api("/search", { q, limit: 8 });
+      if (mine !== asked) return;  // typed on since
+      hits = r.results;
+      list.replaceChildren(...hits.map((hit, i) => h("li", { id: `quick-${i}`, role: "option", onmousemove: () => { if (at !== i) choose(i); }, onclick: () => pick(i) },
+        h("div", { class: "quick-title" }, veil([hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""], hit.note_id, true, true)),
+        h("div", { class: "muted small" }, [kindLabel(hit.kind), fmtDate(hit.date), hit.notebook].filter(Boolean).join(" · ")),
+        hit.snippet ? h("div", { class: "snippet small" }, veil([marked(hit.snippet)], hit.note_id, true, true)) : null)));
+      choose(0);
+      say(hits.length ? `${r.total} matching. ` : "Nothing matched. ", true);
+    } catch (err) {
+      if (mine !== asked) return;
+      list.replaceChildren(); say(err.message);
+    }
+  }
+  input.addEventListener("input", () => { clearTimeout(timer); asked++; hits = []; timer = setTimeout(search, 200); });
+  input.addEventListener("focus", () => { if (input.value.trim().length > 1 && drop.hidden) search(); });
+  input.addEventListener("keydown", e => {
+    if (e.isComposing) return;
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && hits.length) {
+      e.preventDefault(); choose((at + (e.key === "ArrowDown" ? 1 : hits.length - 1)) % hits.length);
+    } else if (e.key === "Enter") { e.preventDefault(); e.ctrlKey || e.metaKey ? all() : pick(at); }
+    else if (e.key === "Escape") {
+      e.preventDefault(); e.stopPropagation(); close(); input.blur();
+      if (back && document.contains(back)) back.focus();  // where you were, e.g. in a note
+    }
+  });
+  document.addEventListener("pointerdown", e => { if (!box.contains(e.target)) close(); });
+  return { shown: () => box.offsetParent !== null,
+    focus: () => { if (document.activeElement !== input) back = document.activeElement; input.focus(); input.select(); } };
+})();
+
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && !drawer.hidden) return setMenu(false);
   if (e.key === "Escape") {
@@ -4927,8 +4979,15 @@ document.addEventListener("keydown", e => {
     if (box) return box.remove();
     if (!notePane.hidden) closeNote();
   }
-  if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+  const on = document.activeElement;  // typing somewhere: a text box, or an editor such as the notes' Visual mode
+  const typing = on && (/INPUT|TEXTAREA|SELECT/.test(on.tagName) || on.isContentEditable);
+  if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && quick.shown()) {
     e.preventDefault();
+    return quick.focus();  // also while typing in a note
+  }
+  if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    if (quick.shown() && route().view !== "search") return quick.focus();
     if (route().view !== "search") go("search", {});
     setTimeout(() => document.querySelector(".searchbar input")?.focus(), 0);
   }
