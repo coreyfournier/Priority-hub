@@ -22,6 +22,7 @@ class Events:
     def __init__(self):
         self._subs: dict[int, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self._lock = threading.Lock()
+        self.arrived = threading.Event()  # messages came in (anyone's): the Focus check looks at once
 
     def subscribe(self, user: int) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue]:
         sub = (asyncio.get_running_loop(), asyncio.Queue(QUEUE_SIZE))

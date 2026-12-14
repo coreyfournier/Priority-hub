@@ -3860,7 +3860,28 @@ const LIVE_VIEWS = {  // what changed -> the pages that show it
   items: ["today", "focus", "metrics"], focus: ["focus"], notes: ["notes", "today", "focus", "todos"],
   reviews: ["reviews", "focus"], ask: ["ask"], today: ["today", "metrics"], documents: ["documents", "ask"], index: ["today", "todos", "browse", "people"],
 };
-const LIVE_BADGES = { focus: updateFocusBadge, reviews: updateReviewBadge };
+// A desktop alert for new Focus items in the chosen bands, from any open page (Settings under Focus turns it on, per
+// browser). The server says when ("focus"); one alert however many pages are open (tag).
+const deskAlerts = {
+  can: () => "Notification" in window && isSecureContext,
+  on: () => deskAlerts.can() && Notification.permission === "granted" && localStorage.getItem("deskAlerts") === "on",
+  since: Date.now() / 1000,
+  async check() {
+    if (!deskAlerts.on()) return;
+    try {
+      const r = await api(`${HUB}/priorities/new`, { since: deskAlerts.since });
+      deskAlerts.since = r.now;
+      const keys = new Set(r.items.filter(i => r.notify.includes(i.band)).map(i => i.key));
+      if (!keys.size) return;
+      const items = (await api(`${HUB}/priorities`)).items.filter(i => keys.has(i.key));
+      if (!items.length) return;
+      const line = i => `${i.band}` + (r.details && !sensitiveOf(i.note_id) ? ` · ${i.title.slice(0, 120)}` : "");
+      const n = new Notification(items.length === 1 ? "New in Focus" : `${items.length} new in Focus`, { body: items.slice(0, 4).map(line).join("\n"), tag: "focus" });
+      n.onclick = () => { window.focus(); go("focus", {}); n.close(); };
+    } catch { /* the badge and the next event still show it */ }
+  },
+};
+const LIVE_BADGES = { focus: () => { updateFocusBadge(); deskAlerts.check(); }, reviews: updateReviewBadge };
 const LIVE_IDLE_MS = 15000;
 let liveStale = false, liveTimer = null, lastTouch = 0;
 ["pointerdown", "keydown", "wheel", "touchstart"].forEach(t => addEventListener(t, () => { lastTouch = Date.now(); }, { passive: true, capture: true }));
@@ -4687,6 +4708,15 @@ function focusSettings(s, aiOn) {
   const notifyBands = ["P1", "P2", "P3", "P4"].map(b => h("label", { class: "inline" }, h("input", { type: "checkbox", value: b, checked: (s.focus_notify || []).includes(b) }), " " + b));
   const hook = h("input", { placeholder: s.notify_webhook_set ? "set (type to replace; empty field keeps it)" : "https://ntfy.sh/your-private-topic", size: 40 });
   const hookNote = h("span", { class: "save-note" });
+  const details = h("input", { type: "checkbox", checked: s.focus_notify_details });
+  const deskNote = h("span", { class: "save-note" });
+  const desk = h("input", { type: "checkbox", checked: deskAlerts.on(), disabled: !deskAlerts.can(), onchange: async () => {
+    if (!desk.checked) { localStorage.setItem("deskAlerts", "off"); return flash(deskNote, "Off"); }
+    if (await Notification.requestPermission() !== "granted") { desk.checked = false; return flash(deskNote, "This browser blocks notifications from Priority Hub: allow them in its site settings", false); }
+    localStorage.setItem("deskAlerts", "on"); deskAlerts.since = Date.now() / 1000;
+    new Notification("Priority Hub", { body: "New Focus items show up like this.", tag: "focus" });
+    flash(deskNote, "On");
+  } });
   const watch = h("input", { value: (s.report_watch || []).join(", "), placeholder: "e.g. Anomaly Report, SQL Queries Report", size: 40 });
   const dayPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_day_pct });
   const weekPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_week_pct });
@@ -4702,7 +4732,11 @@ function focusSettings(s, aiOn) {
       h("a", { class: "small", href: "#/admin?section=ai" }, "All AI features and their models")),
     h("p", { class: "sub" }, "Automated reports in Teams chats (a message whose first line contains one of these): each is read once by the planner model (cached; counts toward spend), and its numbers are compared with the prior day's and the week-earlier report. A problem it flags, or a change over these thresholds, puts it in P1/P2; an all-clear stays in P4."),
     h("p", { class: "sub" }, "Tell me when a new item arrives: new items show a ", h("b", null, "New"), " tag and a count on the menu. ",
-      "To be told on your phone, send them to a notification address: the ntfy app (install it, subscribe to a private topic name, and use https://ntfy.sh/<that topic>) or a Teams workflow webhook. Notifications include item titles."),
+      "To be told on your phone, send them to a notification address: the ntfy app (install it, subscribe to a private topic name, and use https://ntfy.sh/<that topic>) or a Teams workflow webhook. Alerts go out within seconds of a message reaching Priority Hub."),
+    h("div", { class: "row" }, h("label", { class: "inline", title: deskAlerts.can() ? "" : "Browsers allow this only on an https address" }, desk,
+      " Desktop alerts in this browser, while a Priority Hub page is open" + (deskAlerts.can() ? "" : " (open Priority Hub at its https address to use this)")), deskNote),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Off: an alert says only the priority and what kind of item it is. ntfy.sh is a public service: anyone who knows the topic can read it." }, details,
+      " Put titles and text in the alerts (Focus items and PR comments)")),
     h("div", { class: "row" }, h("span", { class: "muted small" }, "Notify for new items in:"), ...notifyBands),
     h("div", { class: "row" }, h("label", { class: "grow" }, "Notification address", hook),
       h("button", { class: "btn small", type: "button", onclick: async () => {
@@ -4718,6 +4752,7 @@ function focusSettings(s, aiOn) {
         await send("PATCH", `${HUB}/admin/settings`, { vip_people: list(vips.value), urgent_words: list(words.value), my_names: list(myNames.value),
           priority_days: Number(days.value), priority_request_days: Number(reqDays.value), priority_ai: ai.checked,
           report_watch: list(watch.value), report_day_pct: Number(dayPct.value), report_week_pct: Number(weekPct.value),
+          focus_notify_details: details.checked,
           focus_notify: notifyBands.map(l => l.querySelector("input")).filter(i => i.checked).map(i => i.value),
           ...(hook.value.trim() ? { notify_webhook: hook.value.trim() } : {}) });
         flash(note, "Saved"); setTimeout(refresh, 400);

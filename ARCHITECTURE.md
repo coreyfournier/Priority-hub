@@ -883,6 +883,13 @@ rules. What depends on other messages (a chat answered on a later day, one item 
 which version of each chat day they have looked through (`report_scans`), and merged next steps are kept until the
 steps change.
 
+**Alerts for new items.** Ingested messages wake the Focus check (`focus_watch`): it waits until no batch has come for
+8 seconds, so one collector run gives one alert, then records what's new and announces the items in the `focus_notify`
+bands. It also runs every 5 minutes for what changes without a message (due dates, to-dos, next steps). An alert goes to
+`notify_webhook` (ntfy or a Teams workflow) and, as a desktop notification, to browsers that turned it on and have a page
+open (https only). It names just the priority and the kind of item unless `focus_notify_details` is on. One that can't be
+sent goes with the next check. How fast a message arrives depends on its collector: the Teams agent runs on a schedule.
+
 ## Next steps from meetings and notes
 
 The enricher's `next_steps` step reads every meeting transcript, plus meeting summaries that mention next steps

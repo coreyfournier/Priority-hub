@@ -976,12 +976,16 @@ class Priorities:
             self.on_change("focus")
         bands = set(self.settings_fn().get("focus_notify") or [])
         news = [i for i in fresh if i["band"] in bands]
-        if news and notify:
+        still = {i["key"] for i in items}  # an alert that couldn't be sent goes with the next check, while it matters
+        due = [i for i in getattr(self, "_unsent", []) if i["key"] in still] + news
+        if due and notify:
             try:
-                notify(news)
-                self.focus.mark_notified(self.user, [i["key"] for i in news], now)
-            except Exception:
-                log.exception("Focus notification failed")
+                notify(due)
+                self.focus.mark_notified(self.user, [i["key"] for i in due], now)
+                self._unsent = []
+            except Exception as e:
+                self._unsent = due[-50:]
+                log.warning("a Focus alert could not be sent (%s); trying again at the next check", type(e).__name__)
         return news
 
     def on_change(self, topic: str) -> None:

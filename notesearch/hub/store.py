@@ -89,6 +89,7 @@ HUB_DEFAULTS = {
     "urgent_words": [],            # extra words that mark something urgent
     "priority_ai": False,          # ask the planner model to rate urgency and importance (cached, metered)
     "priority_summary": True,
+    "focus_notify_details": False,  # put titles in those alerts (off: only the band and what kind of item it is)
     "focus_notify": ["P1", "P2"],  # announce new Focus items in these bands (through notify_webhook)      # summarize a chat or email when you open it in Focus (planner model, cached, metered)
     # automated reports in Teams chats: text their first line contains; each is read once (planner model, metered)
     "report_watch": ["Anomaly Report"],

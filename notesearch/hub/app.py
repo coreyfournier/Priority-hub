@@ -292,17 +292,34 @@ def send_notification(url: str, title: str, text: str, click: str = "") -> None:
         r.raise_for_status()
 
 
-def focus_watch(each, every: int = 300) -> None:
-    """Every few minutes, for each person (each() gives (priorities, settings_fn) pairs): note new Focus items, and
-    announce the ones in the chosen bands."""
-    time.sleep(90)  # after start-up
+FOCUS_SETTLE = 8  # seconds without another batch before new messages are checked, so one collector run is one alert
+
+
+def settle(arrived: threading.Event, quiet: float = FOCUS_SETTLE, longest: float = 45) -> None:
+    """Messages came in: wait until no more have for a moment (a collector sends several batches), but not for ever."""
+    end = time.monotonic() + longest
+    arrived.clear()
+    while time.monotonic() < end and arrived.wait(quiet):
+        arrived.clear()
+
+
+def focus_watch(each, arrived: threading.Event | None = None, every: int = 300, start: float = 90) -> None:
+    """When messages arrive (arrived), and every few minutes anyway (due dates, to-dos, next steps), for each person
+    (each() gives (priorities, settings_fn) pairs): note new Focus items, and announce those in the chosen bands."""
+    arrived = arrived or threading.Event()
+    time.sleep(start)  # after start-up
     while True:
         for priorities, settings_fn in each():
             try:
                 _focus_check(priorities, settings_fn)
             except Exception:
                 log.exception("checking Focus for new items failed")
-        time.sleep(every)
+        if arrived.wait(every):
+            settle(arrived)
+
+
+ALERT_KINDS = {"chat": "a Teams chat", "email": "an email", "todo": "a to-do", "next_step": "a next step", "report": "a report",
+               "ticket": "a ticket", "my_pr": "your pull request", "review_reply": "a PR comment"}
 
 
 def _focus_check(priorities, settings_fn) -> None:
@@ -311,7 +328,10 @@ def _focus_check(priorities, settings_fn) -> None:
         if not url:
             return
         top = items[:5]
-        lines = [f"{i['band']} · {i['title'][:120]}" + (f" ({i['reasons'][0]})" if i.get("reasons") else "") for i in top]
+        if settings_fn().get("focus_notify_details"):
+            lines = [f"{i['band']} · {i['title'][:120]}" + (f" ({i['reasons'][0]})" if i.get("reasons") else "") for i in top]
+        else:  # nothing from the messages themselves: the address may be a public service
+            lines = [f"{i['band']} · {ALERT_KINDS.get(i.get('kind'), 'item')}" for i in top]
         more = f"\n…and {len(items) - 5} more" if len(items) > 5 else ""
         app_url = (settings_fn().get("agent_hub_url") or "").replace(":8767", ":8765")
         send_notification(url, f"{len(items)} new in Focus" if len(items) > 1 else f"New in Focus ({items[0]['band']})",
@@ -480,6 +500,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         if result["added"] or result["updated"]:
             publisher.wake.set()
             events.publish(U(request), "items")
+            events.arrived.set()  # focus_watch looks for something to tell you now, not at its next round
             focus = S(request).priorities
             if focus is not None:  # work out what the new messages say for Focus now, not when the list is opened
                 threading.Thread(target=focus.warm, name="focus-signals", daemon=True).start()
@@ -1266,7 +1287,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             since = float(request.query_params.get("since") or 0)
         except ValueError:
             return err("since must be a time (seconds)")
-        return JSONResponse({"items": await run_in_threadpool(S(request).priorities.new_since, since), "now": time.time()})
+        s = db.settings(U(request))
+        return JSONResponse({"items": await run_in_threadpool(S(request).priorities.new_since, since), "now": time.time(),
+                             "notify": s["focus_notify"], "details": s["focus_notify_details"]})
 
     async def prio_notify_test(request):
         url = db.settings(U(request)).get("notify_webhook", "")
@@ -1518,7 +1541,7 @@ def main() -> None:
              "on" if ingest_token else "off (no INGEST_TOKEN)")
     for u in db.users():
         people.get(u["id"])  # starts each person's background work (watching PRs, reading reports)
-    threading.Thread(target=focus_watch, args=(people.focus_pairs,), name="focus-watch", daemon=True).start()
+    threading.Thread(target=focus_watch, args=(people.focus_pairs, events.arrived), name="focus-watch", daemon=True).start()
     o = people.get(OWNER)
     uvicorn.run(build_app(db, o.notes, publisher, admin_token, ingest_token, code, o.reviews, o.priorities, o.ask, o.day,
                           for_user=people.get, events=events),

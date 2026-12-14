@@ -2007,6 +2007,8 @@ class Reviews:
             return
         lines = [f"{e['author'] or 'PR'}: {e['body'][:200]}" for e in news[:5]]
         text = f"{len(news)} new on your review of \"{review['title']}\"\n" + "\n".join(lines)
+        if not self.settings_fn().get("focus_notify_details"):  # the same choice as Focus alerts: no names or text
+            text = f"{len(news)} new on one of your PR reviews"
         try:
             with httpx.Client(timeout=15, trust_env=False) as client:
                 if "ntfy" in url:

@@ -246,7 +246,7 @@ class SqliteHub:
             if key in ("vip_people", "urgent_words", "my_names", "report_watch") and (
                     not isinstance(value, list) or not all(isinstance(v, str) and len(v) <= 80 for v in value)):
                 raise ValueError(f"{key} must be a list of short texts")
-            if key in ("priority_ai", "priority_summary", "ask_web_search") and not isinstance(value, bool):
+            if key in ("priority_ai", "priority_summary", "ask_web_search", "focus_notify_details") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
             if key == "review_sources":
                 if not isinstance(value, dict) or not set(value) <= set(HUB_DEFAULTS["review_sources"]) or \

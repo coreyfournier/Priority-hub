@@ -398,6 +398,26 @@ with sync_playwright() as p:
     ok(page.evaluate("document.activeElement.id") != "quick-q", "then / does nothing")
     page.set_viewport_size({"width": 400, "height": 800})
     ok(page.is_hidden("#quick"), "phones keep to the Search page")
+
+    # a desktop alert for new Focus items, when the server says there are some (the browser's alerts are stood in for)
+    desk = page.context.new_page()
+    desk.add_init_script("""window.shown = []; localStorage.setItem('deskAlerts', 'on');
+        window.Notification = class { constructor(t, o) { shown.push([t, o.body]); } static permission = 'granted'; close() {} };
+        window.EventSource = class { constructor() { window.es = this; } };""")
+    say = {"details": False}
+    desk.route("**/hub/priorities/new?*", lambda r: r.fulfill(json={"now": time.time(), "notify": ["P1"], "details": say["details"],
+               "items": [{"key": "a", "band": "P1", "first_seen": 1}, {"key": "b", "band": "P3", "first_seen": 1}]}))
+    desk.route("**/hub/priorities", lambda r: r.fulfill(json={"items": [{"key": k, "band": b, "title": "Sign the contract", "note_id": ""} for k, b in (("a", "P1"), ("b", "P3"))]}))
+    desk.goto(URL + "#/search")
+    desk.wait_for_function("!!window.es?.onmessage", timeout=10000)
+    for on, want in ((False, "P1"), (True, "P1 · Sign the contract")):
+        say["details"] = on
+        desk.evaluate("shown.length = 0; es.onmessage({ data: JSON.stringify({ topic: 'focus' }) })")
+        desk.wait_for_function("shown.length > 0", timeout=10000)
+        ok(desk.evaluate("shown") == [["New in Focus", want]], f"a desktop alert for the chosen priorities, titles {'on' if on else 'off'}")
+    desk.evaluate("localStorage.setItem('deskAlerts', 'off'); shown.length = 0; es.onmessage({ data: JSON.stringify({ topic: 'focus' }) })")
+    desk.wait_for_timeout(800)
+    ok(desk.evaluate("shown.length") == 0, "none when they're off in this browser")
     browser.close()
 
 print("all notes-offline checks passed")
