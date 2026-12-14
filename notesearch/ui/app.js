@@ -1880,12 +1880,31 @@ function newNoteId() {
 // Send a kept note to the server. A new one (local) is created with its own id; when the server already has it (the
 // answer to an earlier try was lost), the text is saved over that. Any other note is saved over the version it started
 // from (base), which fails with 409 when the note was changed elsewhere since.
+// A refused save whose "other version" is text this same editor wrote before (e.trail: an answer lost when the server
+// restarted, or another tab that sent what was kept here) isn't somebody else's change: it is saved over.
+const textMark = n => {
+  const s = JSON.stringify([(n.title || "").trim(), (n.notebook || "").trim(), (n.tags || []).map(t => t.trim()), (n.body || "").trimEnd()]);
+  let a = 0x811c9dc5, b = 5381;
+  for (let i = 0; i < s.length; i++) { a = Math.imul(a ^ s.charCodeAt(i), 0x01000193); b = (Math.imul(b, 33) + s.charCodeAt(i)) | 0; }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+};
+async function saveOver(e, fields) {
+  const put = base => send("PUT", `${HUB}/notes/${encodeURIComponent(e.id)}`, { ...fields, base_modified: base });
+  try { return await put(e.base); }
+  catch (err) {
+    if (err.status !== 409) throw err;
+    const there = await api(`${HUB}/notes/${encodeURIComponent(e.id)}`), mark = textMark(there);
+    if (mark === textMark(fields)) return there;  // already saved
+    if (!(e.trail || []).includes(mark)) throw err;
+    return await put(there.modified);
+  }
+}
 const inFlight = new Set();  // notes being sent, so the editor and the background sync never send one twice at once
 async function pushNote(e) {
   const fields = { title: e.title, notebook: e.notebook, tags: e.tags, body: e.body };
   inFlight.add(e.id);
   try {
-    if (!e.local) return await send("PUT", `${HUB}/notes/${encodeURIComponent(e.id)}`, { ...fields, base_modified: e.base });
+    if (!e.local) return await saveOver(e, fields);
     const n = await send("POST", `${HUB}/notes`, { ...fields, id: e.id, created: e.created });
     if (!n.existed) return n;
     if (Math.abs(n.created - e.created) > 1e-3)
@@ -2230,8 +2249,14 @@ async function openEditor(main, id) {
     changed();
   };
   // the editor's text as it would be kept or sent
-  const current = () => ({ id, title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
-    body: body.value, base, local, created: n.created || Date.now() / 1000, modified: Date.now() / 1000 });
+  let trail = kept ? [...(kept.trail || []), textMark(kept)] : [];  // marks of the texts written here since the last save
+  const current = () => {
+    const e = { id, title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
+      body: body.value, base, local, created: n.created || Date.now() / 1000, modified: Date.now() / 1000 };
+    const mark = textMark(e);
+    if (trail[trail.length - 1] !== mark) trail = [...trail, mark].slice(-300);
+    return { ...e, trail };
+  };
   const keep = () => { const e = deviceNotes.put(id, current()); keptOk = !!e; return e; };
   const notKept = " (not kept on this device: its storage is full; don't close this page)";
   const changed = () => {

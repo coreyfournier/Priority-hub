@@ -234,6 +234,61 @@ with sync_playwright() as p:
     ok(page.evaluate("Object.keys(JSON.parse(localStorage.getItem('notesPending.v1') || '{}')).length") == 0,
        "nothing is left waiting on the device")
 
+    # your own text is never "someone else's": a save whose answer was lost in a restart, and another tab of the same
+    # browser that sent what this one had kept. Text this editor didn't write still asks.
+    page.click('button[data-mode="edit"]')
+    lost = []
+
+    def lose(route):
+        if route.request.method == "PUT" and not lost:
+            lost.append(route.fetch().status)
+            return route.abort()  # the server saved it and went away before answering
+        route.continue_()
+
+    page.route("**/api/v1/hub/notes/*", lose)
+    page.focus(".ed-body")
+    page.keyboard.press("Control+End")
+    page.keyboard.type(" A")
+    page.wait_for_selector("text=/kept on this device/i", timeout=10000)
+    ok(lost == [200] and notes.get(packing["id"])["body"].endswith(" A"), "a save reached the server but its answer was lost")
+    page.keyboard.type("B")
+    page.evaluate("dispatchEvent(new Event('online'))")
+    page.wait_for_function("document.querySelector('.ed-conflict:not([hidden])') || /Saved \\d/.test(document.body.innerText)", timeout=60000)
+    ok(page.is_hidden(".ed-conflict") and notes.get(packing["id"])["body"].endswith(" AB"), "what was typed after it is saved without asking")
+    page.unroute("**/api/v1/hub/notes/*")
+    two = page.context.new_page()
+    two.goto(URL + "#/today")
+    two.wait_for_selector("#sync", state="attached")
+    web.stop()
+    page.keyboard.type("C")
+    page.wait_for_selector("text=/kept on this device/i", timeout=20000)
+    web.start()
+    two.evaluate("dispatchEvent(new Event('online'))")
+    for _ in range(100):
+        if notes.get(packing["id"])["body"].endswith("ABC"):
+            break
+        two.wait_for_timeout(100)
+    ok(notes.get(packing["id"])["body"].endswith("ABC"), "the other tab sent the text kept here")
+    page.keyboard.type("D")
+    page.evaluate("dispatchEvent(new Event('online'))")
+    page.wait_for_function("document.querySelector('.ed-conflict:not([hidden])') || /Saved \\d/.test(document.body.innerText)", timeout=60000)
+    ok(page.is_hidden(".ed-conflict") and notes.get(packing["id"])["body"].endswith("ABCD"), "and this one goes on without asking")
+    two.goto(URL + f"#/notes?id={packing['id']}")
+    two.wait_for_selector(".ed-title")
+    two.click('button[data-mode="edit"]')
+    page.focus(".ed-body")
+    page.keyboard.type("E")
+    page.wait_for_timeout(2500)
+    ok(notes.get(packing["id"])["body"].endswith("ABCDE"), "one tab moves on")
+    two.focus(".ed-body")
+    two.keyboard.press("Control+Home")
+    two.keyboard.type("older tab ")
+    two.wait_for_selector(".ed-conflict:not([hidden])", timeout=10000)
+    ok(notes.get(packing["id"])["body"].endswith("ABCDE"), "a tab left behind still asks before saving over it")
+    two.click("text=Use theirs")
+    two.wait_for_timeout(500)
+    two.close()
+
     # "/" opens search, except while typing: in the Visual editor (not a text box) it is just a character
     page.click('.ed button[data-mode="visual"], button[data-mode="visual"]')
     page.wait_for_selector('[contenteditable="true"]', timeout=20000)
