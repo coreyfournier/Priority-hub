@@ -289,6 +289,35 @@ with sync_playwright() as p:
     two.wait_for_timeout(500)
     two.close()
 
+    # a long note: the toolbar stays in view while you work far down, in both editors, on a computer and a phone
+    long = notes.create({"title": "Long note", "body": "\n\n".join(f"Line {i}" for i in range(250))})
+    for size in ({"width": 1280, "height": 720}, {"width": 400, "height": 800}):
+        page.set_viewport_size(size)
+        for mode, editor in (("edit", ".ed-body"), ("visual", '[contenteditable="true"]')):
+            page.goto(URL + "#/today")
+            page.goto(URL + f"#/notes?id={long['id']}")
+            page.wait_for_function("document.querySelector('.ed-title')?.value === 'Long note'")
+            page.click(f'button[data-mode="{mode}"]')
+            page.wait_for_selector(editor, timeout=20000)
+            page.click(editor)
+            page.keyboard.press("Control+End")
+            page.mouse.move(size["width"] / 2 if size["width"] < 900 else 900, 500)
+            for _ in range(12):
+                page.mouse.wheel(0, 3000)
+                page.wait_for_timeout(40)
+            at = page.evaluate('''() => { const b = document.querySelector('.ed-toolbar [title="Bold"]'), r = b.getBoundingClientRect();
+                return { top: r.top, shown: document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b,
+                         caret: document.activeElement.matches('.ed-body, [contenteditable="true"]') }; }''')
+            ok(at["shown"] and 0 <= at["top"] < 260, f"{mode}, {size['width']}px wide: Bold is in view at the end of a long note ({at})")
+    page.keyboard.type(" end")
+    page.click('.ed-toolbar [title="Bold"]')
+    page.keyboard.type("strong")
+    page.wait_for_timeout(2500)
+    ok("**strong**" in notes.get(long["id"])["body"][-40:], "and it works there: " + repr(notes.get(long["id"])["body"][-30:]))
+    page.set_viewport_size({"width": 1280, "height": 720})
+    page.goto(URL + f"#/notes?id={packing['id']}")
+    page.wait_for_function("document.querySelector('.ed-title')?.value === 'Packing list'")
+
     # "/" opens search, except while typing: in the Visual editor (not a text box) it is just a character
     page.click('.ed button[data-mode="visual"], button[data-mode="visual"]')
     page.wait_for_selector('[contenteditable="true"]', timeout=20000)

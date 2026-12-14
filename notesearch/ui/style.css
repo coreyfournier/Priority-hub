@@ -290,7 +290,8 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 .ed-title { font-size: 22px; font-weight: 700; border: 0; border-bottom: 1px solid var(--line); background: transparent; padding: 4px 0; outline: none; }
 .ed-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .ed-meta input { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); width: 180px; }
-.ed-toolbar { display: flex; gap: 4px; align-items: center; margin-bottom: 6px; flex-wrap: wrap; }
+.ed-toolbar { display: flex; gap: 4px; align-items: center; margin-bottom: 6px; flex-wrap: wrap;
+  position: sticky; top: 0; z-index: 4; background: var(--bg); padding: 6px 0; }  /* in view however long the note is */
 .ed-toolbar .tool { min-width: 34px; }
 .grow { flex: 1; }
 .ed-panes { display: grid; gap: 12px; flex: 1; min-height: 420px; }

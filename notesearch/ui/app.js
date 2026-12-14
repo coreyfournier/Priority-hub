@@ -2436,8 +2436,9 @@ async function openEditor(main, id) {
   const modeBtns = h("div", { class: "seg" }, [["visual", "Visual"], ["edit", "Markdown"], ["split", "Both"], ["preview", "Preview"]].map(([m, label]) =>
     h("button", { type: "button", "data-mode": m, title: { visual: "Edit formatted text (saved as Markdown)", edit: "Edit the Markdown", split: "Markdown and preview side by side", preview: "Read only" }[m],
       onclick: () => { mode = m; localStorage.setItem("noteMode", m); draw(); if (m === "visual") ensureVisual().then(v => v.focus()).catch(() => {}); } }, label)));
-  const tool = (label, title, md, visual) => h("button", { class: "btn small tool", type: "button", title,
-    onclick: () => (mode === "visual" && vis ? visual() : md()) }, label);
+  // pressing one leaves the cursor in the text (no focus taken), so typing goes on right after, e.g. in bold
+  const tool = (label, title, md, visual) => h("button", { class: "btn small tool", type: "button", title, onmousedown: e => e.preventDefault(),
+    onclick: () => { if (mode !== "visual" || !vis) return md(); visual(); vis.focus(); } }, label);
   const askLink = () => { const href = prompt("Link address", "https://"); return href && /^(https?:|mailto:|files\/)/.test(href) ? href : null; };
   const toolbar = h("div", { class: "ed-toolbar" },
     tool("H", "Heading", () => lineStart("## "), () => vis.run("heading", 2)),
