@@ -12,7 +12,7 @@
   Each agent's prompt is read from this folder's <NAME>_AGENT.md ("The prompt" block), with {HUB_URL} and {TIME_ZONE}
   filled in, and saved to %USERPROFILE%\.notesearch\agents\<name>.md. Output goes to
   %USERPROFILE%\.notesearch\logs\<name>-<date>.log (kept 7 days). Run the script again after updating the project to
-  refresh the prompts.
+  refresh the prompts; with -PromptsOnly it changes nothing else.
 
   `claude -p` can't stop to ask for permission: allow the tools each agent uses first (see -AllowedTools, or run the
   agent once in an interactive session and choose "always allow").
@@ -24,6 +24,10 @@
 .EXAMPLE
   .\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York -Agents teams -Every 20 -AllowedTools "mcp__m365","PowerShell"
   Only the Teams agent, every 20 minutes, with those tools allowed.
+
+.EXAMPLE
+  .\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York -PromptsOnly
+  New prompts for the agents already set up here; their tasks, intervals and allowed tools stay as they are.
 
 .EXAMPLE
   .\install-tasks.ps1 -Remove
@@ -39,6 +43,7 @@ param(
   [string[]]$AllowedTools = @(),      # passed to claude -p --allowedTools
   [switch]$NoCollector,
   [switch]$NoAgents,
+  [switch]$PromptsOnly,               # only refresh the prompts of agents already set up
   [switch]$Remove
 )
 $ErrorActionPreference = "Stop"
@@ -55,7 +60,7 @@ if ($Remove) {
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
 # ---------------------------------------------------------------- the collector
-if (-not $NoCollector) {
+if (-not $NoCollector -and -not $PromptsOnly) {
   $token = Join-Path $Home_ "token"
   if (-not (Test-Path $token)) { throw "No collector token at $token. Create one in Settings > Sources (Set up a collector on another computer) and save it there." }
   $pyw = (Get-Command pyw.exe -ErrorAction SilentlyContinue).Source
@@ -71,7 +76,7 @@ if (-not $NoCollector) {
 
 # ---------------------------------------------------------------- the push agents
 if (-not $NoAgents) {
-  if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { throw "The claude command (Claude Code) wasn't found on PATH." }
+  if (-not $PromptsOnly -and -not (Get-Command claude -ErrorAction SilentlyContinue)) { throw "The claude command (Claude Code) wasn't found on PATH." }
   if (-not $TimeZone) {
     $iana = $null
     try { [void][TimeZoneInfo]::TryConvertWindowsIdToIanaId((Get-TimeZone).Id, [ref]$iana) } catch { }
@@ -95,9 +100,19 @@ if (-not $NoAgents) {
       $minutes = if ($loop.Success) { [int]$loop.Groups[1].Value * $(if ($loop.Groups[2].Value -eq "h") { 60 } else { 1 }) } else { 60 }
     }
     $promptFile = Join-Path $agentDir "$id.md"
+    if ($PromptsOnly) {
+      if (-not (Test-Path $promptFile)) { Write-Host "Agent $($id): not set up here; left out"; continue }
+      [IO.File]::WriteAllText($promptFile, $prompt, (New-Object Text.UTF8Encoding $false))
+      Write-Host "Agent $($id): prompt updated; used from its next run"
+      continue
+    }
     [IO.File]::WriteAllText($promptFile, $prompt, (New-Object Text.UTF8Encoding $false))
     $allow = if ($AllowedTools.Count) { "--allowedTools " + (($AllowedTools | ForEach-Object { "'$_'" }) -join " ") } else { "" }
     $runner = Join-Path $agentDir "run-$id.ps1"
+    if (-not $allow -and (Test-Path $runner)) {  # run again without -AllowedTools: keep the ones it has
+      $had = [regex]::Match((Get-Content -Raw -Encoding UTF8 $runner), "claude -p (--allowedTools (?:'[^']*' ?)+)")
+      if ($had.Success) { $allow = $had.Groups[1].Value.Trim(); Write-Host "Agent $($id): keeping its allowed tools ($allow)" }
+    }
     @"
 # Written by install-tasks.ps1: runs the $id agent once. Edit $id.md to change its prompt.
 `$log = Join-Path '$logDir' ("$id-" + (Get-Date -Format yyyy-MM-dd) + ".log")
@@ -119,4 +134,5 @@ exit `$LASTEXITCODE
     Write-Host "Agent $($id): every $minutes min; prompt $promptFile; logs $logDir\$id-<date>.log"
   }
 }
+if ($PromptsOnly) { return }
 Write-Host "`nSee them in Task Scheduler under 'Priority Hub' (Last Run Result 0x0 = fine). Remove them with: .\install-tasks.ps1 -Remove"

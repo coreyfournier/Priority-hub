@@ -165,6 +165,14 @@ def _collector_zip(request: Request):
     import zipfile
 
     host = request.url.hostname or "localhost"
+    # the address the other computer sends to: the one saved for the agents (the page passes it), or this page's
+    hub = (request.query_params.get("hub") or "").rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d{1,5})?", hub):
+        hub = f"http://{host}:8767"
+    tz = os.environ.get("TZ") or "UTC"
+    tz = tz if re.fullmatch(r"[A-Za-z0-9_+\-/]{1,64}", tz) else "UTC"
+    tasks = ("@echo off\r\n%s\r\ncd /d %%~dp0\r\npowershell -NoProfile -ExecutionPolicy Bypass -File notesearch\\collect\\install-tasks.ps1 "
+             f"-Hub {hub} -TimeZone {tz}%s %%*\r\npause\r\n")
     pkg = Path(__file__).parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -174,11 +182,19 @@ def _collector_zip(request: Request):
             z.writestr(f"notesearch-collector/notesearch/collect/{f.name}", f.read_bytes())
         for f in sorted((pkg / "collect").glob("*.md")):
             z.writestr(f"notesearch-collector/{f.name}", f.read_bytes())
+            z.writestr(f"notesearch-collector/notesearch/collect/{f.name}", f.read_bytes())  # where install-tasks.ps1 looks
+        z.writestr("notesearch-collector/notesearch/collect/install-tasks.ps1",
+                   (pkg / "collect" / "install-tasks.ps1").read_bytes())
+        z.writestr("notesearch-collector/install-tasks.cmd", tasks % (
+            "REM Runs the collector and the push agents (Teams, Zoom, artifacts) from Windows Task Scheduler.\r\n"
+            "REM For some agents only: install-tasks.cmd -Agents teams", ""))
+        z.writestr("notesearch-collector/update-prompts.cmd", tasks % (
+            "REM New prompts for the agents already set up on this computer; nothing else changes.", " -PromptsOnly"))
         z.writestr("notesearch-collector/run-collector.cmd",
                    "@echo off\r\nREM NoteSearch collector. Put the token from Admin > Sources and connectors in\r\n"
                    "REM %USERPROFILE%\\.notesearch\\token, then run this file (or schedule it at log on).\r\n"
                    "cd /d %~dp0\r\n"
-                   f"py -m notesearch.collect --hub http://{host}:8767 --name work-pc --token-file "
+                   f"py -m notesearch.collect --hub {hub} --name work-pc --token-file "
                    "%USERPROFILE%\\.notesearch\\token\r\n")
         z.writestr("notesearch-collector/README.txt",
                    "NoteSearch collector\r\n====================\r\n"
@@ -188,8 +204,8 @@ def _collector_zip(request: Request):
                    "   token into %USERPROFILE%\\.notesearch\\token (a text file with only the token).\r\n"
                    "2. Double-click run-collector.cmd. Leave it running; it checks every minute.\r\n"
                    "3. Add connectors in Admin with \"runs on\" = work-pc.\r\n"
-                   "To start it at sign-in: Task Scheduler > Create Task > At log on > Start a program: this folder's\r\n"
-                   "run-collector.cmd.\r\n")
+                   "To run it and the push agents by themselves (Windows Task Scheduler): double-click install-tasks.cmd.\r\n"
+                   "Already set up, and the agents' instructions changed: double-click update-prompts.cmd.\r\n")
     return Response(buf.getvalue(), media_type="application/zip",
                     headers={"Content-Disposition": "attachment; filename=notesearch-collector.zip"})
 

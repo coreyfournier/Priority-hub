@@ -1280,6 +1280,14 @@ async function agentsCards() {
         flash(note, `Created ${missing.map(a => a.connector).join(", ")}`); setTimeout(render, 800);
       } }, `Set up ${missing.length === 1 ? "the missing connector" : `all ${missing.length} missing connectors`}`) : h("span", { class: "muted small" }, "All push connectors are set up ✓"),
       note),
+    h("div", { class: "row" },
+      h("a", { class: "btn small", href: "#", onclick: e => {
+        e.preventDefault();
+        h("a", { href: `${API}/collector.zip?${new URLSearchParams({ hub: fill("{HUB_URL}") })}`, download: "notesearch-collector.zip" }).click();
+      } }, "Download the Windows setup"),
+      h("span", { class: "muted small" }, "To run the agents without an open session. Unzip it on your work PC, then double-click ",
+        h("code", null, "update-prompts.cmd"), " if they already run from Task Scheduler (new prompts, nothing else changes), or ",
+        h("code", null, "install-tasks.cmd"), " to set them up. If you use a session instead, copy the prompt again.")),
     h("p", { class: "muted small" }, `The combined prompt runs every agent in turn every ${all.every}, and skips one until its own interval has passed (${data.agents.map(a => `${a.title} every ${a.every}`).join(", ")}).`),
     h("details", null, h("summary", null, "Show the combined prompt"), pre(all.prompt)));
   const cards = data.agents.map(a => {
