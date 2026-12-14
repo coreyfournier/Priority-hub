@@ -79,7 +79,7 @@ HUB_DEFAULTS = {
     # what a PR review searches for context, by default (each review can change it)
     "review_sources": {"notes": True, "messages": True, "work": True, "code": True},
     # how the web UI shows times and dates (all devices)
-    "display": {"time": "12h", "date": "short"},
+    "display": {"time": "12h", "date": "short", "slash": "on"},  # slash: the / key jumps to search
     "chat_gap_minutes": 30,
     "metrics": {},             # Settings › Time: work hours, week start, which meetings count, the estimates (hub/metrics.py)    # Today: a chat goes quiet this long, and what follows is a new conversation (entry)        # how often posted reviews are checked for replies
     "notify_webhook": "",      # optional: POSTs new review activity (Teams workflow / Slack: {"text"}; ntfy: plain)

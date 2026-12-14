@@ -254,9 +254,10 @@ class SqliteHub:
                     raise ValueError("review_sources must map notes, messages, work and code to true or false")
                 changes[key] = {**self.settings(user)["review_sources"], **value}
             if key == "display":
-                ok = {"time": ("12h", "12h_pad", "24h"), "date": ("short", "medium", "us", "eu", "iso")}
+                ok = {"time": ("12h", "12h_pad", "24h"), "date": ("short", "medium", "us", "eu", "iso"), "slash": ("on", "off")}
                 if not isinstance(value, dict) or not all(k in ok and v in ok[k] for k, v in value.items()):
-                    raise ValueError("display.time must be 12h, 12h_pad or 24h; display.date short, medium, us, eu or iso")
+                    raise ValueError("display.time must be 12h, 12h_pad or 24h; display.date short, medium, us, eu or iso; "
+                                     "display.slash on or off")
                 changes[key] = {**self.settings(user)["display"], **value}
             if key == "metrics":
                 from ..metrics import validate

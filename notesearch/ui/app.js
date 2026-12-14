@@ -61,7 +61,7 @@ async function api(path, params) {
 }
 
 // How times and dates are shown (Settings › Display; the same on every device)
-let DISPLAY = { time: "12h", date: "short" };
+let DISPLAY = { time: "12h", date: "short", slash: "on" };
 const TIME_FORMATS = [["12h", "9:10 PM"], ["12h_pad", "09:10 PM"], ["24h", "21:10"]];
 const DATE_FORMATS = [["short", "Sat, Dec 5, 2026"], ["medium", "Dec 5, 2026"], ["us", "12/5/2026"], ["eu", "5 Dec 2026"], ["iso", "2026-12-05"]];
 
@@ -297,6 +297,21 @@ function withParams(changes) {
     if (v === null || v === undefined || v === "") delete p[k]; else p[k] = v;
   }
   return { view, p };
+}
+
+// A note's own address: what its link opens in a new tab or window (beside the search that found it)
+const noteHref = (noteId, sectionId, q) => `#/search?${new URLSearchParams({ ...(q ? { q } : {}), note: noteId, ...(sectionId ? { s: sectionId } : {}) })}`;
+const newTab = e => e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1;  // leave the click to the browser
+
+// What was searched for and opened last, for the quick search; on this device only
+function recall() {
+  try { const r = JSON.parse(localStorage.getItem("quickRecent") || "{}"); return { q: r.q || [], note: r.note || [] }; } catch { return { q: [], note: [] }; }
+}
+function remember(kind, x) {
+  const r = recall(), key = kind === "q" ? "q" : "id";
+  if (!x[key]) return;
+  r[kind] = [x, ...r[kind].filter(y => y[key] !== x[key])].slice(0, 5);
+  try { localStorage.setItem("quickRecent", JSON.stringify(r)); } catch { /* storage is full or off */ }
 }
 
 function openNote(noteId, sectionId) {
@@ -566,9 +581,10 @@ function resultCard(hit, words, q, inThread) {
   if (hit.match === "related meaning") badges.push(h("span", { class: "badge meaning", title: "Matched by meaning, not exact words" }, "related"));
   if (hit.match === "close spelling") badges.push(h("span", { class: "badge", title: "Matched a close spelling" }, "close spelling"));
   return h("li", { class: "card", "data-sid": hit.section_id, tabindex: 0,
-      onclick: () => openNote(hit.note_id, hit.section_id),
-      onkeydown: e => { if (e.key === "Enter") openNote(hit.note_id, hit.section_id); } },
-    h("div", { class: "card-title" }, veil([hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""], hit.note_id, true)),
+      onclick: e => { if (!newTab(e)) openNote(hit.note_id, hit.section_id); },
+      onkeydown: e => { if (e.key === "Enter" && e.target === e.currentTarget) openNote(hit.note_id, hit.section_id); } },
+    h("div", { class: "card-title" }, veil([h("a", { class: "card-link", href: noteHref(hit.note_id, hit.section_id, q), onclick: e => { if (!newTab(e)) e.preventDefault(); } },
+      hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : "")], hit.note_id, true)),
     h("div", { class: "meta" },
       h("span", null, fmtDate(hit.date)), h("span", null, hit.notebook || "No notebook"),
       hit.kind !== "note" ? h("span", { class: "badge" }, kindLabel(hit.kind)) : null, ...badges,
@@ -617,6 +633,7 @@ async function showNote(noteId, sectionId, query) {
   let n;
   try { n = await api(`/notes/${encodeURIComponent(noteId)}`); }
   catch (err) { return notePane.replaceChildren(closeBar(), h("div", { class: "error" }, err.message)); }
+  remember("note", { id: noteId, s: sectionId || "", title: n.title || "" });
   const words = terms(query);
   const head = h("header", { class: "note-head" },
     h("h1", null, veil(n.title || "(untitled)", noteId, true)),
@@ -1368,6 +1385,7 @@ function displayCard() {
   return card("Display", "How times and dates are shown everywhere in Priority Hub, on every device. Times of Teams messages, reviews, questions and saves follow it; transcript timestamps (positions in a recording) don't change.",
     h("div", { class: "row" }, h("label", null, "Time", pick("time", TIME_FORMATS)), h("label", null, "Date", pick("date", DATE_FORMATS)), note),
     sample,
+    h("div", { class: "row" }, h("label", null, "The / key jumps to search (Ctrl+K always does)", pick("slash", [["on", "On"], ["off", "Off"]]))),
     h("div", { class: "row" }, h("label", null, "Today: a chat quiet for this many minutes starts a new conversation", gap)),
     h("p", { class: "muted small" }, "Each conversation shows on Today at the time it started, with when it ended, so a chat busy this morning and again tonight shows at both times."));
 }
@@ -4925,43 +4943,91 @@ async function status() {
 const quick = (() => {
   const box = document.getElementById("quick"), input = document.getElementById("quick-q");
   const drop = document.getElementById("quick-drop"), list = document.getElementById("quick-list"), foot = document.getElementById("quick-foot");
-  let hits = [], at = 0, asked = 0, timer, back = null;
+  const view = document.getElementById("quick-view");
+  let items = [], at = 0, asked = 0, timer, viewTimer, back = null;  // items: { el, href, open, hit }
+  const notes = new Map();  // note id -> its text, for the preview
   const open = on => { drop.hidden = !on; input.setAttribute("aria-expanded", String(on)); };
-  const close = () => { clearTimeout(timer); asked++; open(false); };
+  const close = () => { clearTimeout(timer); clearTimeout(viewTimer); asked++; open(false); };
   const choose = i => {
     at = i;
-    [...list.children].forEach((li, n) => { li.setAttribute("aria-selected", String(n === i)); if (n === i) li.scrollIntoView({ block: "nearest" }); });
-    if (list.children[i]) input.setAttribute("aria-activedescendant", list.children[i].id); else input.removeAttribute("aria-activedescendant");
+    items.forEach((x, n) => { x.el.setAttribute("aria-selected", String(n === i)); if (n === i) x.el.scrollIntoView({ block: "nearest" }); });
+    if (items[i]) input.setAttribute("aria-activedescendant", items[i].el.id); else input.removeAttribute("aria-activedescendant");
+    clearTimeout(viewTimer);
+    viewTimer = setTimeout(() => preview(items[i]), 150);
   };
-  const all = () => { const q = input.value.trim(); close(); input.blur(); go("search", { q }); };
-  const pick = i => { const hit = hits[i]; if (!hit) return; close(); input.blur(); openNote(hit.note_id, hit.section_id); };
+  const all = () => { const q = input.value.trim(); remember("q", { q }); close(); input.blur(); go("search", { q }); };
+  const pick = i => { const x = items[i]; if (!x) return; if (!x.stay) { if (input.value.trim().length > 1) remember("q", { q: input.value.trim() }); close(); input.blur(); } x.open(); };
   const say = (text, link) => { foot.replaceChildren(text, link ? h("button", { class: "link", type: "button", onclick: all }, "See all (Ctrl+Enter)") : ""); open(true); };
+  // a real link, so right-click, Ctrl+click and the middle button open it in a new tab or window
+  const add = (group, x, title, meta, more) => {
+    if (group && group !== add.group) list.append(h("li", { class: "quick-group", role: "presentation" }, group));
+    add.group = group || add.group;
+    const n = items.length;
+    x.el = h("li", { id: `quick-${n}`, class: "quick-item", role: "option", "aria-selected": "false", onmousemove: () => { if (at !== n) choose(n); } },
+      h("a", { href: x.href, tabindex: -1, onclick: e => { if (newTab(e)) return; e.preventDefault(); pick(n); } },
+        h("div", { class: "quick-title" }, title), meta ? h("div", { class: "muted small" }, meta) : null, more || null));
+    items.push(x); list.append(x.el);
+  };
+  const reset = () => { items = []; add.group = null; list.replaceChildren(); view.replaceChildren(); };
+  const pages = q => [...drawer.querySelectorAll("a[data-view]")].map(a => ({ href: a.getAttribute("href"), name: a.firstChild.textContent.trim() }))
+    .filter(p => p.name.toLowerCase().split(/\s+/).some(w => w.startsWith(q)) || p.name.toLowerCase().startsWith(q)).slice(0, 3);
+  const noteItem = (id, sid, q, hit) => ({ href: noteHref(id, sid, q), hit, open: () => openNote(id, sid) });
+  async function preview(x) {
+    view.replaceChildren();
+    if (!x || !x.hit || view.offsetParent === null) return;
+    const { note_id: id, section_id: sid } = x.hit;
+    try {
+      if (!notes.has(id)) { if (notes.size > 30) notes.clear(); notes.set(id, await api(`/notes/${encodeURIComponent(id)}`)); }
+    } catch { return; }
+    if (items[at] !== x || drop.hidden) return;
+    const n = notes.get(id), s = n.sections.find(y => y.section_id === sid) || n.sections[0];
+    view.replaceChildren(h("div", { class: "quick-title" }, veil([n.title || "(untitled)", s && s.heading ? ` › ${s.heading}` : ""], id, true, true)),
+      h("div", { class: "muted small" }, [fmtDate(n.date), n.notebook, n.people.slice(0, 4).join(", ")].filter(Boolean).join(" · ")),
+      h("div", { class: "quick-text" }, veil([inline(tidy((s ? s.text : n.text) || "").slice(0, 3000), terms(input.value))], id)));
+  }
+  // nothing typed yet: the last searches and the notes opened last, kept on this device
+  function recents() {
+    reset();
+    const r = recall();
+    for (const x of r.note) add("Recently opened", noteItem(x.id, x.s, "", { note_id: x.id, section_id: x.s }), veil([x.title || "(untitled)"], x.id, true, true));
+    for (const x of r.q) add("Recent searches", { href: `#/search?${new URLSearchParams({ q: x.q })}`, stay: true, open: () => { input.value = x.q; input.focus(); search(); } }, x.q);
+    if (!items.length) return open(false);
+    choose(0); say("Type to search.");
+  }
+  const GROUP = { note: "Notes", one_on_one: "Notes", todo: "Notes", email: "Email", chat: "Chats", meeting: "Meetings", transcript: "Meetings",
+    page: "Confluence", work_item: "Work items", pull_request: "Pull requests", document: "Documents", ai_document: "Documents", action_note: "Focus notes" };
   async function search() {
     const q = input.value.trim(), mine = ++asked;
-    hits = [];
-    if (q.length < 2) { list.replaceChildren(); return open(false); }
-    try {
-      const r = await api("/search", { q, limit: 8 });
-      if (mine !== asked) return;  // typed on since
-      hits = r.results;
-      list.replaceChildren(...hits.map((hit, i) => h("li", { id: `quick-${i}`, role: "option", onmousemove: () => { if (at !== i) choose(i); }, onclick: () => pick(i) },
-        h("div", { class: "quick-title" }, veil([hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""], hit.note_id, true, true)),
-        h("div", { class: "muted small" }, [kindLabel(hit.kind), fmtDate(hit.date), hit.notebook].filter(Boolean).join(" · ")),
-        hit.snippet ? h("div", { class: "snippet small" }, veil([marked(hit.snippet)], hit.note_id, true, true)) : null)));
-      choose(0);
-      say(hits.length ? `${r.total} matching. ` : "Nothing matched. ", true);
-    } catch (err) {
-      if (mine !== asked) return;
-      list.replaceChildren(); say(err.message);
-    }
+    if (!q) return recents();
+    if (q.length < 2) { reset(); return open(false); }
+    const codeAsk = q.length > 2 ? api("/code/search", { q, limit: 3 }).catch(() => null) : null;  // shown last, when it's there
+    let r;
+    try { r = await api("/search", { q, limit: 8 }); }
+    catch (err) { if (mine === asked) { reset(); say(err.message); } return; }
+    if (mine !== asked) return;  // typed on since
+    reset();
+    for (const p of pages(q.toLowerCase())) add("Go to", { href: p.href, open: () => { location.hash = p.href; } }, p.name);
+    const groups = new Map();  // in the order of each group's best result
+    for (const hit of r.results) { const g = GROUP[hit.kind] || "Other"; groups.has(g) ? groups.get(g).push(hit) : groups.set(g, [hit]); }
+    for (const [g, hits] of groups) for (const hit of hits) add(g, noteItem(hit.note_id, hit.section_id, q, hit),
+      veil([hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""], hit.note_id, true, true),
+      [fmtDate(hit.date), hit.notebook].filter(Boolean).join(" · "),
+      hit.snippet ? h("div", { class: "snippet small" }, veil([marked(hit.snippet)], hit.note_id, true, true)) : null);
+    choose(0);
+    say(r.results.length ? `${r.total} matching. ` : items.length ? "" : "Nothing matched. ", true);
+    const code = await codeAsk;
+    if (mine !== asked || drop.hidden || !code) return;
+    for (const f of code.results) add("Code", { href: `#/code?${new URLSearchParams({ q, repo: f.repo, path: f.path })}`,
+      open: () => showCodeFile(f.repo, f.path, f.snippets[0]?.line, terms(q)) }, f.path.split("/").pop(), `${f.repo_label} · ${f.path}`);
+    if (items.length === code.results.length && items.length) { choose(0); say("Only in code. ", true); }
   }
-  input.addEventListener("input", () => { clearTimeout(timer); asked++; hits = []; timer = setTimeout(search, 200); });
-  input.addEventListener("focus", () => { if (input.value.trim().length > 1 && drop.hidden) search(); });
+  input.addEventListener("input", () => { clearTimeout(timer); asked++; timer = setTimeout(search, 200); });
+  input.addEventListener("focus", () => { if (drop.hidden) search(); });
   input.addEventListener("keydown", e => {
     if (e.isComposing) return;
-    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && hits.length) {
-      e.preventDefault(); choose((at + (e.key === "ArrowDown" ? 1 : hits.length - 1)) % hits.length);
-    } else if (e.key === "Enter") { e.preventDefault(); e.ctrlKey || e.metaKey ? all() : pick(at); }
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && items.length) {
+      e.preventDefault(); choose((at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
+    } else if (e.key === "Enter") { e.preventDefault(); if (timer && drop.hidden && !(e.ctrlKey || e.metaKey)) return search(); e.ctrlKey || e.metaKey ? all() : pick(at); }
     else if (e.key === "Escape") {
       e.preventDefault(); e.stopPropagation(); close(); input.blur();
       if (back && document.contains(back)) back.focus();  // where you were, e.g. in a note
@@ -4985,7 +5051,7 @@ document.addEventListener("keydown", e => {
     e.preventDefault();
     return quick.focus();  // also while typing in a note
   }
-  if (e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  if (e.key === "/" && DISPLAY.slash !== "off" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
     if (quick.shown() && route().view !== "search") return quick.focus();
     if (route().view !== "search") go("search", {});
