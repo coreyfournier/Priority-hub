@@ -122,7 +122,7 @@ ok([s[1] for s in before["Daily 11/30/26"]["sections"]] == ["", "Sam 1:1", "Desi
 
 # the move
 importer.run(notes, store.root, log=lambda *_: None)
-db.update_settings({"index_notes": True, "index_note_station": False})
+db.update_settings({"index_note_station": False})
 pub.publish()
 ix.sync()
 after = look()

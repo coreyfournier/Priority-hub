@@ -232,7 +232,7 @@ class Publisher:
                               r["hash"] + (f"|{hashlib.sha1(note.encode()).hexdigest()[:10]}" if note else ""),
                               thread_of(r)))
             store = self._notes_of(user)
-            if settings["index_notes"] and store:
+            if store:
                 for n in store.for_snapshot():
                     files = self._note_files(store, n["id"])
                     files_used |= {f["md5"] for f in files.values()}
@@ -646,7 +646,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return handler
 
     async def notes_list(request):
-        return JSONResponse({"notes": await run_in_threadpool(S(request).notes.list), "indexed": db.settings(U(request))["index_notes"]})
+        return JSONResponse({"notes": await run_in_threadpool(S(request).notes.list)})
 
     # ------------------------------------------------------------ access tokens and the change log
 

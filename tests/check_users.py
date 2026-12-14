@@ -218,7 +218,6 @@ except ValueError:
 
 # ------------------------------------------------------------------ 3. the published snapshot carries owners
 
-db.update_settings({"index_notes": True}, user=1)
 v = db.version
 act = svc(2).priorities.add_note("item:z", "Called the vendor about storage quotas", "Ask the vendor for more quota")
 ok(db.version > v, "a Focus note changes the search snapshot")

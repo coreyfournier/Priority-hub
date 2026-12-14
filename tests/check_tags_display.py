@@ -46,9 +46,9 @@ ask = listed["Big group ask"]
 assert ask["band"] == "P4" and ask["reasons"] == ["asked of the group, not you (Pat)"] and not ask["due"], ask
 assert "someone is waiting on you" not in blk["reasons"] + out["reasons"] + ask["reasons"]
 print("group chats ok: nothing -> left out, ask to the group -> P4, blocker -> P4 FYI, outage -> P1")
-assert db.settings()["display"] == {"time": "12h", "date": "short"}
+assert db.settings()["display"] == {"time": "12h", "date": "short", "slash": "on"}
 db.update_settings({"display": {"time": "24h"}})
-assert db.settings()["display"] == {"time": "24h", "date": "short"}
+assert db.settings()["display"] == {"time": "24h", "date": "short", "slash": "on"}
 for bad in ({"time": "13h"}, {"zone": "x"}, "12h"):
     try:
         db.update_settings({"display": bad}); raise AssertionError(bad)

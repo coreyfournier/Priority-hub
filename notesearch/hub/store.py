@@ -64,7 +64,6 @@ CONNECTOR_TYPES = {
 }
 
 HUB_DEFAULTS = {
-    "index_notes": False,      # the new note store is not searched until this is turned on
     "index_note_station": True,  # Note Station's notes are read and searched (off: left out, and removed from search)
     "mcp_write_notes": False,  # Claude may create notes and add to them through the MCP tools (never delete)
     "mcp_focus_actions": False,  # Claude may mark Focus items done, snooze, pin or prioritize them, and add notes to them

@@ -689,8 +689,8 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
   `pypdf` for PDFs in a transcript folder, and `pywin32` for Outlook desktop), and runs in the NAS container or on a
   work PC (see `notesearch/collect/README.md`).
 - **Publishing:** the hub writes `hub-published/snapshots/<id>/sources.db` with every document that should be
-  searched. That is ingested items whose connector's "Searched" switch is on (the default), the new notes only
-  when `index_notes` is on (off by default), Ask's documents, and Focus notes. The indexer mounts it read-only at `/hub` and syncs it as a second
+  searched. That is ingested items whose connector's "Searched" switch is on (the default), the Notes tab's
+  notes, Ask's documents, and Focus notes. The indexer mounts it read-only at `/hub` and syncs it as a second
   source. Documents are tracked in `items` with category `hub`, added, replaced or deleted by signature, and stored as
   ordinary documents and sections:
   - **Transcripts** are split into parts of about 3,000 characters, with time stamps, and each speaker counts as a
@@ -713,7 +713,7 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
 - **The new note store** (`notesearch/hub/notes.py`) keeps one Markdown file per note under `hub-data/notes`, with
   front matter (title, notebook, tags, created, modified), attachments in `files/<id>/`, the last 50 versions in
   `.history/<id>/`, and deleted notes in `.trash/`. Saves carry the version they started from, so concurrent edits are
-  refused instead of overwritten (HTTP 409). The Notes (beta) tab edits it through the server, which forwards an
+  refused instead of overwritten (HTTP 409). The Notes tab edits it through the server, which forwards an
   allow-list of hub calls with `ADMIN_TOKEN`.
 - **Notes without the server** (the "notes on this device" part of `ui/app.js`, and `ui/sw.js`):
   - **Kept on the device:** every change in the editor is also kept in the browser (localStorage) until the server has
@@ -770,7 +770,8 @@ the hub's code.db holds the repository catalog and the code of searchable reposi
 2. **Focus carry-over, record:** to-do keys hash the section id, which changes when a note moves. Before switching,
    `POST /priorities/carry-over {"step": "record"}` lists the open to-dos Focus has state, a first-seen time or
    notes for, with each one's note and text.
-3. **Switch:** turn on `index_notes` and turn off `index_note_station`, then wait for the indexer.
+3. **Switch:** turn off `index_note_station`, then wait for the indexer. The Notes tab's notes are always searched, so
+   until then each imported note is found twice.
 4. **Focus carry-over, apply:** `POST /priorities/carry-over {"step": "apply", "entries": [...]}` (`"dry_run": true`
    to preview). Each to-do is matched in its new note through `.import-state.json` and the same text, or by text alone
    when only one open to-do has it. Its state moves unless the new key has its own, and it keeps the earlier first-seen

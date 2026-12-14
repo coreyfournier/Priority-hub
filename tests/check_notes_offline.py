@@ -290,6 +290,8 @@ with sync_playwright() as p:
     two.close()
 
     # a long note: the toolbar stays in view while you work far down, in both editors, on a computer and a phone
+    for i in range(40):
+        notes.create({"title": f"Filler {i}", "body": "x"})
     long = notes.create({"title": "Long note", "body": "\n\n".join(f"Line {i}" for i in range(250))})
     for size in ({"width": 1280, "height": 720}, {"width": 400, "height": 800}):
         page.set_viewport_size(size)
@@ -309,6 +311,16 @@ with sync_playwright() as p:
                 return { top: r.top, shown: document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === b,
                          caret: document.activeElement.matches('.ed-body, [contenteditable="true"]') }; }''')
             ok(at["shown"] and 0 <= at["top"] < 260, f"{mode}, {size['width']}px wide: Bold is in view at the end of a long note ({at})")
+            if size["width"] > 900 and mode == "visual":
+                side = "() => [document.querySelector('.notes-side .btn.primary').getBoundingClientRect().top, document.querySelector('.note-list').scrollTop]"
+                top, was = page.evaluate(side)
+                ok(0 < top < 200 and was == 0, f"the note list stays put while the note scrolls ({top}, {was})")
+                text = page.evaluate("document.querySelector('.ed-visual').getBoundingClientRect().top")
+                page.mouse.move(150, 500)
+                page.mouse.wheel(0, 600)
+                page.wait_for_timeout(300)
+                ok(page.evaluate(side)[1] > 0 and page.evaluate("document.querySelector('.ed-visual').getBoundingClientRect().top") == text,
+                   "and scrolls by itself, leaving the note where it was")
     page.keyboard.type(" end")
     page.click('.ed-toolbar [title="Bold"]')
     page.keyboard.type("strong")

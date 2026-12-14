@@ -7,9 +7,8 @@ meeting transcripts, Teams chats, email, Confluence pages, pull requests and cod
 data there, and lets Claude (through MCP) or a web app search and reason over all of it.
 
 > **Status: personal project, and an evolution.** Priority Hub began as a way to let Claude search Synology Note
-> Station notes, and it still depends on **Synology Note Station** as the main note source. Everything else (work
-> sources, Focus, PR reviews, Ask, a new Markdown note store) was added around that core. If you don't use Note
-> Station, the indexer has nothing to read for notes today; see [Where it's going](#where-its-going).
+> Station notes. Work sources, Focus, PR reviews, Ask and its own Markdown notes were added around that core, and Note
+> Station is now optional; see [Where it's going](#where-its-going).
 > It is built and tested on one Synology NAS (DSM 7.2, x86-64) with one user. Expect rough edges.
 >
 > The project was called NoteSearch until it outgrew search; the code, containers and commands still use that name
@@ -211,12 +210,11 @@ shows up under **Settings › AI models** and takes AI work first while it's on.
 
 ## Where it's going
 
-Note Station is the current note source, and the plan is to make it optional:
+Notes live in Priority Hub's own **Notes** tab, and Note Station is optional:
 
-- **A new note store** (Markdown files with history, in the hub) is in beta behind the **Notes** tab. It isn't
-  searched by default yet (**Settings › Sources › Search the new notes**). It works when the server can't be reached:
-  new notes and changes are kept in the browser and saved when it's back. Once it's solid, Priority Hub can stand on its
-  own without Note Station, and other note sources (Obsidian folders, plain Markdown) become straightforward to add.
+- **The note store** keeps Markdown files with history, in the hub. Its notes are always searched. It works when the
+  server can't be reached: new notes and changes are kept in the browser and saved when it's back. Other note sources
+  (Obsidian folders, plain Markdown) become straightforward to add.
 - **Moving off Note Station** is built: the importer copies every note into the Notes tab (daily notes become the Day
   page's notes), Focus keeps what you did about to-dos that moved, and **Settings › Sources › Search Note Station
   notes** (admin) turns Note Station off. Its notes then leave search, and turning it on again brings them back.

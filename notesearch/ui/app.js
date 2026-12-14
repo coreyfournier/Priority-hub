@@ -1714,7 +1714,7 @@ function pricesCard(cloud, cloudEp, cloudList) {
       } }, "Save prices and caps"), note));
 }
 
-// ---------------------------------------------------------------- notes (beta): the new note store
+// ---------------------------------------------------------------- notes: the note store
 
 const DAILY_BODY = "## Meetings\n\n\n## To-dos\n- [ ] \n\n## Notes\n\n";
 
@@ -1867,7 +1867,7 @@ const deviceNotes = {
   },
   copyOf(id) { return this.read(COPIES_KEY, {})[id] || null; },
   forget(id) { const all = this.read(COPIES_KEY, {}); delete all[id]; this.write(COPIES_KEY, all); },
-  saveList(r) { this.write(LIST_KEY, { at: Date.now(), notes: r.notes, indexed: r.indexed }); },
+  saveList(r) { this.write(LIST_KEY, { at: Date.now(), notes: r.notes }); },
   list() { return this.read(LIST_KEY, null); },
 };
 
@@ -2040,7 +2040,7 @@ async function drawNoteList(side, currentId) {
   catch (err) {
     if (!unreachable(err)) return failed(side, err);
     const kept = deviceNotes.list();
-    r = { notes: kept?.notes || [], indexed: kept?.indexed };
+    r = { notes: kept?.notes || [] };
     away = kept?.at || 0;
   }
   // notes waiting on this device: new ones first among their dates, changed ones with the text kept here
@@ -2072,8 +2072,7 @@ async function drawNoteList(side, currentId) {
       ? h("div", { class: "offline-note" }, h("b", null, "Can't reach the server. "),
           away ? `This list is from ${fmtDateTime(away / 1000)}. ` : "",
           "New notes and changes are kept on this device and saved when the server is back. Only the notes opened here lately open until then.")
-      : h("div", { class: "beta" }, h("b", null, "Beta. "),
-          r.indexed ? "These notes are included in search." : "Notes here are saved on the NAS (Markdown files with history) but not searched yet. Turn that on in Admin when you're ready."),
+      : "",
     h("div", { class: "row-btns" },
       h("button", { class: "btn primary small", onclick: () => newNote({ title: "", body: "" }) }, "New note"),
       h("button", { class: "btn small", onclick: () => {
@@ -2119,7 +2118,7 @@ async function viewImportPreview(params) {
   draw();
   const line = (label, v) => h("div", null, h("b", null, label + ": "), v);
   side.replaceChildren(back,
-    h("div", { class: "beta" }, h("b", null, "Import preview (read only). "), `Made ${fmtDateTime(rep.finished)} from Note Station. Nothing here is searched or changes your notes.`),
+    h("div", { class: "note-banner" }, h("b", null, "Import preview (read only). "), `Made ${fmtDateTime(rep.finished)} from Note Station. Nothing here is searched or changes your notes.`),
     h("details", { class: "import-report", open: !id },
       h("summary", null, `${rep.notes} notes · ${rep.new + rep.updated + rep.unchanged} imported`),
       line("Imported", `${rep.new} new, ${rep.updated} updated, ${rep.unchanged} unchanged`),
@@ -2723,7 +2722,7 @@ async function sourcesCard() {
     catch (err) { flash(note, err.message, false); e.target.checked = !e.target.checked; }
   } });
   const toggleStation = toggle("index_note_station");
-  const toggleNotes = toggle("index_notes"), toggleWrite = toggle("mcp_write_notes"), toggleFocus = toggle("mcp_focus_actions");
+  const toggleWrite = toggle("mcp_write_notes"), toggleFocus = toggle("mcp_focus_actions");
   const editor = h("div");
   let repos = [];
   try { repos = (await api(`${HUB}/admin/repos`)).repos; } catch { /* shown per connector as none */ }
@@ -2736,11 +2735,10 @@ async function sourcesCard() {
     : [h("div", { class: "muted small" }, "No collector has checked in yet.")];
   return card("Sources and connectors",
     "Connectors pull email, calendar, Teams chats, meeting transcripts, Confluence pages and Azure DevOps items into search. Each runs on a collector: \"nas\" (the container on the NAS) or another computer such as your work PC. Sign-in prompts appear here.",
-    h("div", { class: "row" }, h("label", { class: "inline" }, toggleNotes, " Search the new notes (beta Notes tab)"), note),
     hub.user && hub.user.admin ? h("div", { class: "row" }, h("label", { class: "inline", title: "Off: Note Station is no longer read, and its notes leave search (for everyone) within a few minutes. On again: they are read and searched again." },
       toggleStation, " Search Note Station notes")) : null,
     h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: create notes, add to them, change exact passages and attach files. Never delete; every change is in the note's history, marked \"by Claude\"; at most 60 changes an hour." },
-      toggleWrite, " Let Claude write notes (Notes tab only; never deletes)")),
+      toggleWrite, " Let Claude write notes (Notes tab only; never deletes)"), note),
     h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: mark Focus items done, snooze, pin or set their priority, and add notes about what you did. Each change is in the change log; at most 60 changes an hour, shared with note changes." },
       toggleFocus, " Let Claude change Focus items (done, snooze, pin, priority, notes)")),
     h("h3", { class: "sub-h" }, "Collectors"), ...collectors,
