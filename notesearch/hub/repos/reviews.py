@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     host      TEXT NOT NULL DEFAULT '',
     repo_key  TEXT NOT NULL DEFAULT '',
     title     TEXT NOT NULL DEFAULT '',
-    status    TEXT NOT NULL,                -- running, done, failed
+    status    TEXT NOT NULL,                -- running, done, failed; reviewed: marked reviewed outside the hub
     step      TEXT NOT NULL DEFAULT '',
     error     TEXT NOT NULL DEFAULT '',
     focus     TEXT NOT NULL DEFAULT '',

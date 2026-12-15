@@ -3201,7 +3201,8 @@ function reviewCards(list) {
     h("div", { class: "card-title row" }, h("span", { class: "grow" }, r.title || r.pr_url),
       r.status !== "running" ? h("button", { class: "btn small icon", title: "Remove this review", onclick: e => { e.stopPropagation(); removeReview(r); } }, "✕") : null),
     h("div", { class: "meta" }, h("span", null, fmtDateTime(r.created)), h("span", null, r.repo_key),
-      h("span", { class: "badge " + (r.status === "failed" ? "warn" : r.status === "done" ? "okb" : "meaning") }, r.status === "running" ? r.step : r.status),
+      h("span", { class: "badge " + (r.status === "failed" ? "warn" : ["done", "reviewed"].includes(r.status) ? "okb" : "meaning") },
+        r.status === "running" ? r.step : r.status === "reviewed" ? "reviewed elsewhere" : r.status),
       r.unread ? h("span", { class: "badge sev-major" }, `${r.unread} new`) : null,
       r.watch ? h("span", { class: "muted small" }, "watching") : null,
       r.pr_state && !["open", "active"].includes(r.pr_state) ? h("span", { class: "muted small" }, r.pr_state) : null))));
@@ -3295,14 +3296,40 @@ function drawRequests(box, d, load) {
           x.reason === "reviewer" ? h("span", { class: "badge okb" }, "reviewer") : null,
           x.tagged ? h("span", { class: "badge meaning", title: `In "${x.tagged.chat}" at ${x.tagged.when}` }, `tagged by ${x.tagged.by}`) : null,
           h("span", { class: "grow" }),
+          h("button", { class: "btn small", title: "You reviewed it elsewhere: keep it in Past reviews and take it off this list", onclick: async e => {
+            e.target.disabled = true;
+            try {
+              const r = await send("POST", `${HUB}/reviews/reviewed`, { pr_url: x.url, title: x.title || `#${x.number}`, author: x.author || "", repo: x.repo || "" });
+              d.prs = d.prs.filter(y => y !== x);
+              d.marked = [{ ...x, marked_id: r.id, marked_at: r.created }, ...(d.marked || [])];
+              drawRequests(box, d, load);
+            } catch (err) { e.target.disabled = false; alert(err.message); }
+          } }, "Reviewed"),
           x.review_id ? h("button", { class: "btn small", onclick: () => go("reviews", { id: x.review_id }) }, "Open my Priority Hub review")
             : h("button", { class: "btn small primary", onclick: () => go("reviews", { start: x.url }) }, "Review with Priority Hub")));
     })) : h("p", { class: "muted" }, "Nothing is waiting on your review."),
-    h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. Checked live; refreshed at most once a minute."));
+    (d.marked || []).length ? h("details", { class: "marked-reviewed" }, h("summary", { class: "muted small" }, `Marked reviewed, still open · ${d.marked.length}`),
+      h("ul", { class: "results" }, d.marked.map(x => h("li", { class: "card req" },
+        h("div", { class: "card-title" }, h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.title || `#${x.number}`)),
+        h("div", { class: "meta" }, h("span", { class: "badge" }, x.host === "ado" ? "ADO" : "GitHub"), h("span", null, `${x.repo} #${x.number}`),
+          h("span", null, `by ${x.author}`), h("span", { class: "muted small" }, `marked reviewed ${fmtDateTime(x.marked_at)}`), h("span", { class: "grow" }),
+          h("button", { class: "btn small", title: "Put it back on the list (the mark is removed from Past reviews)", onclick: async e => {
+            e.target.disabled = true;
+            try {
+              await send("DELETE", `${HUB}/reviews/${x.marked_id}`);
+              d.marked = d.marked.filter(y => y !== x);
+              const { marked_id, marked_at, ...back } = x;
+              d.prs = [...d.prs, back].sort((a, b) => (a.created || "").localeCompare(b.created || ""));
+              drawRequests(box, d, load);
+            } catch (err) { e.target.disabled = false; alert(err.message); }
+          } }, "Undo")))))) : null,
+    h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, and haven't marked Reviewed here, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. Checked live; refreshed at most once a minute."));
 }
 
 async function removeReview(r) {
-  if (!confirm(`Remove your Priority Hub review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
+  if (!confirm(r.status === "reviewed"
+    ? `Remove the "reviewed" mark on "${r.title || r.pr_url}"?\n\nIf your review is still requested, it goes back on "Waiting on your review". Nothing on the pull request changes.`
+    : `Remove your Priority Hub review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
   try { await send("DELETE", `${HUB}/reviews/${r.id}`); if (route().params.get("id")) go("reviews", { section: "past" }); else refresh(); }
   catch (err) { alert(err.message); }
 }
@@ -3516,6 +3543,9 @@ async function showReview(root, id) {
     return;
   }
   if (r.status === "failed") return root.replaceChildren(head, h("div", { class: "alert" }, `The review failed: ${r.error}`));
+  if (r.status === "reviewed") return root.replaceChildren(head, h("section", { class: "admin admin-card" },
+    h("p", null, `You marked this pull request reviewed on ${fmtDateTime(r.created)}. You reviewed it outside Priority Hub, so there are no findings here.`),
+    h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => go("reviews", { start: r.pr_url }) }, "Review it with Priority Hub too"))));
   const res = r.result;
   if ((r.events || []).some(e => !e.seen)) send("POST", `${HUB}/reviews/${id}/seen`).then(updateReviewBadge).catch(() => {});
   const ctxByLabel = Object.fromEntries((r.context || []).map(c => [c.label, c]));

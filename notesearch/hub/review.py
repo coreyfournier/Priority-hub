@@ -1226,6 +1226,8 @@ class Reviews:
         if review["status"] == "running":
             raise ReviewError("the review is still running; wait for it to finish")
         self.data.delete(review_id)
+        if review["status"] == "reviewed":
+            self._requests_cache = None  # back in "Waiting on your review" if it's still asked of you
 
     def my_prs(self, refresh: bool = False, max_age: float = 120) -> dict:
         """Your open PRs from every GitHub and Azure DevOps connector, with what each needs from you (cached)."""
@@ -1286,14 +1288,42 @@ class Reviews:
                     continue
                 if pr:
                     prs.append(dict(pr, connector="", reason="tagged", tagged=tag))
-        reviewed = {}
-        for rid, url in self.data.urls(self.user):
-            reviewed[url.rstrip("/").lower()] = rid
+        reviewed, marked = {}, {}
+        for r in reversed(self.data.recent(self.user, 5000)):  # oldest first: the latest review of a PR wins
+            key = r["pr_url"].rstrip("/").lower()
+            if r["status"] == "reviewed":
+                marked[key] = r
+            else:
+                reviewed[key] = r["id"]
+        waiting, done = [], []
         for x in prs:
-            x["review_id"] = reviewed.get(x["url"].rstrip("/").lower(), "")
-        prs.sort(key=lambda x: x["created"] or "")
-        self._requests_cache = {"prs": prs, "problems": problems, "at": time.time()}
+            key = x["url"].rstrip("/").lower()
+            x["review_id"] = reviewed.get(key, "")
+            if key in marked:  # you said you reviewed it elsewhere: out of the list, with an undo
+                done.append(dict(x, marked_id=marked[key]["id"], marked_at=marked[key]["created"]))
+            else:
+                waiting.append(x)
+        waiting.sort(key=lambda x: x["created"] or "")
+        done.sort(key=lambda x: x["marked_at"], reverse=True)
+        self._requests_cache = {"prs": waiting, "marked": done, "problems": problems, "at": time.time()}
         return self._requests_cache
+
+    def mark_reviewed(self, pr_url: str, title: str = "", author: str = "", repo: str = "") -> dict:
+        """A PR you reviewed outside Priority Hub (on GitHub, in Azure DevOps or with another tool). It's kept with your
+        past reviews, with no findings, and leaves "Waiting on your review". Nothing is sent to the PR."""
+        ref = parse_pr(pr_url)
+        url = pr_url.strip()
+        for r in self.data.recent(self.user, 5000):
+            if r["status"] == "reviewed" and r["pr_url"].rstrip("/").lower() == url.rstrip("/").lower():
+                return self.get(r["id"])  # marked already
+        review_id, now = uuid.uuid4().hex[:12], time.time()
+        self.data.add(self.user, {"id": review_id, "pr_url": url, "host": ref["host"], "repo_key": ref["key"],
+                                  "title": (title or "")[:300], "status": "reviewed", "created": now, "finished": now,
+                                  "pr": json.dumps({"url": url, "author": (author or "")[:200],
+                                                    "repo_label": (repo or "")[:200]})})
+        self._requests_cache = None
+        self.on_change("reviews")
+        return self.get(review_id)
 
     def _my_names(self) -> list[str]:
         import os

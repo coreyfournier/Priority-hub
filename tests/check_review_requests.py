@@ -79,4 +79,18 @@ assert got[("github", 7)]["review_id"] == "aaaaaaaaaaaa", "reviews already made 
 assert got[("ado", 10)]["required"] and not got[("ado", 17)]["required"] and got[("ado", 17)]["draft"]
 assert got[("ado", 10)]["url"].endswith("/Contoso/_git/Model.Pipeline/pullrequest/10")
 assert reviews.review_requests() is out, "cached for a minute"
-print("ALL REVIEW-REQUEST TESTS PASSED: closed, voted, declined, your own and group-only PRs are left out")
+assert out["marked"] == []
+
+# "Reviewed": you reviewed it elsewhere. It moves off the list into "marked", and into your past reviews
+m = reviews.mark_reviewed("https://github.com/o/r/pull/1", "PR 1", "dev", "o/r")
+assert m["status"] == "reviewed" and m["pr"]["author"] == "dev" and m["repo_key"], m
+assert reviews.mark_reviewed("https://github.com/o/r/pull/1/")["id"] == m["id"], "marking twice keeps one record"
+out = reviews.review_requests()
+assert ("github", 1) not in {(x["host"], x["number"]) for x in out["prs"]}, "marked PRs leave the list"
+assert [(x["number"], x["marked_id"]) for x in out["marked"]] == [(1, m["id"])], out["marked"]
+assert m["id"] in {r["id"] for r in db.repo("reviews").recent(1, 50)}, "kept with past reviews"
+assert m["id"] not in reviews.data.ids(1), "not an AI review: left out of exports and watching"
+reviews.delete(m["id"])  # undo
+out = reviews.review_requests()
+assert ("github", 1) in {(x["host"], x["number"]) for x in out["prs"]} and out["marked"] == [], "undo puts it back"
+print("ALL REVIEW-REQUEST TESTS PASSED: closed, voted, declined, your own, group-only and marked-reviewed PRs are left out")

@@ -904,6 +904,12 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                                     str(b.get("event_id") or ""), b.get("text"),
                                                     str(b.get("drafted") or "")))
 
+    async def reviews_mark(request):
+        b = await body_json(request)
+        text = lambda k: b.get(k) if isinstance(b.get(k), str) else ""
+        return JSONResponse(await run_in_threadpool(S(request).reviews.mark_reviewed, text("pr_url"), text("title"),
+                                                    text("author"), text("repo")))
+
     async def reviews_start(request):
         b = await body_json(request)
         sources = b.get("sources")
@@ -1385,6 +1391,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/reviews/unread", review_call(reviews_unread), methods=["GET"]),
         Route("/reviews/mine", review_call(reviews_mine), methods=["GET"]),
         Route("/reviews/requests", review_call(reviews_requests), methods=["GET"]),
+        Route("/reviews/reviewed", review_call(reviews_mark), methods=["POST"]),
         Route("/reviews/prepare", review_call(reviews_prepare), methods=["GET"]),
         Route("/reviews/summary", review_call(reviews_summary), methods=["POST"]),
         Route("/reviews/export", review_call(reviews_export), methods=["GET"]),
