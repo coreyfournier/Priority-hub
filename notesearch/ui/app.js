@@ -119,6 +119,11 @@ function terms(query) {
 // Make one-line extracts readable: checkboxes as symbols, image markers as a short label, no "(url)" repeats
 function tidy(text) {
   return text
+    .replace(/(^|\s)\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{0,}:?\s*(?=\s|$)/g, "$1")     // a table's |---|---| line
+    .replace(/\s*\|\s*\|\s*/g, " · ").replace(/(^|\n)\s*\|\s*|\s*\|\s*($|\n)/g, "$1$2").replace(/\s\|\s/g, " · ")  // cells
+    .replace(/(^|\n)\s*#{1,6}\s+/g, "$1")                                       // heading marks
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "$1 $2")                    // [label](url)
+    .replace(/\\([\\`*_{}\[\]()#+\-.!|~>])/g, "$1")                              // \-escapes
     .replace(/\[image:[^\]]*(\]|$)/g, "[image]")
     .replace(/\[x\]\s*/g, "☑ ").replace(/\[ \]\s*/g, "☐ ")
     .replace(/(https?:\/\/\S+) \(\1\)/g, "$1");
@@ -661,7 +666,7 @@ async function showNote(noteId, sectionId, query) {
   const names = n.kind === "chat" ? await myNames() : null;  // chats: highlight tags and convert message times
   for (const s of n.sections) {
     const lines = s.text.split("\n");
-    if (s.heading && lines[0].trim() === s.heading.trim()) lines.shift();
+    if (s.heading && lines[0].replace(/^\s*#{1,6}\s+/, "").trim() === s.heading.trim()) lines.shift();
     body.append(h("section", { class: "section", "data-sid": s.section_id },
       s.heading ? h("h2", null, hl(s.heading, words)) : null,
       s.people.length && s.heading ? h("div", { class: "section-people" }, s.people.join(" · ")) : null,
@@ -736,27 +741,62 @@ function taggedLine(line, names) {
   return !rx.test(m[1]) && rx.test(m[2]);
 }
 
+// A note's text as it reads: Markdown is drawn (headings, tables, lists, quotes, code, bold, links) with the search
+// words highlighted; checkboxes, images and chat lines that name you as before
 function renderLines(lines, noteId, words, names) {
   const out = [];
-  let list = null;
-  const flush = () => { if (list) { out.push(list); list = null; } };
+  let list = null, table = null, code = null;
+  const flush = () => {
+    if (list) { out.push(list); list = null; }
+    if (table) { out.push(drawLineTable(table, noteId, words)); table = null; }
+  };
   for (const raw of lines) {
-    let line = raw.trimEnd();
+    let line = raw.trimEnd(), m;
+    if (code) {  // inside a ``` block: as written, until it closes
+      if (/^\s*```/.test(line)) { out.push(h("pre", { class: "md-code" }, h("code", null, code.join("\n")))); code = null; }
+      else code.push(raw);
+      continue;
+    }
+    if (/^\s*```/.test(line)) { flush(); code = []; continue; }
     if (!line.trim()) { flush(); continue; }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      if (list) { out.push(list); list = null; }
+      (table ||= []).push(line);
+      continue;
+    }
+    if (table) { out.push(drawLineTable(table, noteId, words)); table = null; }
     let content = lineContent(line, noteId, words);
     if (content.check) { flush(); out.push(content.node); continue; }
-    if (/^\s*- /.test(line)) {
-      list ||= h("ul");
-      list.append(h("li", null, lineContent(line.replace(/^\s*- /, ""), noteId, words).node));
+    if ((m = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
+      const tag = m[1] ? "ol" : "ul";
+      if (list && list.tagName.toLowerCase() !== tag) { out.push(list); list = null; }
+      list ||= h(tag, m[1] && m[1] !== "1" ? { start: m[1] } : null);
+      list.append(h("li", null, lineContent(m[2], noteId, words).node));
       continue;
     }
     flush();
+    if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*$/))) { out.push(h(m[1].length <= 2 ? "h3" : "h4", { class: "md-h" }, lineContent(m[2], noteId, words).node)); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push(h("hr")); continue; }
+    if ((m = line.match(/^\s*>\s?(.*)$/))) { out.push(h("blockquote", null, lineContent(m[1], noteId, words).node)); continue; }
     const tagged = taggedLine(line, names);
     if (names && /^\d\d:\d\d [^:]{1,80}: /.test(line)) content = lineContent(line.replace(/^\d\d:\d\d/, t => clock(t)), noteId, words);  // a chat line's time
     out.push(h("p", { class: tagged ? "tagged-line" : null }, tagged ? h("span", { class: "badge tag-you" }, "@ you") : null, tagged ? " " : null, content.node));
   }
+  if (code) out.push(h("pre", { class: "md-code" }, h("code", null, code.join("\n"))));
   flush();
   return out;
+}
+
+// Markdown table rows -> a table: a |---| line after the first row makes it the header
+function drawLineTable(rows, noteId, words) {
+  const cells = l => l.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(c => c.trim());
+  const sep = r => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(r);
+  const head = rows.length > 1 && sep(rows[1]) ? cells(rows[0]) : null;
+  const body = rows.filter((r, i) => !sep(r) && !(head && i === 0)).map(cells);
+  const cell = (tag, c) => h(tag, null, lineContent(c, noteId, words).node);
+  return h("table", { class: "md-table" },
+    head ? h("thead", null, h("tr", null, head.map(c => cell("th", c)))) : null,
+    h("tbody", null, body.map(r => h("tr", null, r.map(c => cell("td", c))))));
 }
 
 function lineContent(line, noteId, words) {
@@ -772,17 +812,36 @@ function lineContent(line, noteId, words) {
   return { check: false, node: h("span", null, withImages(line, noteId, words)) };
 }
 
+// Inline Markdown in a note's text: **bold**, *italic*, `code`, [links](https://…) and \-escaped characters; the rest
+// as plain text with bare links and highlighted search words
+function mdSpan(text, words) {
+  const out = [];
+  const re = /(\*\*([^*]+?)\*\*)|(`([^`]+)`)|(\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))|((?<![\w*])\*([^*\s][^*]*?)\*(?![\w*]))/g;
+  const plain = t => inline(t.replace(/\\([\\`*_{}\[\]()#+\-.!|~>])/g, "$1"), words);
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(...plain(text.slice(last, m.index)));
+    if (m[1]) out.push(h("strong", null, mdSpan(m[2], words)));
+    else if (m[3]) out.push(h("code", null, m[4]));
+    else if (m[5]) out.push(h("a", { href: m[7], target: "_blank", rel: "noopener noreferrer", onclick: e => e.stopPropagation() }, plain(m[6])));
+    else out.push(h("em", null, mdSpan(m[9], words)));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(...plain(text.slice(last)));
+  return out;
+}
+
 function withImages(text, noteId, words) {
   const nodes = [];
   let last = 0;
   for (const m of text.matchAll(IMAGE_RE)) {
-    nodes.push(...inline(text.slice(last, m.index), words));
+    nodes.push(...mdSpan(text.slice(last, m.index), words));
     const full = imgUrl(noteId, m[2], true);
     nodes.push(h("img", { class: "note-img", src: imgUrl(noteId, m[2], false), alt: m[1], loading: "lazy",
       onclick: () => lightbox(full) }));
     last = m.index + m[0].length;
   }
-  nodes.push(...inline(text.slice(last), words));
+  nodes.push(...mdSpan(text.slice(last), words));
   return nodes;
 }
 
@@ -3675,6 +3734,17 @@ function reviewAskSection(reviewId, res) {
       "What did we decide about this in meetings or chats, and does the PR match it?", "What should I ask the author before approving?"] });
 }
 
+// Ask boxes: Enter asks, Shift+Enter starts a new line (Ctrl+Enter still asks). Not while an input method is composing
+// a word, and a held-down Enter asks once.
+const ASK_HINT = "Enter to ask · Shift+Enter for a new line";
+function askKeys(ta, form) {
+  ta.addEventListener("keydown", e => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!e.repeat) form.requestSubmit();
+  });
+}
+
 // An Ask box for one context: a PR review, the Focus list or the to-dos. The conversation stays in the box.
 function askPanel(o) {
   const convo = h("div");
@@ -3687,8 +3757,8 @@ function askPanel(o) {
       try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "", ...o.extra }); showThread(a.id); }
       catch (err) { flash(msg, err.message, false); }
     } }, ta, h("div", { class: "row" }, h("button", { class: "btn primary small", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
-      h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
-    ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
+      h("span", { class: "muted small kbd-hint" }, ASK_HINT), msg));
+    askKeys(ta, form);
     return { form, ta };
   };
   const showThread = async id => {
@@ -4948,8 +5018,8 @@ function askInput(parentId, current = {}) {
     try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "", ...choice.value() }); go("ask", { id: a.id }); }
     catch (err) { flash(msg, err.message, false); }
   } }, ta, choice.el, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
-    h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
-  ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
+    h("span", { class: "muted small kbd-hint" }, ASK_HINT), msg));
+  askKeys(ta, form);
   return form;
 }
 
@@ -5099,7 +5169,8 @@ const quick = (() => {
     const n = notes.get(id), s = n.sections.find(y => y.section_id === sid) || n.sections[0];
     view.replaceChildren(h("div", { class: "quick-title" }, veil([n.title || "(untitled)", s && s.heading ? ` › ${s.heading}` : ""], id, true, true)),
       h("div", { class: "muted small" }, [fmtDate(n.date), n.notebook, n.people.slice(0, 4).join(", ")].filter(Boolean).join(" · ")),
-      h("div", { class: "quick-text" }, veil([inline(tidy((s ? s.text : n.text) || "").slice(0, 3000), terms(input.value))], id)));
+      h("div", { class: "quick-text note-body" }, veil(renderLines(((s ? s.text : n.text) || "").slice(0, 3000).split("\n")
+        .filter((l, i) => !(i === 0 && s && s.heading && l.replace(/^\s*#{1,6}\s+/, "").trim() === s.heading.trim())), id, terms(input.value), null), id)));
   }
   // nothing typed yet: the last searches and the notes opened last, kept on this device
   function recents() {
