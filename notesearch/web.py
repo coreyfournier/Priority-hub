@@ -18,11 +18,13 @@ GET /api/v1/code/file?repo=&path=&start=&end=
 GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher admin (forwarded; see ADMIN_ALLOWED)
 GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
 GET /api/v1/events                            live updates (Server-Sent Events): which part changed, never the data
+GET /api/v1/version                           the page's version (a fingerprint of its files): open pages offer a reload
 
 Errors are {"error": message} with status 400 (bad input), 404 (not found) or 503 (index not ready).
 
 Every call is for one person (decided by notesearch.server.Auth, see notesearch/users.py) and sees only their data.
 """
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -436,6 +438,19 @@ import mimetypes
 mimetypes.add_type("application/manifest+json", ".webmanifest")  # the app manifest (installing NoteSearch as an app)
 
 
+def ui_version() -> str:
+    """A fingerprint of the page's own files: it changes when a deploy changes the page, not with server-only changes."""
+    digest = hashlib.sha256()
+    for name in ("index.html", "app.js", "style.css", "sw.js"):
+        path = UI_DIR / name
+        if path.exists():
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+UI_VERSION = ui_version()
+
+
 class UIFiles(StaticFiles):
     """The UI's static files, rechecked on every load (cheap with ETags) so a new version shows up right away."""
 
@@ -468,6 +483,7 @@ def routes() -> list:
         Route("/collector.zip", _collector_zip),
         Route("/admin/{path:path}", _admin, methods=["GET", "PATCH", "POST"]),
         Route("/events", _events),
+        Route("/version", _json(lambda request: {"ui": UI_VERSION})),
         Route("/hub/{path:path}", _hub, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
     ]
     return [Route("/api/v1", _json(_index)),  # without the trailing slash, which the mount below does not match

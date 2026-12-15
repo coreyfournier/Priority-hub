@@ -34,3 +34,10 @@ for method, path in sorted(calls):
 assert len(calls) > 30, f"only {len(calls)} hub calls found in app.js: the pattern needs a look"
 assert not missing, "the web server doesn't forward these hub calls (add them to HUB_ALLOWED in web.py):\n  " + "\n  ".join(missing)
 print(f"ALL {len(calls)} HUB CALLS FROM THE PAGE ARE FORWARDED")
+
+# the page's version: a fingerprint of its own files, served to open pages so they can offer a reload after a deploy
+from notesearch import web  # noqa: E402
+assert re.fullmatch(r"[0-9a-f]{12}", web.UI_VERSION) and web.ui_version() == web.UI_VERSION
+api = next(r for r in web.routes() if isinstance(r, web.Mount) and r.path == "/api/v1")
+assert any(getattr(r, "path", "") == "/version" for r in api.routes), "GET /api/v1/version"
+print("the page's version is served")

@@ -4048,8 +4048,36 @@ function liveEvent(e) {
   liveStale = true;
   clearTimeout(liveTimer); liveTimer = setTimeout(liveApply, 1500);  // a burst of changes: one refresh
 }
-if (window.EventSource) new EventSource(`${API}/events`).onmessage = liveEvent;  // reconnects by itself
-document.addEventListener("visibilitychange", () => { if (!document.hidden && liveStale) liveApply(); });
+// A new version of the page (a deploy changed its files): checked when the live connection opens (it drops and comes
+// back when the server restarts) and when the tab is shown again. A small note offers a reload; nothing reloads by
+// itself, so nothing being written is lost.
+const pageVersion = {
+  loaded: null, offered: null,
+  async check() {
+    let v;
+    try { v = (await api("/version")).ui; } catch { return; }
+    if (!v) return;
+    if (!this.loaded) { this.loaded = v; return; }  // the version this page loaded with
+    if (v === this.loaded || v === this.offered) return;
+    this.offered = v;
+    document.querySelector(".update-note")?.remove();
+    const note = h("div", { class: "update-note", role: "status" },
+      h("span", null, "A new version of Priority Hub is ready."),
+      h("button", { class: "btn small primary", type: "button", onclick: () => location.reload() }, "Reload"),
+      h("button", { class: "btn small icon", type: "button", title: "Not now", "aria-label": "Not now", onclick: () => note.remove() }, "✕"));
+    document.body.append(note);
+  },
+};
+if (window.EventSource) {
+  const live = new EventSource(`${API}/events`);  // reconnects by itself
+  live.onmessage = liveEvent;
+  live.onopen = () => pageVersion.check();
+} else pageVersion.check();
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (liveStale) liveApply();
+  pageVersion.check();
+});
 addEventListener("hashchange", () => { liveStale = false; });  // a new page loads fresh anyway
 
 // ---------------------------------------------------------------- Focus (priorities)
