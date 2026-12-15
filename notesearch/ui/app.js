@@ -3938,11 +3938,30 @@ function liveApply() {
   liveStale = false;
   refresh();
 }
+// On the Notes page, a change made elsewhere redraws only the list beside the open note: the note being written stays
+// as it is, and the list keeps its filter and scroll position. Not while the filter is being typed in.
+let liveListTimer = null;
+async function liveNoteList() {
+  clearTimeout(liveListTimer);
+  const v = notesView;
+  if (!v || v.kind !== "notes" || !v.root.isConnected) return;
+  if (v.side.contains(document.activeElement)) { liveListTimer = setTimeout(liveNoteList, 3000); return; }
+  const kept = v.side.querySelector("input[type=search]")?.value || "", top = v.side.querySelector(".note-list")?.scrollTop || 0;
+  await drawNoteList(v.side, route().params.get("id"));
+  const filter = v.side.querySelector("input[type=search]");
+  if (kept && filter) { filter.value = kept; filter.dispatchEvent(new Event("input")); }
+  const list = v.side.querySelector(".note-list");
+  if (list) list.scrollTop = top;
+}
 function liveEvent(e) {
   let ev;
   try { ev = JSON.parse(e.data); } catch { return; }
   if (!ev.topic || ev.origin === CLIENT_ID) return;
   LIVE_BADGES[ev.topic]?.();
+  if (ev.topic === "notes") {
+    delete listCache[`${HUB}/notes`];  // a note made or changed elsewhere (another device, or Claude): not the minute-old list
+    if (route().view === "notes") return liveNoteList();
+  }
   if (ev.topic === "index") loadSensitive().then(changed => {  // something was found sensitive, or cleared
     if (!changed) return;
     liveStale = true;
