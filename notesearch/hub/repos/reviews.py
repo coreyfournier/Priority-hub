@@ -38,6 +38,9 @@ class ReviewRepository(Protocol):
     # read by Focus
     def watched_threads(self, user: int) -> list[dict]: ...  # comment threads on PRs being watched, with the PR
     def unanswered_comments(self, user: int) -> list[dict]: ...  # replies and comments with no reply of yours yet
+    # the PR lists last fetched from GitHub and Azure DevOps (waiting on your review, your own), shown at once
+    def kept_list(self, user: int, name: str) -> dict | None: ...
+    def keep_list(self, user: int, name: str, data: dict) -> None: ...
 
 
 SCHEMA = """
@@ -49,6 +52,13 @@ CREATE TABLE IF NOT EXISTS review_rules (
     scope   TEXT NOT NULL DEFAULT 'all',   -- all, project:<name>, repo:<key>
     enabled INTEGER NOT NULL DEFAULT 1,
     created REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pr_lists (
+    user_id INTEGER NOT NULL,
+    name    TEXT NOT NULL,                  -- requests, mine
+    data    TEXT NOT NULL,                  -- the list as last fetched (JSON)
+    at      REAL NOT NULL,
+    PRIMARY KEY (user_id, name)
 );
 CREATE TABLE IF NOT EXISTS reviews (
     id        TEXT PRIMARY KEY,
@@ -258,3 +268,14 @@ class SqliteReviews:
             "FROM review_events e JOIN reviews r ON r.id = e.review_id WHERE r.user_id = ? AND e.kind IN ('reply', "
             "'comment') AND NOT EXISTS (SELECT 1 FROM review_events m WHERE m.review_id = e.review_id AND "
             "m.kind = 'my_reply' AND m.data LIKE '%' || e.event_id || '%')", (user,))
+
+    # ---- PR lists kept between fetches
+
+    def kept_list(self, user: int, name: str) -> dict | None:
+        r = self.db.row("SELECT data FROM pr_lists WHERE user_id = ? AND name = ?", (user, name))
+        return json.loads(r["data"]) if r else None
+
+    def keep_list(self, user: int, name: str, data: dict) -> None:
+        self.db.run("INSERT INTO pr_lists (user_id, name, data, at) VALUES (?, ?, ?, ?) ON CONFLICT (user_id, name) "
+                    "DO UPDATE SET data = excluded.data, at = excluded.at",
+                    (user, name, json.dumps(data, default=str), data.get("at") or 0))

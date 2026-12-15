@@ -731,6 +731,15 @@ class AzureDevOps:
         return {"id": r.json().get("id"), "url": ""}
 
 
+LIST_VERSION = 1  # of the kept PR lists' shape: a list kept in another shape is fetched again
+
+
+def _list_sig(d: dict) -> str:
+    """What a page would show differently: which PRs, and what each needs."""
+    return json.dumps([[x.get("url"), x.get("marker"), x.get("draft"), x.get("required"), bool(x.get("tagged")),
+                        x.get("title")] for x in d.get("prs", [])] + [d.get("problems", [])], default=str)
+
+
 def is_bot(user: dict | None) -> bool:
     """A bot or app account (CI plans, cost reports, coverage): its comments are output, not discussion."""
     user = user or {}
@@ -982,6 +991,9 @@ class Reviews:
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
         self.data, self.items = db.repo("reviews"), db.repo("items")  # reviews, rules, events, threads
         self.wake = threading.Event()
+        self._lists: dict[str, dict] = {}  # "requests", "mine": the last lists from GitHub and Azure DevOps
+        self._lists_running: set[str] = set()
+        self._lists_lock = threading.Lock()
         self._prepared_cache: dict[str, dict] = {}  # "<host>:<repo key>#<number>" -> {at, pr, repo, summary}
 
     # ---- before a review: the PR, what will apply, and which model
@@ -1226,14 +1238,58 @@ class Reviews:
         if review["status"] == "running":
             raise ReviewError("the review is still running; wait for it to finish")
         self.data.delete(review_id)
-        if review["status"] == "reviewed":
-            self._requests_cache = None  # back in "Waiting on your review" if it's still asked of you
+
+    # ---- lists from GitHub and Azure DevOps: kept, so a page shows them at once
+
+    def _kept_list(self, name: str, fetch, refresh: bool, max_age: float) -> dict:
+        """The kept list, at once; when it's older than max_age a fresh one is fetched in the background, and the
+        person's open pages hear about it if anything changed ("refreshing" says one is on its way). Only the first
+        time, or with refresh, does the caller wait for GitHub and Azure DevOps."""
+        with self._lists_lock:
+            kept = self._lists.get(name)
+            if kept is None:  # after a restart: the lists kept in the database
+                saved = self.data.kept_list(self.user, name)
+                if saved and saved.get("v") == LIST_VERSION:
+                    kept = self._lists[name] = saved
+        if kept is None or refresh:
+            return self._fetch_list(name, fetch)
+        if time.time() - kept["at"] >= max_age:
+            self._refresh_list(name, fetch)
+        with self._lists_lock:
+            return dict(kept, refreshing=name in self._lists_running)
+
+    def _fetch_list(self, name: str, fetch) -> dict:
+        data = dict(fetch(), v=LIST_VERSION)
+        with self._lists_lock:
+            self._lists[name] = data
+        self.data.keep_list(self.user, name, data)
+        return dict(data, refreshing=False)
+
+    def _refresh_list(self, name: str, fetch) -> None:
+        with self._lists_lock:
+            if name in self._lists_running:
+                return  # one at a time
+            self._lists_running.add(name)
+            before = self._lists.get(name)
+
+        def run():
+            try:
+                after = self._fetch_list(name, fetch)
+                if before is None or _list_sig(before) != _list_sig(after):
+                    self.on_change("reviews")
+            except Exception:
+                log.exception("refreshing the %s list failed", name)
+            finally:
+                with self._lists_lock:
+                    self._lists_running.discard(name)
+        threading.Thread(target=run, name=f"pr-list-{name}-{self.user}", daemon=True).start()
 
     def my_prs(self, refresh: bool = False, max_age: float = 120) -> dict:
-        """Your open PRs from every GitHub and Azure DevOps connector, with what each needs from you (cached)."""
-        cached = getattr(self, "_my_prs_cache", None)
-        if cached and not refresh and time.time() - cached["at"] < max_age:
-            return cached
+        """Your open PRs from every GitHub and Azure DevOps connector, with what each needs from you (kept: see
+        _kept_list)."""
+        return self._kept_list("mine", self._fetch_my_prs, refresh, max_age)
+
+    def _fetch_my_prs(self) -> dict:
         prs, problems = [], []
         with httpx.Client(timeout=60, trust_env=False) as client:
             for c in self.connectors_fn():
@@ -1250,14 +1306,15 @@ class Reviews:
                 prs += [dict(x, connector=c["name"]) for x in found]
         prs.sort(key=lambda x: x["activity"] or "", reverse=True)  # newest activity first, then what needs you most
         prs.sort(key=lambda x: (not x["needs"], -sum(n["weight"] for n in x["needs"])))
-        self._my_prs_cache = {"prs": prs, "problems": problems, "at": time.time()}
-        return self._my_prs_cache
+        return {"prs": prs, "problems": problems, "at": time.time()}
 
     def review_requests(self, refresh: bool = False) -> dict:
-        """Open PRs waiting on your review, from every GitHub and Azure DevOps connector (cached for a minute)."""
-        cached = getattr(self, "_requests_cache", None)
-        if cached and not refresh and time.time() - cached["at"] < 60:
-            return cached
+        """Open PRs waiting on your review, from every GitHub and Azure DevOps connector (kept: see _kept_list), less
+        the ones you marked Reviewed (listed apart, with an undo)."""
+        got = self._kept_list("requests", self._fetch_requests, refresh, 60)
+        return self._split_requests(got, [dict(x) for x in got["prs"]])
+
+    def _fetch_requests(self) -> dict:
         prs, problems = [], []
         tagged = self._chat_tags()
         with httpx.Client(timeout=60, trust_env=False) as client:
@@ -1288,6 +1345,9 @@ class Reviews:
                     continue
                 if pr:
                     prs.append(dict(pr, connector="", reason="tagged", tagged=tag))
+        return {"prs": prs, "problems": problems, "at": time.time()}
+
+    def _split_requests(self, got: dict, prs: list[dict]) -> dict:
         reviewed, marked = {}, {}
         for r in reversed(self.data.recent(self.user, 5000)):  # oldest first: the latest review of a PR wins
             key = r["pr_url"].rstrip("/").lower()
@@ -1305,8 +1365,7 @@ class Reviews:
                 waiting.append(x)
         waiting.sort(key=lambda x: x["created"] or "")
         done.sort(key=lambda x: x["marked_at"], reverse=True)
-        self._requests_cache = {"prs": waiting, "marked": done, "problems": problems, "at": time.time()}
-        return self._requests_cache
+        return dict(got, prs=waiting, marked=done)
 
     def mark_reviewed(self, pr_url: str, title: str = "", author: str = "", repo: str = "") -> dict:
         """A PR you reviewed outside Priority Hub (on GitHub, in Azure DevOps or with another tool). It's kept with your
@@ -1321,7 +1380,6 @@ class Reviews:
                                   "title": (title or "")[:300], "status": "reviewed", "created": now, "finished": now,
                                   "pr": json.dumps({"url": url, "author": (author or "")[:200],
                                                     "repo_label": (repo or "")[:200]})})
-        self._requests_cache = None
         self.on_change("reviews")
         return self.get(review_id)
 

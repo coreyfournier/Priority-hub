@@ -3287,7 +3287,7 @@ function myPrs() {
   const load = refresh => api(`${HUB}/reviews/mine`, refresh ? { refresh: 1 } : {}).then(d => {
     const needs = d.prs.filter(x => x.needs.length), rest = d.prs.filter(x => !x.needs.length);
     box.replaceChildren(
-      h("div", { class: "row" }, h("h2", { class: "page-h grow" }, `My pull requests · ${d.prs.length}`),
+      h("div", { class: "row" }, h("h2", { class: "page-h grow" }, `My pull requests · ${d.prs.length}`), listChecked(d, box, load),
         h("button", { class: "btn small", onclick: () => { box.querySelector(".results")?.classList.add("dim"); load(true); } }, "Refresh")),
       ...d.problems.map(p => h("div", { class: "alert" }, p)),
       needs.length ? h("div", { class: "panel-title" }, `Need you · ${needs.length}`) : null,
@@ -3325,6 +3325,13 @@ function pastReviews(all, q) {
 
 // Open PRs waiting on your review: requested from you (or your teams) and not yet reviewed, voted on or declined
 
+// When a PR list was checked; while a newer one is being fetched (the kept one is shown at once), load it again
+// shortly, so the page catches up without waiting
+function listChecked(d, box, load) {
+  if (d.refreshing) setTimeout(() => { if (box.isConnected) load(false); }, 4000);
+  return h("span", { class: "muted small" }, d.refreshing ? "Checking for changes…" : d.at ? `checked ${ago(d.at)}` : "");
+}
+
 function reviewRequests() {
   const box = h("div", { class: "requests" }, h("div", { class: "panel-title" }, "Waiting on your review"),
     h("div", { class: "loading" }, "Checking GitHub and Azure DevOps…"));
@@ -3339,7 +3346,7 @@ function drawRequests(box, d, load) {
   const shown = d.prs;
   const daysOld = x => x.created ? Math.floor((Date.now() - Date.parse(x.created)) / 86400000) : null;
   box.replaceChildren(
-    h("div", { class: "row" }, h("div", { class: "panel-title grow" }, `Waiting on your review · ${shown.length}`),
+    h("div", { class: "row" }, h("div", { class: "panel-title grow" }, `Waiting on your review · ${shown.length}`), listChecked(d, box, load),
       h("button", { class: "btn small", onclick: () => { box.querySelector(".req-list")?.classList.add("dim"); load(true); } }, "Refresh")),
     ...d.problems.map(p => h("div", { class: "alert" }, p)),
     shown.length ? h("ul", { class: "results req-list" }, shown.map(x => {
@@ -3382,7 +3389,7 @@ function drawRequests(box, d, load) {
               drawRequests(box, d, load);
             } catch (err) { e.target.disabled = false; alert(err.message); }
           } }, "Undo")))))) : null,
-    h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, and haven't marked Reviewed here, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. Checked live; refreshed at most once a minute."));
+    h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, and haven't marked Reviewed here, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. The last list is shown at once; when it's over a minute old it's checked again in the background, and Refresh waits for a fresh one."));
 }
 
 async function removeReview(r) {

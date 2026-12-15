@@ -78,8 +78,26 @@ assert got[("github", 2)]["draft"]
 assert got[("github", 7)]["review_id"] == "aaaaaaaaaaaa", "reviews already made here are linked"
 assert got[("ado", 10)]["required"] and not got[("ado", 17)]["required"] and got[("ado", 17)]["draft"]
 assert got[("ado", 10)]["url"].endswith("/Contoso/_git/Model.Pipeline/pullrequest/10")
-assert reviews.review_requests() is out, "cached for a minute"
+again = reviews.review_requests()
+assert again["at"] == out["at"] and not again["refreshing"], "kept: no new fetch within a minute"
 assert out["marked"] == []
+# kept in the database: after a restart the list is shown at once, without asking GitHub or Azure DevOps
+fresh = rv.Reviews(db, None, db.settings, lambda: [], "", "", "", "")
+assert fresh.review_requests()["at"] == out["at"], "the kept list, from the database"
+# older than a minute: the kept list at once, a fresh one fetched in the background; the page hears if it changed
+heard = []
+reviews.on_change = heard.append
+reviews._lists["requests"]["at"] -= 120
+old = reviews._lists["requests"]["at"]
+stale = reviews.review_requests()
+assert stale["at"] == old and stale["refreshing"], (stale["at"], old, stale.get("refreshing"))
+for _ in range(100):
+    if not reviews._lists_running:
+        break
+    time.sleep(0.05)
+assert reviews.review_requests()["at"] > old, "the background fetch replaced it"
+assert heard == [], "nothing changed: the pages aren't told"
+reviews.on_change = lambda topic: None
 
 # "Reviewed": you reviewed it elsewhere. It moves off the list into "marked", and into your past reviews
 m = reviews.mark_reviewed("https://github.com/o/r/pull/1", "PR 1", "dev", "o/r")

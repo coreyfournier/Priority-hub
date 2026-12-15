@@ -256,7 +256,7 @@ HUB_ALLOWED = [
     ("GET", re.compile(r"admin/items")),
     ("GET", re.compile(r"admin/ingest-token")),
     ("GET", re.compile(r"reviews(/requests|/mine|/prepare)?")),
-    ("POST", re.compile(r"reviews(/summary)?")),
+    ("POST", re.compile(r"reviews(/summary|/reviewed)?")),
     ("GET", re.compile(r"reviews/[0-9a-f]{12}")),
     ("DELETE", re.compile(r"reviews/[0-9a-f]{12}")),
     ("POST", re.compile(r"reviews/[0-9a-f]{12}/(post|seen|check|rate|draft-reply|reply|verify|restore)")),
