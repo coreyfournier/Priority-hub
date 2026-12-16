@@ -5,7 +5,8 @@
 
 .DESCRIPTION
   Registers tasks for the signed-in user (no administrator rights needed):
-    - "Priority Hub collector": starts at log-on with no window (pyw.exe), restarts if it stops.
+    - "Priority Hub collector": starts at log-on with no window (pyw.exe, or pythonw.exe when the py launcher isn't
+      installed), restarts if it stops.
     - "Priority Hub agent - <name>": one per push agent (Teams, Zoom, artifacts ...), every N minutes, running
       `claude -p` with the agent's prompt. A run is skipped when the hub can't be reached (off the VPN), and never
       overlaps the previous run.
@@ -63,8 +64,20 @@ $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" 
 if (-not $NoCollector -and -not $PromptsOnly) {
   $token = Join-Path $Home_ "token"
   if (-not (Test-Path $token)) { throw "No collector token at $token. Create one in Settings > Sources (Set up a collector on another computer) and save it there." }
-  $pyw = (Get-Command pyw.exe -ErrorAction SilentlyContinue).Source
-  if (-not $pyw) { throw "pyw.exe (the Python launcher) wasn't found. Install Python 3.10+ from python.org with the launcher." }
+  # Python with no window: the py launcher's pyw.exe, else the pythonw.exe beside python.exe (winget, the Microsoft
+  # Store or a company install may leave the launcher out). Each is checked with its console twin for 3.10+.
+  $pyw = $null
+  $found = @()
+  foreach ($n in "pyw.exe", "pythonw.exe") { $found += @(Get-Command $n -All -ErrorAction SilentlyContinue | ForEach-Object Source) }
+  $found += @(Get-Command python.exe -All -ErrorAction SilentlyContinue | ForEach-Object { Join-Path (Split-Path $_.Source) "pythonw.exe" })
+  foreach ($w in $found | Select-Object -Unique) {
+    $console = Join-Path (Split-Path $w) ($(if ((Split-Path $w -Leaf) -ieq "pyw.exe") { "py.exe" } else { "python.exe" }))
+    if (-not ((Test-Path $w) -and (Test-Path $console))) { continue }
+    $ok = try { & $console -c "import sys; print(sys.version_info >= (3, 10))" 2>$null } catch { $null }
+    if ("$ok".Trim() -eq "True") { $pyw = $w; break }
+  }
+  if (-not $pyw) { throw "No Python 3.10 or later was found (looked for pyw.exe and pythonw.exe). Install it from python.org, or with: winget install Python.Python.3.12" }
+  Write-Host "Collector runs with $pyw"
   $action = New-ScheduledTaskAction -Execute $pyw -WorkingDirectory $Project `
     -Argument "-m notesearch.collect --hub $Hub --name $Name --token-file `"$token`""
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `

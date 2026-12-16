@@ -196,7 +196,8 @@ def _collector_zip(request: Request):
                    "@echo off\r\nREM NoteSearch collector. Put the token from Admin > Sources and connectors in\r\n"
                    "REM %USERPROFILE%\\.notesearch\\token, then run this file (or schedule it at log on).\r\n"
                    "cd /d %~dp0\r\n"
-                   f"py -m notesearch.collect --hub {hub} --name work-pc --token-file "
+                   "set PY=py\r\nwhere py >nul 2>nul || set PY=python\r\n"  # no py launcher: python on PATH
+                   f"%PY% -m notesearch.collect --hub {hub} --name work-pc --token-file "
                    "%USERPROFILE%\\.notesearch\\token\r\n")
         z.writestr("notesearch-collector/README.txt",
                    "NoteSearch collector\r\n====================\r\n"
