@@ -58,6 +58,15 @@ if ($Remove) {
   return
 }
 
+# Tasks from the earlier manual setup (outside \Priority Hub\) would run the collector or an agent twice
+$old = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+  $_.TaskPath -ne $Folder -and ($_.Actions | Where-Object { "$($_.Execute) $($_.Arguments)" -match "notesearch\.collect|\.notesearch\\agents|_AGENT\.md" }) })
+if ($old.Count -and -not $PromptsOnly) {
+  Write-Warning ("These tasks from an earlier setup run the same things, so they would run twice: " +
+    (($old | ForEach-Object { "$($_.TaskPath)$($_.TaskName)" }) -join ", ") +
+    ". Remove them in Task Scheduler (or: Unregister-ScheduledTask -TaskName <name>) once the new tasks work.")
+}
+
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
 # ---------------------------------------------------------------- the collector

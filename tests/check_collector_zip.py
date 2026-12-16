@@ -4,6 +4,7 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -34,6 +35,14 @@ assert "-PromptsOnly" not in read(z, "install-tasks.cmd") and "--hub https://hub
 for bad in ("", "hub=x%26calc", "hub=http%3A%2F%2Fa%20%26%20calc", "hub=http%3A%2F%2Fa%22%0D%0Acalc"):
     c = read(download(bad), "install-tasks.cmd")
     assert "-Hub http://nas.local:8767 " in c and "calc" not in c, (bad, c)
+
+# the download runs on its own: unzipped, the collector and every connector import with nothing else of notesearch
+alone = root / "alone"
+z.extractall(alone)
+r = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import notesearch.collect.runner, notesearch.collect.folder; from notesearch import logs; "
+                    "print(notesearch.__file__)", str(alone / "notesearch-collector")], capture_output=True, text=True, timeout=60)
+assert r.returncode == 0 and str(alone) in r.stdout, "the collector can't start from the download: " + r.stderr[-800:]
 
 ps = shutil.which("powershell") if os.name == "nt" else None
 if ps:

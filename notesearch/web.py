@@ -179,9 +179,13 @@ def _collector_zip(request: Request):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("notesearch-collector/notesearch/__init__.py", '"""NoteSearch (collector only)."""\n')
+        shared = set()
         for f in sorted((pkg / "collect").glob("*.py")):
             # writestr with today's date: files in the image are stamped 1970, which zip can't store
             z.writestr(f"notesearch-collector/notesearch/collect/{f.name}", f.read_bytes())
+            shared |= set(re.findall(r"^\s*from \.\. import ([\w, ]+)", f.read_text(encoding="utf-8"), re.M))
+        for name in sorted({m.strip() for s in shared for m in s.split(",")}):  # notesearch modules the collector uses
+            z.writestr(f"notesearch-collector/notesearch/{name}.py", (pkg / f"{name}.py").read_bytes())
         for f in sorted((pkg / "collect").glob("*.md")):
             z.writestr(f"notesearch-collector/{f.name}", f.read_bytes())
             z.writestr(f"notesearch-collector/notesearch/collect/{f.name}", f.read_bytes())  # where install-tasks.ps1 looks

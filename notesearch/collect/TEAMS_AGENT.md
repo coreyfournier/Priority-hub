@@ -36,8 +36,9 @@ skip the checks.
 
 Setup
 - State file: %USERPROFILE%\.notesearch\teams-agent\state.json, shaped
-  {"last_check": "<ISO time>", "done": {"<id>": "<ISO time>"}, "files": {"<contentUrl>": "<lastModified>"}}. If it is missing, create it with last_check = 3 days
-  ago and an empty done map.
+  {"last_check": "<ISO time>", "done": {"<id>": "<ISO time>"}, "channels": [...], "files": {"<contentUrl>": "<lastModified>"}}. If it is missing, create it with last_check = 3 days
+  ago and an empty done map. When you (or any helper script) write it back, keep every key that is there, including
+  ones not named here: dropping "channels" or "files" makes those parts start over.
 - Outbox folder: %USERPROFILE%\.notesearch\teams-agent\outbox (create it if missing).
 - Hub: {HUB_URL}/ingest/v1/items, with the header "Authorization: Bearer <token>", where the token
   is the contents of %USERPROFILE%\.notesearch\token. Never print the token or write it anywhere else.
