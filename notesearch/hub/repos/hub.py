@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -16,6 +17,8 @@ from typing import Protocol
 from ...persistence import sqlite_migrate as migrate
 from ...users import OWNER, SYSTEM, scoped_id  # noqa: F401
 from ..store import CONNECTOR_TYPES, HUB_DEFAULTS, SYSTEM_SETTINGS, item_id  # noqa: F401
+
+log = logging.getLogger(__name__)
 
 
 class HubRepository(Protocol):
@@ -166,6 +169,32 @@ class SqliteHub:
         from ...persistence.sqlite import SqliteDatabase
         self.sql = SqliteDatabase(self.conn, self.lock)  # shared by the repositories of hub.db
         self._repos: dict = {}
+        from ..vault import Secrets, Vault
+        self.vault = Vault.from_file()
+        self.secrets = Secrets(self.vault, self.repo("vault"))  # connector tokens, broker passwords: encrypted
+        self._secrets_into_vault()
+
+    def _secrets_into_vault(self) -> None:
+        """Connector secrets stored before the vault (plain JSON in connectors.secrets) move into it, and values under
+        an older key are re-encrypted with the current one. Locked: left as they are, still usable."""
+        if not self.vault.unlocked:
+            log.warning("%s", self.vault.locked_message())
+            return
+        with self.lock:
+            rows = self.conn.execute("SELECT user_id, name, secrets FROM connectors WHERE secrets NOT IN ('', '{}')").fetchall()
+        for r in rows:
+            for key, value in json.loads(r["secrets"]).items():
+                if value:
+                    self.secrets.put(r["user_id"], f"connector/{r['name']}/{key}", value)
+            with self.lock:
+                self.conn.execute("UPDATE connectors SET secrets = '{}' WHERE user_id = ? AND name = ?",
+                                  (r["user_id"], r["name"]))
+                self.conn.commit()
+        if rows:
+            log.info("moved the secrets of %d connector(s) into the vault", len(rows))
+        n = self.secrets.reencrypt()
+        if n:
+            log.info("re-encrypted %d secret(s) with the current vault key", n)
 
     def repo(self, name: str):
         """The repository for one area of hub.db (hub/repos): made once, then shared."""
@@ -221,6 +250,9 @@ class SqliteHub:
                 raise ValueError(f"{key} is shared by everyone; only an admin can change it")
             if key in ("index_note_station", "mcp_write_notes", "mcp_focus_actions") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
+            if key.startswith("mqtt_"):
+                from ..mqtt import check_one
+                changes[key] = check_one(key, value)
             if key == "mcp_writes_per_hour" and (
                     not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 1000):
                 raise ValueError("Claude's changes an hour must be a whole number from 0 to 1000")
@@ -349,14 +381,22 @@ class SqliteHub:
                 (user,)).fetchall()
         return [self._connector(r) for r in rows]
 
-    @staticmethod
-    def _connector(r, with_secrets: bool = False) -> dict:
-        secrets = json.loads(r["secrets"])
+    def _connector(self, r, with_secrets: bool = False) -> dict:
+        legacy = json.loads(r["secrets"])  # from before the vault; empty once moved in
+        prefix = f"connector/{r['name']}/"
+        stored = self.secrets.names(r["user_id"], prefix)
+        keys = CONNECTOR_TYPES[r["type"]]["secrets"]
         out = {"name": r["name"], "type": r["type"], "runs_on": r["runs_on"], "enabled": bool(r["enabled"]),
                "interval_minutes": r["interval_minutes"],
                "settings": {**CONNECTOR_TYPES[r["type"]]["settings"], **json.loads(r["settings"])},
-               "secrets_set": {k: bool(secrets.get(k)) for k in CONNECTOR_TYPES[r["type"]]["secrets"]}}
+               "secrets_set": {k: prefix + k in stored or bool(legacy.get(k)) for k in keys}}
         if with_secrets:
+            secrets = {k: v for k, v in legacy.items() if v}
+            for k in keys:
+                if prefix + k in stored:
+                    value = self.secrets.get_or_none(r["user_id"], prefix + k)
+                    if value is not None:
+                        secrets[k] = value
             out["secrets"] = secrets
         for k in ("collector", "last_run", "ok", "message", "items_sent", "items", "last_received", "run_requested"):
             if k in r.keys():
@@ -384,14 +424,17 @@ class SqliteHub:
                     isinstance(spec["settings"][key], int) and isinstance(value, int) and not isinstance(value, bool)):
                 raise ValueError(f"{key} must be {type(spec['settings'][key]).__name__}")
             settings[key] = value
-        secrets = json.loads(row["secrets"]) if row else {}
+        secrets = json.loads(row["secrets"]) if row else {}  # only before the vault is unlocked
+        new = {}
         for key, value in (body.get("secrets") or {}).items():
             if key not in spec["secrets"]:
                 raise ValueError(f"unknown secret {key} for {ctype}")
             if not isinstance(value, str):
                 raise ValueError(f"{key} must be a string")
-            if value:
-                secrets[key] = value.strip()
+            if value.strip():
+                new[key] = value.strip()
+        if new and not self.vault.unlocked:
+            raise ValueError(self.vault.locked_message())
         runs_on = body.get("runs_on", row["runs_on"] if row else "nas")
         enabled = body.get("enabled", bool(row["enabled"]) if row else True)
         if spec.get("push"):
@@ -412,6 +455,8 @@ class SqliteHub:
                 (user, name, ctype, runs_on, int(enabled), interval, json.dumps(settings), json.dumps(secrets),
                  time.time()))
             self.conn.commit()
+        for key, value in new.items():
+            self.secrets.put(user, f"connector/{name}/{key}", value)
         return next(c for c in self.connectors(user) if c["name"] == name)
 
     def delete_connector(self, name: str, purge: bool, user: int = OWNER) -> int:
@@ -420,6 +465,7 @@ class SqliteHub:
             self.conn.execute("DELETE FROM connectors WHERE user_id = ? AND name = ?", (user, name))
             self.conn.execute("DELETE FROM connector_status WHERE user_id = ? AND name = ?", (user, name))
             self.conn.commit()
+        self.secrets.delete_prefix(user, f"connector/{name}/")
         return n
 
     def purge(self, name: str, user: int = OWNER) -> int:

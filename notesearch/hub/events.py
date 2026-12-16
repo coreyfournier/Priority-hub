@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
+
+log = logging.getLogger(__name__)
 
 PING_SECONDS = 20     # a comment line this often keeps proxies from closing a quiet stream
 QUEUE_SIZE = 50
@@ -23,6 +26,7 @@ class Events:
         self._subs: dict[int, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self._lock = threading.Lock()
         self.arrived = threading.Event()  # messages came in (anyone's): the Focus check looks at once
+        self._listeners: list = []  # fn(user, topic), told of every change too (Home Assistant over MQTT)
 
     def subscribe(self, user: int) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue]:
         sub = (asyncio.get_running_loop(), asyncio.Queue(QUEUE_SIZE))
@@ -42,8 +46,17 @@ class Events:
         with self._lock:
             return len(self._subs.get(user, ()))
 
+    def listen(self, fn) -> None:
+        """fn(user, topic) is called for every change published (it must return quickly)."""
+        self._listeners.append(fn)
+
     def publish(self, user: int, topic: str, origin: str = "") -> None:
         """Tell user's open pages that topic changed. origin: the page that made the change (it has already shown it)."""
+        for fn in self._listeners:
+            try:
+                fn(user, topic)
+            except Exception:
+                log.exception("a change listener failed")
         event = {"topic": topic, "origin": origin[:64], "at": round(time.time(), 3)}
         with self._lock:
             subs = list(self._subs.get(user, ()))
@@ -79,7 +92,7 @@ def _offer(queue: asyncio.Queue, event: dict) -> None:
 # What a successful change to the hub (POST, PUT, PATCH or DELETE) means for the pages: the first part of its path.
 # Ingesting items is announced by its handler (only when something was added or changed).
 TOPICS = {"notes": "notes", "reviews": "reviews", "review-rules": "reviews", "priorities": "focus", "ask": "ask",
-          "day": "today", "links": "today", "me": "settings", "admin": "admin"}
+          "day": "today", "links": "today", "me": "settings", "admin": "admin", "mqtt": "settings"}
 
 
 def topic_of(method: str, path: str) -> str | None:

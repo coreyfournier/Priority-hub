@@ -341,10 +341,11 @@ def _focus_check(priorities, settings_fn) -> None:
 def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: str, ingest_token: str,
               code: CodeStore | None = None, reviews: Reviews | None = None,
               priorities: Priorities | None = None, ask: Ask | None = None, day=None, for_user=None,
-              events: Events | None = None) -> Starlette:
+              events: Events | None = None, mqtt=None) -> Starlette:
     """for_user(user) gives a person's services (notes, reviews, priorities, ask, day). Without it, the services
     passed in are the owner's and no one else has any (tests). events: where changes are announced to open pages."""
     events = events or Events()
+    from . import mqtt as mqtt_mod
     code = code or publisher.code
     admin_expected = f"Bearer {admin_token}".encode()
     ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
@@ -913,6 +914,59 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                                     str(b.get("event_id") or ""), b.get("text"),
                                                     str(b.get("drafted") or "")))
 
+    # ---------------------------------------------------------------- Home Assistant over MQTT (hub/mqtt.py)
+
+    def mqtt_view(user: int) -> dict:
+        s = db.settings(user)
+        name = (db.user(user) or {}).get("name", "")
+        return {"settings": {k: s[v] for k, v in mqtt_mod.SETTING_OF.items()},
+                "default_topic": mqtt_mod.default_topic(user, name),
+                "password_set": "mqtt/password" in db.secrets.names(user, "mqtt/"),
+                "vault": db.vault.state(), "status": mqtt.status(user) if mqtt else {"state": "off"}}
+
+    async def mqtt_get(request):
+        if request.headers.get("x-written-by"):
+            return err("Home Assistant settings are not available to Claude", 403)
+        return JSONResponse(mqtt_view(U(request)))
+
+    async def mqtt_put(request):
+        """A person's broker settings; the password goes into the vault and is never sent back."""
+        if request.headers.get("x-written-by"):
+            return err("Home Assistant settings are not available to Claude", 403)
+        user = U(request)
+        b = await body_json(request)
+        try:
+            values = mqtt_mod.check_settings({k: b[k] for k in mqtt_mod.SETTING_OF if k in b})
+        except ValueError as e:
+            return err(str(e))
+        name = (db.user(user) or {}).get("name", "")
+        topic = values["mqtt_base_topic"] or mqtt_mod.default_topic(user, name)
+        others = mqtt.topics_in_use(except_user=user) if mqtt else {}
+        if values["mqtt_host"] and topic in others:
+            return err(f"the base topic {topic} is used by another person; choose another")
+        password = b.get("password")
+        if password is not None and not isinstance(password, str):
+            return err("password must be text")
+        try:
+            if password:
+                db.secrets.put(user, "mqtt/password", password)
+            elif b.get("clear_password"):
+                db.secrets.delete(user, "mqtt/password")
+        except ValueError as e:  # the vault is locked
+            return err(str(e), 409)
+        db.update_settings(values, user)
+        logged(request, "mqtt.settings", topic, "password changed" if password else "")
+        if mqtt:
+            threading.Thread(target=mqtt.reconcile, name="mqtt-reconcile", daemon=True).start()
+        return JSONResponse(mqtt_view(user))
+
+    async def mqtt_test(request):
+        if request.headers.get("x-written-by"):
+            return err("Home Assistant settings are not available to Claude", 403)
+        if not mqtt:
+            return err("MQTT is not running on this hub", 503)
+        return JSONResponse(await run_in_threadpool(mqtt.test, U(request)))
+
     async def reviews_mark(request):
         """Marks a PR reviewed outside the hub. With "outcome", a review someone else did, recorded with its verdict and
         findings; from Claude (the MCP server's record_review) that needs "Let Claude write notes"."""
@@ -1424,6 +1478,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/reviews/{review_id}/restore", review_call(reviews_restore), methods=["POST"]),
         Route("/reviews/{review_id}/draft-reply", review_call(reviews_draft), methods=["POST"]),
         Route("/reviews/{review_id}/reply", review_call(reviews_reply), methods=["POST"]),
+        Route("/mqtt", mqtt_get, methods=["GET"]),
+        Route("/mqtt", mqtt_put, methods=["PUT"]),
+        Route("/mqtt/test", mqtt_test, methods=["POST"]),
         Route("/review-rules", review_call(rules_list), methods=["GET"]),
         Route("/review-rules", review_call(rules_create), methods=["POST"]),
         Route("/review-rules/import", review_call(rules_import), methods=["POST"]),
@@ -1567,9 +1624,12 @@ def main() -> None:
     for u in db.users():
         people.get(u["id"])  # starts each person's background work (watching PRs, reading reports)
     threading.Thread(target=focus_watch, args=(people.focus_pairs, events.arrived), name="focus-watch", daemon=True).start()
+    from .mqtt import Bridges  # Home Assistant: each person's Focus to their own broker
+    bridges = Bridges(db, lambda user: people.get(user).priorities, Tokens(db), events)
+    threading.Thread(target=bridges.run, name="mqtt", daemon=True).start()
     o = people.get(OWNER)
     uvicorn.run(build_app(db, o.notes, publisher, admin_token, ingest_token, code, o.reviews, o.priorities, o.ask, o.day,
-                          for_user=people.get, events=events),
+                          for_user=people.get, events=events, mqtt=bridges),
                 host="0.0.0.0",
                 port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning", log_config=logs.uvicorn_config(),
                 timeout_graceful_shutdown=3)  # open live-update streams never end by themselves

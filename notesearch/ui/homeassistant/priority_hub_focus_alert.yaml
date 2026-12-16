@@ -1,0 +1,99 @@
+blueprint:
+  name: Priority Hub - Focus alert with Done and Snooze
+  description: >-
+    A phone notification for each new Focus item in the priorities you choose, with Done, Snooze 1 day and Open
+    buttons. Done and Snooze need "Let Home Assistant change Focus items" turned on in Priority Hub
+    (Settings > Home Assistant); without it Priority Hub answers that commands are turned off.
+  domain: automation
+  input:
+    focus_event:
+      name: Focus event entity
+      description: The "Focus event" entity of your Priority Hub device.
+      selector:
+        entity:
+          filter:
+            - domain: event
+    notify_device:
+      name: Phone
+      description: A phone with the Home Assistant Companion app.
+      selector:
+        device:
+          filter:
+            - integration: mobile_app
+    base_topic:
+      name: Base topic
+      description: Your base topic, as Priority Hub's Settings > Home Assistant shows it (for example priorityhub/sam).
+      selector:
+        text:
+    bands:
+      name: Priorities to alert on
+      default: [P1, P2]
+      selector:
+        select:
+          multiple: true
+          options: [P1, P2, P3, P4]
+    snooze_hours:
+      name: Snooze for
+      default: 24
+      selector:
+        number:
+          min: 1
+          max: 168
+          unit_of_measurement: hours
+
+mode: parallel
+max: 10
+
+triggers:
+  - trigger: state
+    entity_id: !input focus_event
+
+variables:
+  base_topic: !input base_topic
+  bands: !input bands
+  snooze_hours: !input snooze_hours
+  item: "{{ trigger.to_state.attributes }}"
+
+conditions:
+  - condition: template
+    value_template: "{{ item.event_type == 'new' and item.band in bands }}"
+
+actions:
+  - variables:
+      action_done: "{{ 'PH_DONE_' ~ context.id }}"
+      action_snooze: "{{ 'PH_SNOOZE_' ~ context.id }}"
+      key: "{{ item.key }}"
+  - domain: mobile_app
+    type: notify
+    device_id: !input notify_device
+    title: "New {{ item.band }} in Focus"
+    message: "{{ item.title if item.title is defined else 'A new ' ~ (item.kind_label | default('item')) }}"
+    data:
+      tag: "{{ 'priorityhub-' ~ (key | regex_replace('[^A-Za-z0-9]', '-')) }}"
+      actions:
+        - action: "{{ action_done }}"
+          title: Done
+        - action: "{{ action_snooze }}"
+          title: Snooze
+        - action: URI
+          title: Open
+          uri: "{{ item.url | default('') }}"
+  - wait_for_trigger:
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "{{ action_done }}"
+      - trigger: event
+        event_type: mobile_app_notification_action
+        event_data:
+          action: "{{ action_snooze }}"
+    timeout: "12:00:00"
+    continue_on_timeout: false
+  - action: mqtt.publish
+    data:
+      topic: "{{ base_topic }}/focus/command"
+      payload: >-
+        {% set done = wait.trigger.event.data.action == action_done %}
+        {{ {'key': key, 'action': 'done' if done else 'snooze',
+            'until': (now().timestamp() + snooze_hours * 3600) | int,
+            'request_id': context.id, 'sent': now().timestamp() | int} | to_json }}

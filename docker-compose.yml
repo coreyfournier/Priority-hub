@@ -125,8 +125,10 @@ services:
       SEARCH_URL: http://notesearch-mcp:8765          # PR reviews search notes, sources and code here
       ENRICHER_URL: http://notesearch-enricher:8766   # PR reviews call the AI model through the enricher (metered)
       OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: Focus ignores messages you sent
+      VAULT_KEY_FILE: /run/secrets/vault.key          # the vault's key (README, "The vault"); missing: locked
     volumes:
       - ./data/hub:/hub-data          # hub.db, code.db, the new notes, and nightly backups
+      - ./secrets/vault.key:/run/secrets/vault.key:ro  # outside ./data, so never in its backups
       - hub-published:/hub-published
     networks: [admin, ingest]
     healthcheck:

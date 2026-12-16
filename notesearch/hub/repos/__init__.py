@@ -13,6 +13,7 @@ from .items import ItemRepository, SqliteItems  # noqa: F401
 from .reports import ReportRunRepository, SqliteReportRuns  # noqa: F401
 from .reviews import ReviewRepository, SqliteReviews  # noqa: F401
 from .tokens import SqliteTokens, TokenRepository  # noqa: F401
+from .vault import SqliteVault, VaultRepository  # noqa: F401
 
 SQLITE = {
     "activities": SqliteActivities,
@@ -25,6 +26,7 @@ SQLITE = {
     "report_runs": SqliteReportRuns,
     "reviews": SqliteReviews,
     "tokens": SqliteTokens,
+    "vault": SqliteVault,
 }
 
 

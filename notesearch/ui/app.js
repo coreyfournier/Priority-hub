@@ -1137,7 +1137,7 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["homeassistant", "Home Assistant"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
 const ADMIN_ONLY = new Set(["ai", "spend", "storage", "system"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
@@ -1157,6 +1157,7 @@ async function viewAdmin() {
   if (section === "agents") return root.replaceChildren(nav, ...(await agentsCards()));
   if (section === "tokens") return root.replaceChildren(nav, ...(await tokensCards()));
   if (section === "system") return root.replaceChildren(nav, await systemCard(root, nav));
+  if (section === "homeassistant") return root.replaceChildren(nav, await homeAssistantCard());
   let config, endpoints, cloud, status, models;
   try {
     [config, endpoints, cloud, status] = await Promise.all([
@@ -1277,6 +1278,68 @@ async function copyText(text) {
   try { ok = document.execCommand("copy"); } catch { ok = false; }
   ta.remove();
   return ok;
+}
+
+// Home Assistant over MQTT: your Focus to your own broker, and (if you allow it) done, snooze and pin back
+async function homeAssistantCard() {
+  let v;
+  try { v = await api(`${HUB}/mqtt`); } catch (err) { return card("Home Assistant", null, h("div", { class: "error" }, err.message)); }
+  const s = v.settings, st = v.status || { state: "off" };
+  const note = h("span", { class: "save-note" });
+  const host = h("input", { value: s.host, size: 28, placeholder: "homeassistant.local" });
+  const port = h("input", { type: "number", min: 1, max: 65535, value: s.port, style: "width:6em" });
+  const tls = h("input", { type: "checkbox", checked: s.tls });
+  const user = h("input", { value: s.username, size: 20, autocomplete: "off" });
+  const pass = h("input", { type: "password", size: 20, autocomplete: "new-password", placeholder: v.password_set ? "saved; type to replace" : "" });
+  const topic = h("input", { value: s.base_topic, size: 28, placeholder: v.default_topic });
+  const text = h("input", { type: "checkbox", checked: s.include_text });
+  const cmds = h("input", { type: "checkbox", checked: s.commands });
+  const perHour = h("input", { type: "number", min: 0, max: 1000, value: s.commands_per_hour, style: "width:5em" });
+  const base = () => topic.value.trim() || v.default_topic;
+  const node = () => base().replace(/[^A-Za-z0-9_]/g, "_");
+  const rules = () => `# Priority Hub's account\nuser ${user.value.trim() || "priorityhub"}\ntopic readwrite ${base()}/#\ntopic write homeassistant/+/${node()}/#\n\n`
+    + `# Home Assistant's account\nuser homeassistant\ntopic read ${base()}/#\ntopic read homeassistant/#\ntopic write ${base()}/focus/command`;
+  const rulesPre = h("pre", { class: "agent-prompt" }, rules());
+  for (const el of [user, topic]) el.addEventListener("input", () => { rulesPre.textContent = rules(); });
+  const body = extra => ({ host: host.value.trim(), port: Number(port.value), tls: tls.checked, username: user.value.trim(),
+    base_topic: topic.value.trim(), include_text: text.checked, commands: cmds.checked, commands_per_hour: Number(perHour.value), ...extra });
+  const save = async extra => {
+    try {
+      await send("PUT", `${HUB}/mqtt`, body({ ...(pass.value ? { password: pass.value } : {}), ...extra }));
+      flash(note, "Saved");
+      setTimeout(async () => { const fresh = await homeAssistantCard(); el.replaceWith(fresh); }, 1500);  // the new status
+    } catch (err) { flash(note, err.message, false); }
+  };
+  const label = { off: ["", "off"], connecting: ["meaning", "connecting"], connected: ["okb", "connected"], error: ["warn", "error"] }[st.state] || ["", st.state];
+  const el = card("Home Assistant",
+    "Your Focus in Home Assistant over MQTT: counts by priority, an event for each new, done, snoozed or closed item, and (if you allow it) Done, Snooze and Pin back from Home Assistant. It uses your own broker account and your own topics; nobody else's items are involved. Leave the address empty to turn it off.",
+    v.vault.unlocked ? null : h("div", { class: "alert" }, `The vault is locked, so the broker password can't be saved or used: ${v.vault.problem}. An admin puts the key file on the NAS.`),
+    h("div", { class: "row" }, h("span", { class: "badge " + label[0] }, label[1]),
+      st.error ? h("span", { class: "muted small" }, st.error) : null,
+      st.last_sent ? h("span", { class: "muted small" }, `last sent ${fmtDateTime(Date.parse(st.last_sent) / 1000)}`) : null),
+    h("div", { class: "row" }, h("label", null, "Broker address ", host), h("label", null, "Port ", port),
+      h("label", { class: "inline", title: "Encrypted connection (port 8883 usually). Turn off only when the broker is on a network you trust, usually port 1883." }, tls, " Use TLS")),
+    h("div", { class: "row" }, h("label", null, "Username ", user), h("label", null, "Password ", pass),
+      v.password_set ? h("button", { class: "btn small", type: "button", onclick: () => save({ clear_password: true }) }, "Remove password") : null),
+    h("p", { class: "muted small" }, "The password is kept encrypted in Priority Hub's vault and is never shown again."),
+    h("div", { class: "row" }, h("label", null, "Base topic ", topic), h("span", { class: "muted small" }, `empty: ${v.default_topic}`)),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Titles and why each item ranks where it does. Home Assistant keeps them in its history and backups." }, text, " Include item text (titles and reasons)")),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Done, snooze, pin and unpin, for your own open items. Each change is in the change log as made by Home Assistant." }, cmds, " Let Home Assistant change Focus items (done, snooze, pin)")),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "When it's reached, Home Assistant is told to try again later. 0 stops all changes from Home Assistant." },
+      "Home Assistant may make at most ", perHour, " changes an hour")),
+    h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: () => save() }, "Save"),
+      h("button", { class: "btn small", type: "button", onclick: async () => {
+        flash(note, "Sending…");
+        try { const r = await send("POST", `${HUB}/mqtt/test`); flash(note, r.ok ? `Sent to ${r.topic}` : r.error, !!r.ok); }
+        catch (err) { flash(note, err.message, false); }
+      } }, "Send a test message"), note),
+    h("h3", { class: "sub-h" }, "Broker rules"),
+    h("p", { class: "muted small" }, "For the Mosquitto add-on's access control list: Priority Hub's account may use only your topics, and Home Assistant's account may only read them and send commands."),
+    rulesPre, h("div", { class: "row" }, copyBtn("Copy the rules", rules)),
+    h("h3", { class: "sub-h" }, "Phone alerts with Done and Snooze"),
+    h("p", { class: "muted small" }, "Import this blueprint in Home Assistant (Settings › Automations › Blueprints › Import), then make an automation from it: pick your Focus event entity, your phone and the priorities to alert on."),
+    h("div", { class: "row" }, h("a", { class: "btn small", href: "homeassistant/priority_hub_focus_alert.yaml", download: "priority_hub_focus_alert.yaml" }, "Download the blueprint")));
+  return el;
 }
 
 function copyBtn(label, text, primary) {

@@ -156,6 +156,16 @@ is needed; to use one, run a `registry:2` container on that port and push the im
 
 ### 5. Start it
 
+First create the vault's key (see [The vault](#the-vault)), next to the compose file and outside `./data`:
+
+```sh
+mkdir -p secrets
+python3 -c "import base64, os; print(base64.b64encode(os.urandom(32)).decode())" > secrets/vault.key
+sudo chown 10001 secrets/vault.key && sudo chmod 600 secrets/vault.key   # the hub's user in the container
+```
+
+Keep a copy of `secrets/vault.key` somewhere else, such as a password manager. Then:
+
 ```sh
 docker compose -p notes up -d
 ```
@@ -197,16 +207,61 @@ shows up under **Settings › AI models** and takes AI work first while it's on.
   for Claude Code agents that copy Teams chats, Zoom meetings and Claude artifacts into the hub, and creates their
   connectors. Set the hub address your work PC uses at the top of that page.
 
+### 9. Optional: Home Assistant
+
+Each person can send their Focus to their own MQTT broker (for example Home Assistant's Mosquitto add-on) under
+**Settings › Home Assistant**. Home Assistant finds the sensors and the Focus event entity by itself (MQTT
+discovery). The hub only connects out to the broker; no port is opened on the NAS.
+
+```mermaid
+flowchart LR
+    hub["Priority Hub (NAS)"] -- "counts, items, events" --> broker["MQTT broker"]
+    broker --> ha["Home Assistant"]
+    ha -- "notification: Done, Snooze, Open" --> phone["Phone"]
+    phone -- "tap" --> ha
+    ha -- "command (if allowed)" --> broker
+    broker -- "command" --> hub
+```
+
+- **What is sent:** under your base topic (`priorityhub/<your name>` by default): `status`, `focus/summary` (counts
+  by priority), `focus/event` (new, done, snoozed, raised, closed), `focus/item/<id>` for each open item, and
+  `focus/result` for answers to commands. Titles and reasons are sent only if you turn on **Include item text**.
+- **Commands:** with **Let Home Assistant change Focus items** on, Home Assistant can publish
+  `{"key", "action": "done" | "snooze" | "pin" | "unpin" | "details"}` to `focus/command`. They act only on your own
+  items, are capped per hour (a setting), and are in the change log as made by Home Assistant. Nothing can be deleted.
+- **Broker rules:** the card shows the access-control rules for your topics, ready to copy: Priority Hub's account may
+  use only your topics, and Home Assistant's account may only read them and send commands.
+- **Phone alerts:** the card offers a blueprint to download and import in Home Assistant: a notification for each new
+  item in the priorities you choose, with Done, Snooze and Open.
+- The broker password is kept in the vault.
+
 ## Privacy and security
 
 - **Notes are never modified.** The indexer mounts Note Station read-only and only has the capability to read files.
 - **Your data stays on the NAS.** Sign-in tokens for work services stay on the computer that runs that collector.
-  API tokens you enter in Settings are stored on the NAS and sent only to the collector that needs them.
+  API tokens and passwords you enter in Settings are stored encrypted on the NAS (the vault, below) and sent only to
+  the collector that needs them.
 - **Cloud use is explicit and limited.** The cloud model stays off until you add a key. Every call is metered by
   purpose, with daily and monthly limits that switch it off when reached. PR review comments never quote your
   private notes or chats.
 - **Least privilege.** Read-only containers, separate networks, one writer per store. The server can't reach the
   models or write anything. Link reading fetches public pages only.
+
+### The vault
+
+Connector tokens and broker passwords are encrypted before they are written to `hub.db` (AES-256-GCM). The key is
+the file `secrets/vault.key`, mounted read-only into the hub. It is outside `./data`, so it is never in the database
+or its nightly backups.
+
+- **Per person:** each person's secrets use their own key, derived from the vault key and their user id. A value
+  copied to another person, or to another name, does not decrypt.
+- **What it protects against:** a copied database or backup. It doesn't protect against someone who controls the NAS
+  or the running hub, which must be able to read the key.
+- **Without the key** the vault is locked: stored tokens can't be used and new ones can't be saved, and Settings says
+  why. Everything else keeps working. Losing the key means entering every token and password again.
+- **Changing the key:** put a new key on the first line of `secrets/vault.key`, keep the old one on the next line,
+  and restart the hub; it re-encrypts everything with the new key. Then remove the old line.
+- Tokens saved before the vault existed are moved into it the first time the hub starts with a key.
 
 ## Where it's going
 

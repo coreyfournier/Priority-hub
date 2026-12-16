@@ -24,7 +24,8 @@ for p in (notes, data, published, local, hub_out):
 os.environ.update(NOTES_DIR=str(notes), DATA_DIR=str(data), PUBLISHED_DIR=str(published), LOCAL_DIR=str(local),
                   HUB_DIR=str(hub_out), ENRICH_DIR=str(ROOT / "enrich"), OWNER_NAMES="Jordan Lee",
                   TZ="Europe/London", MCP_TOKEN="m" * 40, ADMIN_TOKEN="a" * 40,
-                  NOTE_STATION_USERS="1000001=1,1000002=2")
+                  NOTE_STATION_USERS="1000001=1,1000002=2", VAULT_KEY_FILE=str(ROOT / "vault.key"))
+(ROOT / "vault.key").write_text("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n")  # a test key: connector tokens go in the vault
 
 from starlette.testclient import TestClient  # noqa: E402
 

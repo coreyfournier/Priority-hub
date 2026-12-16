@@ -158,6 +158,46 @@ sequenceDiagram
   page only when the event concerns it, and waits while you type, edit, select text or have touched the page in the
   last 15 s, or while it is hidden. A burst of events makes one refresh.
 
+## Home Assistant over MQTT
+
+Each person who sets a broker under **Settings › Home Assistant** gets a bridge in the hub (`notesearch/hub/mqtt.py`):
+one connection with their own account and their password from the vault, publishing under their own base topic.
+`Bridges` starts, restarts and stops them every 10 s to match each person's settings, and never lets two people use
+one base topic.
+
+```mermaid
+flowchart LR
+    change["Focus change: a page, Claude, a command,<br/>new messages, the 5-minute check"] --> ev["Events.publish(user, 'focus')"]
+    ev --> pages["the person's open pages (SSE)"]
+    ev --> bridge["the person's Bridge"]
+    timer["every 5 minutes"] --> bridge
+    bridge -- "compare with what was last published" --> pub["status, focus/summary,<br/>focus/item/&lt;id&gt;, focus/event"]
+    cmd["focus/command"] --> bridge
+    bridge -- "set_state, change log (via homeassistant)" --> focus["the person's Focus"]
+```
+
+- **One comparison makes every event:** the open list against what was last published gives `new` (not published
+  before), `done` and `snoozed` (by the item's state), `closed` (it left Focus by itself) and `raised` (a higher band).
+  The first comparison after the hub starts only records what is there.
+- **Broker down:** nothing is published and nothing is forgotten; after reconnecting the same comparison sends what
+  changed meanwhile, and the current state is published again (retained). Item topics left from before a restart are
+  cleared when they come back from the broker.
+- **Commands** run in the bridge's own thread, never in the MQTT client's: off unless the person allows them, only
+  `done`, `snooze` (within 90 days), `pin`, `unpin` and `details`, only for that person's open or snoozed items,
+  ignored when `sent` is more than 5 minutes old, capped per hour by a setting. Each change goes in the change log
+  with `via = homeassistant`.
+- **Text:** titles and reasons only when the person turns on **Include item text**; otherwise keys, priorities and
+  kinds.
+
+## The vault
+
+Secrets (connector tokens, broker passwords) are encrypted in hub.db's `vault` table (`hub/repos/vault.py`) by
+`hub/vault.py`: AES-256-GCM, a key per person derived with HKDF from the master key and the user id, and the user id
+and the secret's name as associated data. The master key is a file outside the database (`VAULT_KEY_FILE`, mounted
+read-only); each value records the id of the key that encrypted it, so a new first line in the key file re-encrypts
+everything at start-up. Without a readable key the vault is locked: values stay stored, can't be read, and nothing
+new can be saved. `connectors.secrets` remains only for values saved before the vault, which move in at start-up.
+
 ## Documents
 
 Ask writes documents when asked for one (`notesearch/hub/documents.py`). Each person's documents are kept in hub.db

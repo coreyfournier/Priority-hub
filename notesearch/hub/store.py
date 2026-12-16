@@ -67,7 +67,16 @@ HUB_DEFAULTS = {
     "index_note_station": True,  # Note Station's notes are read and searched (off: left out, and removed from search)
     "mcp_write_notes": False,  # Claude may create notes and add to them through the MCP tools (never delete)
     "mcp_focus_actions": False,  # Claude may mark Focus items done, snooze, pin or prioritize them, and add notes to them
-    "mcp_writes_per_hour": 60,  # the most changes Claude may make through the MCP tools in an hour (notes, Focus, reviews)
+    "mcp_writes_per_hour": 60,
+    # Home Assistant over MQTT (hub/mqtt.py): each person's own broker; the password is in the vault (mqtt/password)
+    "mqtt_host": "",           # empty: off
+    "mqtt_port": 8883,
+    "mqtt_tls": True,
+    "mqtt_username": "",
+    "mqtt_base_topic": "",     # empty: priorityhub/<your name>
+    "mqtt_include_text": False,  # titles and reasons on MQTT (they end up in Home Assistant's history)
+    "mqtt_commands": False,    # Home Assistant may mark items done, snooze, pin and unpin them
+    "mqtt_commands_per_hour": 30,  # the most changes Claude may make through the MCP tools in an hour (notes, Focus, reviews)
     "index_connectors": {},    # connector name -> bool (default True: ingested items are searched)
     # PR reviews: which AI endpoint and models (the enricher's spend limits apply)
     "review_endpoint": "cloud",
