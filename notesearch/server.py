@@ -49,7 +49,8 @@ server = MCPServer(
         "item and shows the chat or email behind it; update_focus_item (done, snooze, pin, priority) and "
         "add_focus_note change it, only when the user asked and has allowed it. my_metrics is the user's time by day "
         "or week; day_summary is a whole day (meetings, chats, emails, PRs, what got done). pr_reviews lists PRs "
-        "waiting on the user's review, their own open PRs, or AI reviews run in Priority Hub (get_review reads one). "
+        "waiting on the user's review, their own open PRs, or AI reviews run in Priority Hub (get_review reads one); record_review saves a review Claude did "
+        "outside Priority Hub (its verdict, findings and notes) when the user asks, and posts nothing to the PR. "
         "list_documents/read_document are documents Ask wrote; ask_history/read_ask are earlier Ask answers. "
         "Code: list_repos shows the user's repositories with their aliases, project, version (v1/v2), status and "
         "descriptions (names have changed over time and some projects exist in both GitHub and Azure DevOps); "
@@ -820,7 +821,7 @@ def pr_reviews(show: str = "waiting", limit: int = 20, ctx: Context = None) -> s
         if not rows:
             return "No reviews have been run yet."
         return "\n".join(f"- {r.get('title') or r['pr_url']} | {r['status']}"
-                         + (f" ({r['step']})" if r["status"] == "running" and r.get("step") else "")
+                         + (f" ({r['step']})" if r["status"] in ("running", "reviewed") and r.get("step") else "")
                          + (f" | error: {_cut(r['error'], 200)}" if r.get("error") else "")
                          + (f" | PR {r['pr_state']}" if r.get("pr_state") else "")
                          + (f" | {r['unread']} new on the PR" if r.get("unread") else "")
@@ -864,8 +865,11 @@ def get_review(review_id: str, ctx: Context = None) -> str:
     if r.get("error"):
         lines.append(f"Error: {r['error']}")
     res = r.get("result") or {}
+    if r["status"] == "reviewed":
+        lines.append(f"Reviewed outside Priority Hub by {res['by']}: {res['verdict'].replace('_', ' ')}" if res
+                     else "Marked reviewed outside Priority Hub; nothing else was recorded.")
     if res:
-        lines.append(f"Risk: {res.get('risk', '?')}")
+        lines.append(f"Risk: {res.get('risk') or '?'}")
         if res.get("summary"):
             lines += ["", res["summary"]]
         findings = res.get("findings") or []
@@ -877,10 +881,41 @@ def get_review(review_id: str, ctx: Context = None) -> str:
                          + (f"\n  already raised by {f['already_raised_by']}" if f.get("already_raised_by") else ""))
         if res.get("overall_comment"):
             lines += ["", f"Overall comment: {res['overall_comment']}"]
+        if res.get("notes"):
+            lines += ["", f"Notes: {res['notes']}"]
     open_threads = [t for t in r.get("threads") or [] if t.get("status") not in ("fixed", "closed", "resolved")]
     if open_threads:
         lines.append(f"\n{len(open_threads)} open comment thread(s) on the PR.")
     return "\n".join(lines)
+
+
+@server.tool()
+def record_review(pr_url: str, verdict: str, summary: str, risk: str = "", findings: list[dict] | None = None,
+                  notes: str = "", title: str = "", ctx: Context = None) -> str:
+    """Record in Priority Hub that Claude reviewed a pull request outside it (for example in Claude Code), with the
+    outcome. It's kept with the user's past reviews as reviewed by Claude, and the PR leaves "Waiting on your review".
+    Nothing is posted to the PR. Use it only when the user asks to record the review, after the review is done.
+    Recording the same PR again replaces the earlier outcome. Needs "Let Claude write notes" in Priority Hub.
+
+    Args:
+        pr_url: The pull request's link (GitHub or Azure DevOps).
+        verdict: "approved", "changes_requested" or "commented".
+        summary: 2-4 sentences: what the PR does and the overall view.
+        risk: "low", "medium" or "high" (optional).
+        findings: The findings worth keeping, each {"severity": "blocker"|"major"|"minor"|"nit"|"question",
+            "title": short label, "comment": the point, "file": path or null, "line": number or null,
+            "rationale": why (optional)}.
+        notes: Anything else worth remembering about the review: what was checked, what wasn't, follow-ups.
+        title: The PR's title, if known.
+    """
+    outcome = {"verdict": verdict.strip(), "summary": summary, "risk": risk.strip().lower(), "notes": notes,
+               "findings": findings or []}
+    r = _hub("POST", "/reviews/reviewed", _user(ctx), write=True, token=_may_write(ctx),
+             json={"pr_url": pr_url.strip(), "title": title, "outcome": outcome})
+    res = r.get("result") or {}
+    return (f"Recorded: {r.get('title') or r['pr_url']} reviewed by {res.get('by', 'Claude')}, "
+            f"{res.get('verdict', verdict).replace('_', ' ')}, {len(res.get('findings') or [])} finding(s). "
+            f"review_id: {r['id']}. Nothing was posted to the PR.")
 
 
 def _focus_items(user: int) -> dict[str, dict]:

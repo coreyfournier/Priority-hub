@@ -424,7 +424,7 @@ MCP tools:
 - `list_people`, `list_notebooks`, `recent_notes`, `get_image`.
 - Writing, for notes in the Notes tab only (Note Station notes are read only), through the hub's notes API. Off
   until the person turns on "Let Claude write notes" (`mcp_write_notes`); the MCP server marks each call
-  `X-Written-By: claude`, and the hub checks the setting, allows 60 changes an hour, refuses deletes and records
+  `X-Written-By: claude`, and the hub checks the setting, allows the person's "changes an hour" setting (60 by default), refuses deletes and records
   `edited_by: claude` in the note's front matter, so its history shows which versions came from Claude.
   - `create_note(title, body, notebook, tags)`.
   - `append_to_note(note_id, text, heading)`: at the end of the note or of a heading's section; nothing else changes.

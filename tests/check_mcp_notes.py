@@ -100,13 +100,14 @@ ok(client.patch("/admin/settings", headers=me, json={"mcp_write_notes": "yes"}).
 ok(client.patch("/admin/settings", headers=me, json={"mcp_write_notes": True}).status_code == 200, "turned on")
 ok(client.post("/notes", headers=claude, json={"title": "From Claude"}).status_code == 201, "now Claude can")
 ok(client.delete(f"/notes/{nid}", headers=claude).status_code == 403 and store.get(nid), "but never delete")
-hub_app.MCP_WRITES_PER_HOUR = 3
+ok(client.patch("/admin/settings", headers=me, json={"mcp_writes_per_hour": 1001}).status_code == 400, "the limit is 0-1000")
+client.patch("/admin/settings", headers=me, json={"mcp_writes_per_hour": 3})
 r = client.post(f"/notes/{nid}/append", headers=claude, json={"text": "two"})
 r = client.post(f"/notes/{nid}/append", headers=claude, json={"text": "three"})
 r = client.post(f"/notes/{nid}/append", headers=claude, json={"text": "four"})
 ok(r.status_code == 429 and "last hour" in r.json()["error"], "writes are limited per hour")
 ok(client.post(f"/notes/{nid}/append", headers=me, json={"text": "mine"}).status_code == 200, "your own aren't")
-hub_app.MCP_WRITES_PER_HOUR = 60
+client.patch("/admin/settings", headers=me, json={"mcp_writes_per_hour": 60})
 hub = build_app(db, store, pub, ADMIN, "i" * 40)  # a fresh count
 client = TestClient(hub)
 

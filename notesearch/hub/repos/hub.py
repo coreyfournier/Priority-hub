@@ -221,6 +221,9 @@ class SqliteHub:
                 raise ValueError(f"{key} is shared by everyone; only an admin can change it")
             if key in ("index_note_station", "mcp_write_notes", "mcp_focus_actions") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
+            if key == "mcp_writes_per_hour" and (
+                    not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 1000):
+                raise ValueError("Claude's changes an hour must be a whole number from 0 to 1000")
             if key == "ask_max_steps" and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 20):
                 raise ValueError("ask_max_steps must be 1-20")
             if key in ("review_endpoint", "review_model", "planner_model", "ask_model") and (

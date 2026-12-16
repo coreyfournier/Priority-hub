@@ -67,6 +67,7 @@ HUB_DEFAULTS = {
     "index_note_station": True,  # Note Station's notes are read and searched (off: left out, and removed from search)
     "mcp_write_notes": False,  # Claude may create notes and add to them through the MCP tools (never delete)
     "mcp_focus_actions": False,  # Claude may mark Focus items done, snooze, pin or prioritize them, and add notes to them
+    "mcp_writes_per_hour": 60,  # the most changes Claude may make through the MCP tools in an hour (notes, Focus, reviews)
     "index_connectors": {},    # connector name -> bool (default True: ingested items are searched)
     # PR reviews: which AI endpoint and models (the enricher's spend limits apply)
     "review_endpoint": "cloud",

@@ -2790,6 +2790,12 @@ async function sourcesCard() {
   } });
   const toggleStation = toggle("index_note_station");
   const toggleWrite = toggle("mcp_write_notes"), toggleFocus = toggle("mcp_focus_actions");
+  const perHour = h("input", { type: "number", min: 0, max: 1000, step: 1, style: "width:5em", value: s.mcp_writes_per_hour,
+    onchange: async e => {
+      const v = Number(e.target.value);
+      try { await send("PATCH", `${HUB}/admin/settings`, { mcp_writes_per_hour: v }); s.mcp_writes_per_hour = v; flash(note, "Saved"); }
+      catch (err) { flash(note, err.message, false); e.target.value = s.mcp_writes_per_hour; }
+    } });
   const editor = h("div");
   let repos = [];
   try { repos = (await api(`${HUB}/admin/repos`)).repos; } catch { /* shown per connector as none */ }
@@ -2804,10 +2810,12 @@ async function sourcesCard() {
     "Connectors pull email, calendar, Teams chats, meeting transcripts, Confluence pages and Azure DevOps items into search. Each runs on a collector: \"nas\" (the container on the NAS) or another computer such as your work PC. Sign-in prompts appear here.",
     hub.user && hub.user.admin ? h("div", { class: "row" }, h("label", { class: "inline", title: "Off: Note Station is no longer read, and its notes leave search (for everyone) within a few minutes. On again: they are read and searched again." },
       toggleStation, " Search Note Station notes")) : null,
-    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: create notes, add to them, change exact passages and attach files. Never delete; every change is in the note's history, marked \"by Claude\"; at most 60 changes an hour." },
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: create notes, add to them, change exact passages and attach files. Never delete; every change is in the note's history, marked \"by Claude\"; limited per hour (below)." },
       toggleWrite, " Let Claude write notes (Notes tab only; never deletes)"), note),
-    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: mark Focus items done, snooze, pin or set their priority, and add notes about what you did. Each change is in the change log; at most 60 changes an hour, shared with note changes." },
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: mark Focus items done, snooze, pin or set their priority, and add notes about what you did. Each change is in the change log; limited per hour (below)." },
       toggleFocus, " Let Claude change Focus items (done, snooze, pin, priority, notes)")),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "One limit for everything Claude changes through the MCP tools: notes, Focus items and recorded reviews. When it's reached, Claude is told to try again later. Your own changes are never counted. 0 stops all changes from Claude." },
+      "Claude may make at most ", perHour, " changes an hour")),
     h("h3", { class: "sub-h" }, "Collectors"), ...collectors,
     collectorSetup(hub),
     h("h3", { class: "sub-h" }, "Connectors"),
@@ -3255,13 +3263,40 @@ async function viewReviews(params) {
     recent.length ? reviewCards(recent) : null);
 }
 
+// A review done outside Priority Hub: only the mark, or what the reviewer recorded (Claude through the MCP server)
+const OUTCOME = { approved: ["okb", "approved"], changes_requested: ["sev-major", "changes requested"], commented: ["meaning", "commented"] };
+function externalReview(r) {
+  const res = r.result, again = h("div", { class: "row" },
+    h("button", { class: "btn small", onclick: () => go("reviews", { start: r.pr_url }) }, "Review it with Priority Hub too"));
+  if (!res || !res.verdict) return h("section", { class: "admin admin-card" },
+    h("p", null, `You marked this pull request reviewed on ${fmtDateTime(r.created)}. You reviewed it outside Priority Hub, so there are no findings here.`), again);
+  const [cls, word] = OUTCOME[res.verdict] || ["", res.verdict];
+  const md = text => h("div", { class: "note-body" }, renderLines(text.split("\n")));
+  return h("div", { class: "external-review" },
+    h("section", { class: "admin admin-card" },
+      h("div", { class: "row" }, h("span", { class: "badge " + cls }, word),
+        res.risk ? h("span", { class: "badge meaning" }, `${res.risk} risk`) : null,
+        h("span", { class: "muted small" }, `Reviewed by ${res.by} outside Priority Hub, recorded ${fmtDateTime(r.finished || r.created)}. Nothing was posted to the pull request from here.`)),
+      res.summary ? md(res.summary) : null),
+    h("div", { class: "panel-title" }, `${res.findings.length} finding${res.findings.length === 1 ? "" : "s"}`),
+    ...(res.findings.length ? res.findings.map(f => h("div", { class: "finding" },
+      h("div", { class: "finding-head" }, h("span", { class: "badge " + (SEV_CLASS[f.severity] || "") }, f.severity),
+        h("b", null, f.title || "(finding)"),
+        f.file ? h("span", { class: "muted small" }, `${f.file}${f.line ? ":" + f.line : ""}`) : null),
+      md(f.comment),
+      f.rationale ? h("details", { class: "enrich" }, h("summary", null, "Why"), md(f.rationale)) : null))
+      : [h("p", { class: "muted" }, "No findings.")]),
+    res.notes ? h("div", null, h("div", { class: "panel-title" }, "Notes"), md(res.notes)) : null,
+    again);
+}
+
 function reviewCards(list) {
   return h("ul", { class: "results" }, list.map(r => h("li", { class: "card", onclick: () => go("reviews", { id: r.id }) },
     h("div", { class: "card-title row" }, h("span", { class: "grow" }, r.title || r.pr_url),
       r.status !== "running" ? h("button", { class: "btn small icon", title: "Remove this review", onclick: e => { e.stopPropagation(); removeReview(r); } }, "✕") : null),
     h("div", { class: "meta" }, h("span", null, fmtDateTime(r.created)), h("span", null, r.repo_key),
       h("span", { class: "badge " + (r.status === "failed" ? "warn" : ["done", "reviewed"].includes(r.status) ? "okb" : "meaning") },
-        r.status === "running" ? r.step : r.status === "reviewed" ? "reviewed elsewhere" : r.status),
+        r.status === "running" ? r.step : r.status === "reviewed" ? (r.step ? `reviewed by ${r.step}` : "reviewed elsewhere") : r.status),
       r.unread ? h("span", { class: "badge sev-major" }, `${r.unread} new`) : null,
       r.watch ? h("span", { class: "muted small" }, "watching") : null,
       r.pr_state && !["open", "active"].includes(r.pr_state) ? h("span", { class: "muted small" }, r.pr_state) : null))));
@@ -3609,9 +3644,7 @@ async function showReview(root, id) {
     return;
   }
   if (r.status === "failed") return root.replaceChildren(head, h("div", { class: "alert" }, `The review failed: ${r.error}`));
-  if (r.status === "reviewed") return root.replaceChildren(head, h("section", { class: "admin admin-card" },
-    h("p", null, `You marked this pull request reviewed on ${fmtDateTime(r.created)}. You reviewed it outside Priority Hub, so there are no findings here.`),
-    h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => go("reviews", { start: r.pr_url }) }, "Review it with Priority Hub too"))));
+  if (r.status === "reviewed") return root.replaceChildren(head, externalReview(r));
   const res = r.result;
   if ((r.events || []).some(e => !e.seen)) send("POST", `${HUB}/reviews/${id}/seen`).then(updateReviewBadge).catch(() => {});
   const ctxByLabel = Object.fromEntries((r.context || []).map(c => [c.label, c]));

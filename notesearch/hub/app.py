@@ -52,7 +52,6 @@ KEEP_SNAPSHOTS = 3
 MIN_SNAPSHOT_AGE_TO_DELETE = 600
 MAX_ITEMS_PER_POST = 500
 DOCUMENT_TEXT = "full1"     # what a document's search text is made of: summary + full text (part of its signature)
-MCP_WRITES_PER_HOUR = 60   # note changes Claude may make through the MCP tools, per person
 TOKEN_KEY = "notesearch.token"  # ASGI scope: the access token a request (or the change it forwards) came through
 VIA_KEY = "notesearch.via"      # and how: web, mcp, ingest or service
 COLLECTOR_VERSION = "1"
@@ -723,17 +722,27 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     # of a note's history), and are marked in the history. Claude can't delete notes.
     claude_writes: dict[int, list[float]] = {}
 
+    def claude_over_limit(request, settings) -> str:
+        """Counts one change from Claude; the refusal when the person's hourly limit ("mcp_writes_per_hour",
+        shared by notes, Focus and reviews) is reached, else ""."""
+        now, limit = time.time(), settings["mcp_writes_per_hour"]
+        recent = [t for t in claude_writes.get(U(request), []) if now - t < 3600]
+        if len(recent) >= limit:
+            return (f"Claude has made {len(recent)} changes in the last hour, the limit set in Settings › Sources "
+                    f"({limit} an hour); try again later.")
+        claude_writes[U(request)] = recent + [now]
+        return ""
+
     def writer(request) -> str:
         if not request.headers.get("x-written-by"):
             return ""
-        if not db.settings(U(request))["mcp_write_notes"]:
+        settings = db.settings(U(request))
+        if not settings["mcp_write_notes"]:
             raise NoteError("Writing notes from Claude is turned off. Turn it on in Settings › Sources "
                             "(\"Let Claude write notes\").", 403)
-        now = time.time()
-        recent = [t for t in claude_writes.get(U(request), []) if now - t < 3600]
-        if len(recent) >= MCP_WRITES_PER_HOUR:
-            raise NoteError(f"Claude has made {MCP_WRITES_PER_HOUR} note changes in the last hour; try again later.", 429)
-        claude_writes[U(request)] = recent + [now]
+        over = claude_over_limit(request, settings)
+        if over:
+            raise NoteError(over, 429)
         return "claude"
 
     async def notes_create(request):
@@ -905,10 +914,21 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                                     str(b.get("drafted") or "")))
 
     async def reviews_mark(request):
+        """Marks a PR reviewed outside the hub. With "outcome", a review someone else did, recorded with its verdict and
+        findings; from Claude (the MCP server's record_review) that needs "Let Claude write notes"."""
         b = await body_json(request)
         text = lambda k: b.get(k) if isinstance(b.get(k), str) else ""
+        outcome = b.get("outcome")
+        if outcome is not None:
+            if not isinstance(outcome, dict):
+                return err("outcome must be an object")
+            refused = focus_writer(request, "mcp_write_notes", "Recording reviews from Claude is turned off. Turn on "
+                                   "\"Let Claude write notes\" in Settings › Sources.")
+            if refused:
+                return refused
+            outcome = {**outcome, "by": "Claude"} if request.headers.get("x-written-by") else outcome
         return JSONResponse(await run_in_threadpool(S(request).reviews.mark_reviewed, text("pr_url"), text("title"),
-                                                    text("author"), text("repo")))
+                                                    text("author"), text("repo"), outcome))
 
     async def reviews_start(request):
         b = await body_json(request)
@@ -1115,20 +1135,18 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         days = None if q.get("days") == "all" else int(q.get("days") or 30) if (q.get("days") or "30").isdigit() else 30
         return JSONResponse(await run_in_threadpool(S(request).priorities.next_steps, days, q.get("mine") == "1"))
 
-    def focus_writer(request):
+    def focus_writer(request, setting="mcp_focus_actions",
+                     off="Changing Focus items from Claude is turned off. Turn it on in Settings › Sources "
+                         "(\"Let Claude change Focus items\")."):
         """Focus changes from Claude (X-Written-By, from the MCP server) need the person's "mcp_focus_actions"
         setting and count toward the same hourly limit as note changes. An error response, or None when allowed."""
         if not request.headers.get("x-written-by"):
             return None
-        if not db.settings(U(request))["mcp_focus_actions"]:
-            return err("Changing Focus items from Claude is turned off. Turn it on in Settings › Sources "
-                       "(\"Let Claude change Focus items\").", 403)
-        now = time.time()
-        recent = [t for t in claude_writes.get(U(request), []) if now - t < 3600]
-        if len(recent) >= MCP_WRITES_PER_HOUR:
-            return err(f"Claude has made {MCP_WRITES_PER_HOUR} changes in the last hour; try again later.", 429)
-        claude_writes[U(request)] = recent + [now]
-        return None
+        settings = db.settings(U(request))
+        if not settings[setting]:
+            return err(off, 403)
+        over = claude_over_limit(request, settings)
+        return err(over, 429) if over else None
 
     async def prio_state(request):
         if S(request).priorities is None:

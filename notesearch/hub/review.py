@@ -185,6 +185,48 @@ def _nearby_comments(f: dict, comments: list[dict]) -> list[dict]:
     return out[:6]
 
 
+VERDICTS = {"approved": "approved", "changes_requested": "changes requested", "commented": "commented"}
+
+
+def clean_outcome(o: dict) -> dict:
+    """A review done outside Priority Hub, as a tool reports it: checked and cut to size. Raises ReviewError.
+    {by, verdict: approved|changes_requested|commented, summary, risk: low|medium|high|"", notes,
+     findings: [{severity, title, comment, file, line, rationale}]}"""
+    if not isinstance(o, dict):
+        raise ReviewError("the outcome must be an object")
+    s = lambda k, n: o.get(k).strip()[:n] if isinstance(o.get(k), str) else ""
+    verdict, risk = s("verdict", 40), s("risk", 10).lower()
+    if verdict not in VERDICTS:
+        raise ReviewError("verdict must be approved, changes_requested or commented")
+    if risk not in ("", "low", "medium", "high"):
+        raise ReviewError("risk must be low, medium or high")
+    found = o.get("findings") or []
+    if not isinstance(found, list) or len(found) > 50:
+        raise ReviewError("findings must be a list of at most 50")
+    findings = []
+    for i, f in enumerate(found):
+        if not isinstance(f, dict):
+            raise ReviewError("each finding must be an object")
+        t = lambda k, n: f.get(k).strip()[:n] if isinstance(f.get(k), str) else ""
+        sev = t("severity", 20).lower() or "minor"
+        if sev not in SEVERITIES:
+            raise ReviewError(f"severity must be one of {', '.join(SEVERITIES)}")
+        if not t("comment", 1):
+            raise ReviewError("each finding needs a comment")
+        line = f.get("line")
+        findings.append({"id": f"x{i + 1}", "severity": sev, "title": t("title", 200), "comment": t("comment", 4000),
+                         "file": t("file", 500) or None,
+                         "line": line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else None,
+                         "rationale": t("rationale", 4000)})
+    return {"external": True, "by": s("by", 60) or "someone", "verdict": verdict, "summary": s("summary", 4000),
+            "risk": risk, "notes": s("notes", 8000), "findings": findings}
+
+
+def outcome_label(res: dict | None) -> str:
+    """Shown on the review's card: who reviewed it and the verdict."""
+    return f"{res['by']} · {VERDICTS[res['verdict']]}" if res else ""
+
+
 class ReviewError(Exception):
     pass
 
@@ -1367,19 +1409,29 @@ class Reviews:
         done.sort(key=lambda x: x["marked_at"], reverse=True)
         return dict(got, prs=waiting, marked=done)
 
-    def mark_reviewed(self, pr_url: str, title: str = "", author: str = "", repo: str = "") -> dict:
+    def mark_reviewed(self, pr_url: str, title: str = "", author: str = "", repo: str = "",
+                      outcome: dict | None = None) -> dict:
         """A PR you reviewed outside Priority Hub (on GitHub, in Azure DevOps or with another tool). It's kept with your
-        past reviews, with no findings, and leaves "Waiting on your review". Nothing is sent to the PR."""
+        past reviews and leaves "Waiting on your review". Nothing is sent to the PR.
+
+        outcome, when the review was recorded by a tool (Claude through the MCP server): who reviewed it, the verdict,
+        a summary, the risk, findings and notes (see clean_outcome). Recording again replaces the earlier outcome."""
         ref = parse_pr(pr_url)
         url = pr_url.strip()
+        res = clean_outcome(outcome) if outcome is not None else None
+        fields = {"result": res, "step": outcome_label(res)} if res else {}
         for r in self.data.recent(self.user, 5000):
             if r["status"] == "reviewed" and r["pr_url"].rstrip("/").lower() == url.rstrip("/").lower():
-                return self.get(r["id"])  # marked already
+                if fields:  # marked already: keep the record, with the newer outcome
+                    self.data.update(self.user, r["id"], {**fields, "finished": time.time()})
+                    self.on_change("reviews")
+                return self.get(r["id"])
         review_id, now = uuid.uuid4().hex[:12], time.time()
         self.data.add(self.user, {"id": review_id, "pr_url": url, "host": ref["host"], "repo_key": ref["key"],
                                   "title": (title or "")[:300], "status": "reviewed", "created": now, "finished": now,
                                   "pr": json.dumps({"url": url, "author": (author or "")[:200],
-                                                    "repo_label": (repo or "")[:200]})})
+                                                    "repo_label": (repo or "")[:200]}),
+                                  **({"result": json.dumps(res), "step": fields["step"]} if res else {})})
         self.on_change("reviews")
         return self.get(review_id)
 

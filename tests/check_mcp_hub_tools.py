@@ -319,9 +319,9 @@ ok("Replied with the numbers" in server.focus_item("item:chat-1"), "focus_item s
 actions = [e["action"] for e in client.get("/changes", headers=me).json()["changes"]]
 ok("focus.state" in actions and "focus.note" in actions, f"Claude's Focus changes are in the change log {actions}")
 
-hub_app.MCP_WRITES_PER_HOUR = 0  # no more for now
+client.patch("/admin/settings", headers=me, json={"mcp_writes_per_hour": 0})  # no more for now
 ok(fails(server.update_focus_item, "todo:abc", "unpin", words="last hour"), "Focus changes are limited per hour")
-hub_app.MCP_WRITES_PER_HOUR = 60
+client.patch("/admin/settings", headers=me, json={"mcp_writes_per_hour": 60})
 
 # ------------------------------------------------------------------ documents and Ask
 

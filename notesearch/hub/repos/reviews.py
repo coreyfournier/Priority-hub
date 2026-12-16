@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     repo_key  TEXT NOT NULL DEFAULT '',
     title     TEXT NOT NULL DEFAULT '',
     status    TEXT NOT NULL,                -- running, done, failed; reviewed: marked reviewed outside the hub
-    step      TEXT NOT NULL DEFAULT '',
+    step      TEXT NOT NULL DEFAULT '',     -- running: the current step; reviewed: who and the verdict, if recorded
     error     TEXT NOT NULL DEFAULT '',
     focus     TEXT NOT NULL DEFAULT '',
     pr        TEXT NOT NULL DEFAULT '{}',   -- PR facts shown in the UI (no full diff)
