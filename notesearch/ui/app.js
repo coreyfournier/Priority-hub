@@ -1297,8 +1297,9 @@ async function homeAssistantCard() {
   const perHour = h("input", { type: "number", min: 0, max: 1000, value: s.commands_per_hour, style: "width:5em" });
   const base = () => topic.value.trim() || v.default_topic;
   const node = () => base().replace(/[^A-Za-z0-9_]/g, "_");
-  const rules = () => `# Priority Hub's account\nuser ${user.value.trim() || "priorityhub"}\ntopic readwrite ${base()}/#\ntopic write homeassistant/+/${node()}/#\n\n`
-    + `# Home Assistant's account\nuser homeassistant\ntopic read ${base()}/#\ntopic read homeassistant/#\ntopic write ${base()}/focus/command`;
+  const rules = () => `# Priority Hub's account: only your topics\nuser ${user.value.trim() || "priorityhub"}\ntopic readwrite ${base()}/#\ntopic write homeassistant/+/${node()}/#\n\n`
+    + `# Home Assistant and its add-ons keep every topic (once this file exists, an account it doesn't list gets nothing)\n`
+    + `user homeassistant\ntopic readwrite #\n\nuser addons\ntopic readwrite #`;
   const rulesPre = h("pre", { class: "agent-prompt" }, rules());
   for (const el of [user, topic]) el.addEventListener("input", () => { rulesPre.textContent = rules(); });
   const body = extra => ({ host: host.value.trim(), port: Number(port.value), tls: tls.checked, username: user.value.trim(),
@@ -1318,7 +1319,8 @@ async function homeAssistantCard() {
       st.error ? h("span", { class: "muted small" }, st.error) : null,
       st.last_sent ? h("span", { class: "muted small" }, `last sent ${fmtDateTime(Date.parse(st.last_sent) / 1000)}`) : null),
     h("div", { class: "row" }, h("label", null, "Broker address ", host), h("label", null, "Port ", port),
-      h("label", { class: "inline", title: "Encrypted connection (port 8883 usually). Turn off only when the broker is on a network you trust, usually port 1883." }, tls, " Use TLS")),
+      h("label", { class: "inline", title: "Encrypted connection (port 8883), which needs certificates set up in the broker. Off: port 1883, for a broker on a network you trust." }, tls, " Use TLS")),
+    h("p", { class: "muted small" }, "The address of the machine the broker runs on (Home Assistant's own address), not a web address that goes through a reverse proxy: MQTT doesn't pass through one. The NAS must be allowed to reach that port."),
     h("div", { class: "row" }, h("label", null, "Username ", user), h("label", null, "Password ", pass),
       v.password_set ? h("button", { class: "btn small", type: "button", onclick: () => save({ clear_password: true }) }, "Remove password") : null),
     h("p", { class: "muted small" }, "The password is kept encrypted in Priority Hub's vault and is never shown again."),
@@ -1334,7 +1336,10 @@ async function homeAssistantCard() {
         catch (err) { flash(note, err.message, false); }
       } }, "Send a test message"), note),
     h("h3", { class: "sub-h" }, "Broker rules"),
-    h("p", { class: "muted small" }, "For the Mosquitto add-on's access control list: Priority Hub's account may use only your topics, and Home Assistant's account may only read them and send commands."),
+    h("p", { class: "muted small" }, "Optional hardening, once the connection works: Priority Hub's account may then use only your topics. "
+      + "In the Mosquitto add-on, turn on customize (Configuration › customize: active true, folder mosquitto), then in /share/mosquitto put acl.conf containing "
+      + "\"acl_file /share/mosquitto/accesscontrollist\" and a file accesscontrollist with these lines, and restart the add-on. "
+      + "Add a \"user … / topic readwrite #\" pair for any other MQTT login you use (Zigbee2MQTT, devices), or it loses access."),
     rulesPre, h("div", { class: "row" }, copyBtn("Copy the rules", rules)),
     h("h3", { class: "sub-h" }, "Phone alerts with Done and Snooze"),
     h("p", { class: "muted small" }, "Import this blueprint in Home Assistant (Settings › Automations › Blueprints › Import), then make an automation from it: pick your Focus event entity, your phone and the priorities to alert on."),
@@ -4145,22 +4150,23 @@ function liveEvent(e) {
   clearTimeout(liveTimer); liveTimer = setTimeout(liveApply, 1500);  // a burst of changes: one refresh
 }
 // A new version of the page (a deploy changed its files): checked when the live connection opens (it drops and comes
-// back when the server restarts) and when the tab is shown again. A small note offers a reload; nothing reloads by
-// itself, so nothing being written is lost.
+// back when the server restarts), when the tab is shown again, on every move to another screen and every 10 minutes.
+// A small note offers a reload on every screen; "Not now" hides it until the next screen. Nothing reloads by itself,
+// so nothing being written is lost.
 const pageVersion = {
-  loaded: null, offered: null,
+  loaded: null, ready: null, hiddenOn: null,
   async check() {
     let v;
     try { v = (await api("/version")).ui; } catch { return; }
     if (!v) return;
     if (!this.loaded) { this.loaded = v; return; }  // the version this page loaded with
-    if (v === this.loaded || v === this.offered) return;
-    this.offered = v;
-    document.querySelector(".update-note")?.remove();
+    if (v === this.loaded) return;
+    if (v !== this.ready) { this.ready = v; this.hiddenOn = null; }
+    if (this.hiddenOn === location.hash || document.querySelector(".update-note")) return;
     const note = h("div", { class: "update-note", role: "status" },
       h("span", null, "A new version of Priority Hub is ready."),
       h("button", { class: "btn small primary", type: "button", onclick: () => location.reload() }, "Reload"),
-      h("button", { class: "btn small icon", type: "button", title: "Not now", "aria-label": "Not now", onclick: () => note.remove() }, "✕"));
+      h("button", { class: "btn small icon", type: "button", title: "Not now", "aria-label": "Not now", onclick: () => { this.hiddenOn = location.hash; note.remove(); } }, "✕"));
     document.body.append(note);
   },
 };
@@ -4174,7 +4180,8 @@ document.addEventListener("visibilitychange", () => {
   if (liveStale) liveApply();
   pageVersion.check();
 });
-addEventListener("hashchange", () => { liveStale = false; });  // a new page loads fresh anyway
+addEventListener("hashchange", () => { liveStale = false; pageVersion.check(); });  // a new page loads fresh anyway
+setInterval(() => { if (!document.hidden) pageVersion.check(); }, 10 * 60 * 1000);
 
 // ---------------------------------------------------------------- Focus (priorities)
 

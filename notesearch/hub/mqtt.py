@@ -138,6 +138,7 @@ class Bridge:
     def start(self) -> None:
         c, cfg = self.client, self.cfg
         c.on_connect, c.on_disconnect, c.on_message = self._connected, self._disconnected, self._message
+        c.on_connect_fail = self._unreachable
         c.will_set(f"{self.base}/status", "offline", qos=1, retain=True)
         if cfg.get("username"):
             c.username_pw_set(cfg["username"], cfg.get("password") or None)
@@ -172,6 +173,13 @@ class Bridge:
         self.summary = None  # publish the current state again
         self.work.put(("resend", None))
         self.wake.set()
+
+    def _unreachable(self, client, userdata) -> None:
+        """The broker didn't answer at all (wrong address, nothing listening, a firewall): say so, and keep trying."""
+        self.connected = False
+        self.state = "error"
+        self.error = (f"can't reach {self.cfg['host']}:{self.cfg['port']} (no broker answered; check the address, "
+                      "that the broker is running, and that a firewall lets the NAS reach that port); retrying")
 
     def _disconnected(self, client, userdata, flags, reason, properties=None) -> None:
         self.connected = False

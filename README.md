@@ -229,8 +229,14 @@ flowchart LR
 - **Commands:** with **Let Home Assistant change Focus items** on, Home Assistant can publish
   `{"key", "action": "done" | "snooze" | "pin" | "unpin" | "details"}` to `focus/command`. They act only on your own
   items, are capped per hour (a setting), and are in the change log as made by Home Assistant. Nothing can be deleted.
-- **Broker rules:** the card shows the access-control rules for your topics, ready to copy: Priority Hub's account may
-  use only your topics, and Home Assistant's account may only read them and send commands.
+- **Broker address:** the machine the broker runs on, such as Home Assistant's own address, and port 1883 (or 8883 with
+  TLS, which needs certificates in the broker). A web address that goes through a reverse proxy doesn't work: MQTT
+  doesn't pass through one. The NAS must be allowed to reach that port.
+- **Broker rules (optional):** the card shows access-control rules, ready to copy, that limit Priority Hub's account to
+  your topics. In the Mosquitto add-on, turn on `customize`, put `acl.conf` (`acl_file
+  /share/mosquitto/accesscontrollist`) and `accesscontrollist` in `/share/mosquitto/`, and restart it. Once that file
+  exists, an account it doesn't list gets nothing, so the rules keep full access for Home Assistant's own accounts;
+  add any other MQTT login you use.
 - **Phone alerts:** the card offers a blueprint to download and import in Home Assistant: a notification for each new
   item in the priorities you choose, with Done, Snooze and Open.
 - The broker password is kept in the vault.
