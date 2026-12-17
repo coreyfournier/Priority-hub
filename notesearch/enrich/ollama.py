@@ -148,7 +148,9 @@ class OllamaEndpoint(BaseEndpoint):
         options = {"temperature": 0.2, "num_ctx": context, "num_predict": max_tokens, "repeat_penalty": 1.15}
         if self.num_thread:
             options["num_thread"] = self.num_thread
-        body = {"model": model, "prompt": prompt, "system": system, "stream": False, "options": options}
+        # think: False - a thinking model (qwen3.5, gemma4) would spend the short answer budget thinking and return
+        # nothing; models that don't think ignore it
+        body = {"model": model, "prompt": prompt, "system": system, "stream": False, "think": False, "options": options}
         if images:
             body["images"] = [base64.b64encode(i).decode() for i in images]
         resp = self._call("POST", "/api/generate", json=body)
@@ -422,7 +424,7 @@ class AgentEndpoint(BaseEndpoint):
 
     def generate(self, model, prompt, system, images, max_tokens, context, purpose="", cloud_model="") -> str:
         payload = {"model": model, "prompt": prompt, "system": system, "max_tokens": max_tokens, "context": context,
-                   "images": [base64.b64encode(i).decode() for i in images or []]}
+                   "think": False, "images": [base64.b64encode(i).decode() for i in images or []]}
         out = self.queue.run(payload, AGENT_JOB_TIMEOUT, purpose=purpose)
         self.requests += 1
         return out.strip()
@@ -707,6 +709,8 @@ def route(endpoints: list, fallback: str | None) -> list:
     """The endpoints background work may use, in the order to try them: agents always first."""
     if fallback == "nas":
         return [e for e in endpoints if e.kind not in CLOUD_KINDS]
+    if fallback == "cloud_only":  # the PC's agents, then the cloud: the NAS's own model is never used
+        return [e for e in endpoints if e.kind != "ollama"]
     if fallback == "cloud":
         rank = {"agent": 0, "openai": 1, "anthropic": 1}
         return sorted(endpoints, key=lambda e: rank.get(e.kind, 2))  # stable: keeps the order within each group

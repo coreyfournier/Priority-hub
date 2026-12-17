@@ -82,6 +82,7 @@ eps = [E("gpu", "agent"), E("nas", "ollama"), E("cloud", "openai")]
 assert [e.name for e in o.route(eps, "nas")] == ["gpu", "nas"]
 assert [e.name for e in o.route(eps, "nas_cloud")] == ["gpu", "nas", "cloud"]
 assert [e.name for e in o.route(eps, "cloud")] == ["gpu", "cloud", "nas"]
+assert [e.name for e in o.route(eps, "cloud_only")] == ["gpu", "cloud"], "cloud only: the NAS is never used"
 assert [e.name for e in o.route(eps, None)] == ["gpu", "nas", "cloud"]
 print("fallback routes ok")
 
@@ -287,3 +288,11 @@ assert allowed("GET", "broker/jobs") and allowed("DELETE", "broker/jobs/" + "a" 
 assert allowed("POST", "broker/clear") and allowed("POST", "broker/pause")
 assert not allowed("POST", "broker/jobs") and not allowed("DELETE", "broker/jobs/x")
 print("all good")
+
+# ---------------------------------------------------------------- thinking models answer at once
+class CaptureQueue:
+    def run(self, payload, timeout, **kw): self.payload = payload; return " ok "
+cq = CaptureQueue()
+assert o.AgentEndpoint("gpu", cq).generate("qwen3.5:9b", "p", "", None, 100, 4096) == "ok"
+assert cq.payload["think"] is False, "a thinking model would spend the answer budget thinking"
+print("thinking off ok")

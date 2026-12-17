@@ -106,6 +106,8 @@ def run(job: dict) -> str:
     body = {"model": job["model"], "prompt": job["prompt"], "system": job.get("system", ""), "stream": False,
             "options": {"temperature": 0.2, "num_ctx": job.get("context", 4096),
                         "num_predict": job.get("max_tokens", 300), "repeat_penalty": 1.15}}
+    if "think" in job:  # False: a thinking model answers at once instead of spending the answer budget thinking
+        body["think"] = job["think"]
     if job.get("images"):
         body["images"] = job["images"]
     _, res = call(f"{OLLAMA}/api/generate", body, timeout=900)

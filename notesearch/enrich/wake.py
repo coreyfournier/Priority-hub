@@ -32,6 +32,7 @@ FALLBACKS = {
     "nas": "The NAS's own model",
     "nas_cloud": "The NAS's own model, then the cloud if the NAS can't",
     "cloud": "The cloud model first, then the NAS",
+    "cloud_only": "The cloud model only (the NAS isn't used)",
 }
 RESEND_EVERY = 60  # a packet can get lost: send again while still waiting
 _MAC = re.compile(r"^([0-9a-f]{2})[:\-]?([0-9a-f]{2})[:\-]?([0-9a-f]{2})[:\-]?([0-9a-f]{2})[:\-]?([0-9a-f]{2})"

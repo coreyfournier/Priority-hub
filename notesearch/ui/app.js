@@ -2562,6 +2562,24 @@ async function openEditor(main, id) {
     fileInput.value = "";
   });
   visualHost.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); clearTimeout(timer); save(); } });
+  // Links open with Ctrl+click (⌘+click on a Mac); a plain click still places the cursor to edit the link's text
+  const openLink = url => window.open(url, "_blank", "noopener,noreferrer");
+  visualHost.addEventListener("click", e => {
+    const a = e.target.closest?.("a[href]");
+    if (!a || !(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault(); e.stopPropagation(); openLink(a.href);
+  }, true);
+  visualHost.addEventListener("mouseover", e => {  // the hint goes on the frame: the editor redraws a link that's changed
+    const a = e.target.closest?.("a[href]");
+    const tip = a ? `${a.getAttribute("href")}\n${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"}+click to open` : "";
+    if (visualHost.title !== tip) visualHost.title = tip;
+  });
+  body.addEventListener("click", e => {  // Markdown mode: the web address under the cursor
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const at = body.selectionStart, text = body.value;
+    for (const m of text.matchAll(/https?:\/\/[^\s<>()\[\]"']+/g))
+      if (m.index <= at && at <= m.index + m[0].length) { e.preventDefault(); return openLink(m[0].replace(/[.,;:!?]+$/, "")); }
+  });
   // the text is kept on this device as it changes, so closing the page loses nothing unless that failed
   window.onbeforeunload = () => (dirty && !keptOk ? "You have unsaved changes." : undefined);
   noteEditor = Object.assign(me, { active: () => !gone(), unsaved: () => dirty, retry: () => { if (dirty && !conflict && !saving) save(); } });
