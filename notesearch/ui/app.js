@@ -1727,6 +1727,17 @@ function endpointsCard(endpoints, cloudList) {
     if (e.last_error && !e.healthy) lines.push(`Reason: ${e.last_error}`);
     const body = [h("div", { class: "ep-head" }, h("b", null, `${i + 1}. ${e.name}`), h("span", { class: "muted" }, ` ${e.type}`), " ", health),
       ...lines.map(l => h("div", { class: "muted small" }, l))];
+    if (e.type === "agent" || e.type === "ollama") {  // one context size for every request, so the model isn't reloaded
+      const ctx = h("input", { type: "number", min: 2048, max: 131072, step: 1024, value: e.context || 8192, style: "width:8em" });
+      const note = h("span", { class: "save-note" });
+      body.push(h("div", { class: "row" },
+        h("label", { title: "Every request runs at this size, so the model stays loaded; a longer prompt is cut in the middle. Home Assistant's Ollama integration uses 8192 by default: the same size lets both share the loaded model." },
+          "Context window (tokens)", ctx),
+        h("button", { class: "btn small", onclick: async () => {
+          try { await send("PATCH", `/admin/config/endpoints/${encodeURIComponent(e.name)}`, { context: Number(ctx.value) }); flash(note, "Saved"); }
+          catch (err) { flash(note, err.message, false); }
+        } }, "Save"), note));
+    }
     if (e.type === "openai" || e.type === "anthropic") {
       const sel = modelSelect(e.model, cloudList, e.model);
       const effort = h("select", null, ["", "none", "low", "medium", "high"].map(v =>

@@ -28,6 +28,25 @@ log = logging.getLogger("notesearch.enricher")
 HEALTH_RECHECK = 30     # seconds before an endpoint's health is checked again
 AGENT_STALE = 60        # an agent that has not checked in for this long counts as gone
 AGENT_JOB_TIMEOUT = 900
+# Local models run every request at one context size (the endpoint's "context", shown in Settings): Ollama reloads a
+# model whenever the size changes, which took 6-7 s a time when summaries (4096) and link summaries (6144) alternated,
+# and Home Assistant's Ollama integration asks for 8192 too. A prompt too long for it is cut in the middle (see fit).
+LOCAL_CONTEXT = 8192
+CONTEXT_RANGE = (2048, 131072)
+
+
+def fit(prompt: str, system: str, max_tokens: int, context: int, images: int = 0) -> str:
+    """The prompt cut in the middle to fit the context, keeping its start (title, text) and end (the instructions).
+    Tokens are counted cautiously at 3 characters each; an image takes about 1000."""
+    room = (context - max_tokens - 256 - 1000 * images) * 3 - len(system or "")
+    if len(prompt) <= room:
+        return prompt
+    mark = "\n\n… (cut to fit) …\n\n"
+    keep = max(room, 2000) - len(mark)
+    tail = min(keep // 4, 3000)
+    return prompt[:keep - tail] + mark + prompt[-tail:]
+
+
 AGENT_JOB_TRIES = 3     # a job its agent lost this many times (the PC crashes on it?) fails instead of going round again
 
 
@@ -98,8 +117,10 @@ class BaseEndpoint:
 class OllamaEndpoint(BaseEndpoint):
     kind = "ollama"
 
-    def __init__(self, name: str, url: str, token: str = "", num_thread: int | None = None):
+    def __init__(self, name: str, url: str, token: str = "", num_thread: int | None = None,
+                 context: int | None = None):
         super().__init__(name)
+        self.context = context or LOCAL_CONTEXT
         self.url = url.rstrip("/")
         self.token = token
         self.num_thread = num_thread
@@ -145,7 +166,8 @@ class OllamaEndpoint(BaseEndpoint):
 
     def generate(self, model, prompt, system, images, max_tokens, context, purpose="", cloud_model="") -> str:
         self.ensure_model(model)
-        options = {"temperature": 0.2, "num_ctx": context, "num_predict": max_tokens, "repeat_penalty": 1.15}
+        prompt = fit(prompt, system, max_tokens, self.context, len(images or []))
+        options = {"temperature": 0.2, "num_ctx": self.context, "num_predict": max_tokens, "repeat_penalty": 1.15}
         if self.num_thread:
             options["num_thread"] = self.num_thread
         # think: False - a thinking model (qwen3.5, gemma4) would spend the short answer budget thinking and return
@@ -163,7 +185,8 @@ class OllamaEndpoint(BaseEndpoint):
         self.client.close()
 
     def describe(self) -> dict:
-        return {**super().describe(), "url": self.url, "token_set": bool(self.token), "num_thread": self.num_thread}
+        return {**super().describe(), "url": self.url, "token_set": bool(self.token), "num_thread": self.num_thread,
+                "context": self.context}
 
 
 # ---------------------------------------------------------------- remote agents that pull jobs
@@ -413,9 +436,10 @@ class AgentQueue:
 class AgentEndpoint(BaseEndpoint):
     kind = "agent"
 
-    def __init__(self, name: str, queue: AgentQueue):
+    def __init__(self, name: str, queue: AgentQueue, context: int | None = None):
         super().__init__(name)
         self.queue = queue
+        self.context = context or LOCAL_CONTEXT
 
     def check(self) -> bool:
         if self.queue.paused:
@@ -423,14 +447,15 @@ class AgentEndpoint(BaseEndpoint):
         return self._set_health(self.queue.alive(), "no agent has checked in within the last minute")
 
     def generate(self, model, prompt, system, images, max_tokens, context, purpose="", cloud_model="") -> str:
-        payload = {"model": model, "prompt": prompt, "system": system, "max_tokens": max_tokens, "context": context,
+        prompt = fit(prompt, system, max_tokens, self.context, len(images or []))
+        payload = {"model": model, "prompt": prompt, "system": system, "max_tokens": max_tokens, "context": self.context,
                    "think": False, "images": [base64.b64encode(i).decode() for i in images or []]}
         out = self.queue.run(payload, AGENT_JOB_TIMEOUT, purpose=purpose)
         self.requests += 1
         return out.strip()
 
     def describe(self) -> dict:
-        return {**super().describe(), **self.queue.describe()}
+        return {**super().describe(), **self.queue.describe(), "context": self.context}
 
 
 # ---------------------------------------------------------------- Claude API (cloud fallback)
@@ -683,9 +708,9 @@ class OpenAICompatEndpoint(BaseEndpoint):
 def make_endpoint(cfg: dict, queue: AgentQueue, cloud_key: str = "") -> BaseEndpoint:
     kind = cfg.get("type", "ollama")
     if kind == "ollama":
-        return OllamaEndpoint(cfg["name"], cfg["url"], cfg.get("token", ""), cfg.get("num_thread"))
+        return OllamaEndpoint(cfg["name"], cfg["url"], cfg.get("token", ""), cfg.get("num_thread"), cfg.get("context"))
     if kind == "agent":
-        return AgentEndpoint(cfg["name"], queue)
+        return AgentEndpoint(cfg["name"], queue, cfg.get("context"))
     if kind == "anthropic":
         return AnthropicEndpoint(cfg["name"], cfg.get("api_key", ""), cfg.get("model") or "claude-opus-5-5",
                                  cfg.get("effort") or "low")

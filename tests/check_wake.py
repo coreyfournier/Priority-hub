@@ -296,3 +296,24 @@ cq = CaptureQueue()
 assert o.AgentEndpoint("gpu", cq).generate("qwen3.5:9b", "p", "", None, 100, 4096) == "ok"
 assert cq.payload["think"] is False, "a thinking model would spend the answer budget thinking"
 print("thinking off ok")
+
+# ---------------------------------------------------------------- one context size for local models; long prompts cut
+assert cq.payload["context"] == o.LOCAL_CONTEXT == 8192, "the endpoint's size, not the request's"
+o.AgentEndpoint("gpu", cq, context=16384).generate("m", "p", "", None, 100, 4096)
+assert cq.payload["context"] == 16384
+long = "Note title: Plan\n\n" + "word " * 40000 + "\n\nSummarize this section in at most 80 words."
+cut = o.fit(long, "system", 240, 8192)
+assert len(cut) < len(long) and len(cut) <= (8192 - 240 - 256) * 3, len(cut)
+assert cut.startswith("Note title: Plan") and cut.endswith("at most 80 words.") and "(cut to fit)" in cut
+assert o.fit("short", "", 240, 8192) == "short"
+print("context ok")
+from notesearch.enrich import api as enrich_api
+cur = [{"name": "gpu", "type": "agent", "context": 16384}]
+assert enrich_api._validate_endpoints({"endpoints": [{"name": "gpu", "type": "agent"}]}, cur)[0]["context"] == 16384
+for bad in (100, "8192", True, 10**7):
+    try:
+        enrich_api._validate_endpoints({"endpoints": [{"name": "gpu", "type": "agent", "context": bad}]}, cur)
+        raise AssertionError(f"accepted {bad!r}")
+    except ValueError:
+        pass
+print("context setting ok")

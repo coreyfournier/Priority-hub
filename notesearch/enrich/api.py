@@ -23,13 +23,13 @@ from starlette.routing import Route
 
 from .. import users
 from .db import DEFAULTS, EnrichDB
-from .ollama import as_user
+from .ollama import CONTEXT_RANGE, as_user
 from .worker import Worker
 
 
 ENDPOINT_FIELDS = {
-    "ollama": {"name", "type", "url", "token", "num_thread"},
-    "agent": {"name", "type"},
+    "ollama": {"name", "type", "url", "token", "num_thread", "context"},
+    "agent": {"name", "type", "context"},
     "anthropic": {"name", "type", "api_key", "model", "effort"},
     "openai": {"name", "type", "api_key", "base_url", "model", "reasoning_effort"},
 }
@@ -95,6 +95,13 @@ def _validate_endpoints(body, current: list[dict]) -> list[dict]:
                                            or num_thread < 1):
                 raise ValueError(f"{name}: num_thread must be a positive whole number")
             clean["num_thread"] = num_thread
+        if kind in ("ollama", "agent"):  # one context size for every request: see ollama.LOCAL_CONTEXT
+            context = e.get("context", known.get(name, {}).get("context"))
+            lo, hi = CONTEXT_RANGE
+            if context is not None and (not isinstance(context, int) or isinstance(context, bool)
+                                        or not lo <= context <= hi):
+                raise ValueError(f"{name}: context must be a whole number of tokens from {lo} to {hi}")
+            clean["context"] = context
         if kind == "anthropic":
             for key in ("model", "effort"):
                 if key in e and not isinstance(e[key], str):
