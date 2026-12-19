@@ -488,6 +488,10 @@ a.crumb:hover { color: var(--accent); text-decoration: none; }
 }
 .drawer a:hover, .drawer a:focus-visible { background: var(--chip); text-decoration: none; outline: none; }
 .drawer a.active { background: var(--accent-soft); color: var(--accent); }
+.drawer a[hidden], .drawer-group[hidden], .menu-none[hidden] { display: none; }
+.drawer a.picked { box-shadow: inset 0 0 0 2px var(--accent); }
+.menu-filter { margin: 0 4px 4px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
+.menu-none { padding: 8px 12px; }
 body.menu-open { overflow: hidden; }
 
 /* ---- Admin: section tabs, and repositories inside their connector */

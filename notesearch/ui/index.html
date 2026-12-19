@@ -17,13 +17,13 @@
 </head>
 <body>
   <header class="topbar">
-    <button class="menu-btn" id="menu-btn" type="button" aria-label="Open the menu" aria-expanded="false" aria-controls="drawer">
+    <button class="menu-btn" id="menu-btn" type="button" aria-label="Open the menu" title="Menu (Ctrl+Shift+K finds an item)" aria-expanded="false" aria-controls="drawer">
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
     </button>
     <a class="brand" href="#/today">Priority Hub</a>
     <nav class="crumbs" id="crumbs" aria-label="Where you are"></nav>
     <div class="quick" id="quick" role="search">
-      <input id="quick-q" type="search" autocomplete="off" spellcheck="false" placeholder="Quick search" title="Press / or Ctrl+K"
+      <input id="quick-q" type="search" autocomplete="off" spellcheck="false" placeholder="Quick search" title="Press / or Ctrl+K. Start with > to find a menu item"
         aria-label="Quick search" role="combobox" aria-expanded="false" aria-controls="quick-list" aria-autocomplete="list">
       <div class="quick-drop" id="quick-drop" hidden><div class="quick-cols"><ul id="quick-list" role="listbox" aria-label="Results"></ul><div class="quick-view" id="quick-view"></div></div><div class="quick-foot muted small" id="quick-foot"></div></div>
     </div>
@@ -34,6 +34,9 @@
   <nav class="drawer" id="drawer" aria-label="Menu" hidden>
     <div class="drawer-head"><span class="brand">Priority Hub</span>
       <button class="menu-close" id="menu-close" type="button" aria-label="Close the menu">✕</button></div>
+    <input class="menu-filter" id="menu-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Find in the menu"
+      aria-label="Find in the menu" title="Ctrl+Shift+K. Arrow keys to choose, Enter to open">
+    <div class="menu-none muted small" id="menu-none" hidden>No menu item matches.</div>
     <div class="drawer-group">Daily</div>
     <a href="#/today" data-view="today">Today</a>
     <a href="#/metrics" data-view="metrics">My metrics</a>

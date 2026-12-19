@@ -353,11 +353,58 @@ const drawer = document.getElementById("drawer");
 const scrim = document.getElementById("scrim");
 const menuBtn = document.getElementById("menu-btn");
 
-function setMenu(open) {
+// The menu's items with the group each is under, e.g. { name: "AI models", group: "Settings", href, el }
+const menuItems = () => {
+  let group = "";
+  return [...drawer.children].flatMap(el => el.classList.contains("drawer-group") ? (group = el.textContent.trim(), [])
+    : el.matches("a[data-view]") ? [{ el, href: el.getAttribute("href"), name: el.firstChild.textContent.trim(), group }] : []);
+};
+// Items whose name or group has a word starting with each typed word ("ai" finds AI models, "set" every Settings
+// item), best first: the name starts with what was typed, then a word of the name does, then only the group matched.
+function menuMatch(q) {
+  const typed = q.toLowerCase().split(/\s+/).filter(Boolean), all = menuItems();
+  if (!typed.length) return all;
+  const starts = (text, w) => text.toLowerCase().split(/[\s-]+/).some(t => t.startsWith(w));
+  const rank = x => !typed.every(w => starts(`${x.name} ${x.group}`, w)) ? -1
+    : x.name.toLowerCase().startsWith(typed.join(" ")) ? 0 : starts(x.name, typed[0]) ? 1 : 2;
+  return all.map(x => [rank(x), x]).filter(([r]) => r >= 0).sort((a, b) => a[0] - b[0]).map(([, x]) => x);
+}
+
+const menuFilter = document.getElementById("menu-filter"), menuNone = document.getElementById("menu-none");
+// hide what doesn't match, and the group names left with nothing under them; Enter opens the outlined one
+function filterMenu() {
+  const q = menuFilter.value.trim(), hits = menuMatch(q), shown = new Set(hits.map(x => x.el));
+  let head = null, any = false;
+  for (const el of drawer.children) {
+    if (el.classList.contains("drawer-group")) { if (head) head.hidden = !any; head = el; any = false; }
+    else if (el.matches("a[data-view]")) { el.hidden = !shown.has(el); any ||= !el.hidden; el.classList.toggle("picked", !!q && el === hits[0]?.el); }
+  }
+  if (head) head.hidden = !any;
+  menuNone.hidden = hits.length > 0;
+}
+const menuLinks = () => [...drawer.querySelectorAll("a[data-view]:not([hidden])")];
+menuFilter.addEventListener("input", filterMenu);
+menuFilter.addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); (drawer.querySelector("a.picked") || (menuLinks().length === 1 ? menuLinks()[0] : null))?.click(); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); menuLinks()[0]?.focus(); }
+  else if (e.key === "Escape" && menuFilter.value) { e.stopPropagation(); menuFilter.value = ""; filterMenu(); }
+});
+drawer.addEventListener("keydown", e => {
+  if (e.target === menuFilter) return;
+  const links = menuLinks(), i = links.indexOf(e.target);
+  if (i >= 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    (e.key === "ArrowUp" && i === 0 ? menuFilter : links[(i + (e.key === "ArrowDown" ? 1 : -1) + links.length) % links.length]).focus();
+  } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== " ") menuFilter.focus();  // typing on a link goes to the filter
+});
+
+// find: the filter takes the keys (the shortcut); otherwise the open page's item does (a click or tap, so no phone keyboard)
+function setMenu(open, find = false) {
   drawer.hidden = scrim.hidden = !open;
   document.body.classList.toggle("menu-open", open);
   menuBtn.setAttribute("aria-expanded", String(open));
-  if (open) (drawer.querySelector("a.active") || drawer.querySelector("a"))?.focus();
+  if (!open && menuFilter.value) { menuFilter.value = ""; filterMenu(); }
+  if (open) (find ? menuFilter : drawer.querySelector("a.active") || drawer.querySelector("a"))?.focus();
   else if (drawer.contains(document.activeElement)) menuBtn.focus();
 }
 menuBtn.addEventListener("click", () => setMenu(drawer.hidden));
@@ -5299,7 +5346,10 @@ const quick = (() => {
   const view = document.getElementById("quick-view");
   let items = [], at = 0, asked = 0, timer, viewTimer, back = null;  // items: { el, href, open, hit }
   const notes = new Map();  // note id -> its text, for the preview
-  const open = on => { drop.hidden = !on; input.setAttribute("aria-expanded", String(on)); };
+  const open = on => {
+    if (on) drop.style.width = `${Math.min(960, box.getBoundingClientRect().right - 12)}px`;  // pinned to the box's right edge: never past the window's left
+    drop.hidden = !on; input.setAttribute("aria-expanded", String(on));
+  };
   const close = () => { clearTimeout(timer); clearTimeout(viewTimer); asked++; open(false); };
   const choose = i => {
     at = i;
@@ -5322,8 +5372,7 @@ const quick = (() => {
     items.push(x); list.append(x.el);
   };
   const reset = () => { items = []; add.group = null; list.replaceChildren(); view.replaceChildren(); };
-  const pages = q => [...drawer.querySelectorAll("a[data-view]")].map(a => ({ href: a.getAttribute("href"), name: a.firstChild.textContent.trim() }))
-    .filter(p => p.name.toLowerCase().split(/\s+/).some(w => w.startsWith(q)) || p.name.toLowerCase().startsWith(q)).slice(0, 3);
+  const goTo = (q, most) => { for (const p of menuMatch(q).slice(0, most)) add("Go to", { href: p.href, open: () => { location.hash = p.href; } }, p.name, p.group); };
   const noteItem = (id, sid, q, hit) => ({ href: noteHref(id, sid, q), hit, open: () => openNote(id, sid) });
   async function preview(x) {
     view.replaceChildren();
@@ -5346,28 +5395,35 @@ const quick = (() => {
     for (const x of r.note) add("Recently opened", noteItem(x.id, x.s, "", { note_id: x.id, section_id: x.s }), veil([x.title || "(untitled)"], x.id, true, true));
     for (const x of r.q) add("Recent searches", { href: `#/search?${new URLSearchParams({ q: x.q })}`, stay: true, open: () => { input.value = x.q; input.focus(); search(); } }, x.q);
     if (!items.length) return open(false);
-    choose(0); say("Type to search.");
+    choose(0); say("Type to search, or > to find a menu item.");
   }
   const GROUP = { note: "Notes", one_on_one: "Notes", todo: "Notes", email: "Email", chat: "Chats", meeting: "Meetings", transcript: "Meetings",
     page: "Confluence", work_item: "Work items", pull_request: "Pull requests", document: "Documents", ai_document: "Documents", action_note: "Focus notes" };
   async function search() {
     const q = input.value.trim(), mine = ++asked;
     if (!q) return recents();
-    if (q.length < 2) { reset(); return open(false); }
+    if (q.startsWith(">")) {  // the menu's items only, no search
+      reset(); goTo(q.slice(1), 50);
+      if (items.length) choose(0);
+      return say(items.length ? "Menu items. Enter opens the chosen one." : "No menu item matches.");
+    }
+    reset(); goTo(q, 5);  // shown at once; the search's results join them when they come
+    if (items.length) { choose(0); say(""); }
+    if (q.length < 2) { if (!items.length) open(false); return; }
     const codeAsk = q.length > 2 ? api("/code/search", { q, limit: 3 }).catch(() => null) : null;  // shown last, when it's there
     let r;
     try { r = await api("/search", { q, limit: 8 }); }
     catch (err) { if (mine === asked) { reset(); say(err.message); } return; }
     if (mine !== asked) return;  // typed on since
-    reset();
-    for (const p of pages(q.toLowerCase())) add("Go to", { href: p.href, open: () => { location.hash = p.href; } }, p.name);
+    const kept = items[at]?.href;  // the menu item chosen while the search ran stays chosen
+    reset(); goTo(q, 5);
     const groups = new Map();  // in the order of each group's best result
     for (const hit of r.results) { const g = GROUP[hit.kind] || "Other"; groups.has(g) ? groups.get(g).push(hit) : groups.set(g, [hit]); }
     for (const [g, hits] of groups) for (const hit of hits) add(g, noteItem(hit.note_id, hit.section_id, q, hit),
       veil([hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""], hit.note_id, true, true),
       [fmtDate(hit.date), hit.notebook].filter(Boolean).join(" · "),
       hit.snippet ? h("div", { class: "snippet small" }, veil([marked(hit.snippet)], hit.note_id, true, true)) : null);
-    choose(0);
+    choose(Math.max(0, items.findIndex(x => x.href === kept && x.open && !x.hit)));
     say(r.results.length ? `${r.total} matching. ` : items.length ? "" : "Nothing matched. ", true);
     const code = await codeAsk;
     if (mine !== asked || drop.hidden || !code) return;
@@ -5375,13 +5431,24 @@ const quick = (() => {
       open: () => showCodeFile(f.repo, f.path, f.snippets[0]?.line, terms(q)) }, f.path.split("/").pop(), `${f.repo_label} · ${f.path}`);
     if (items.length === code.results.length && items.length) { choose(0); say("Only in code. ", true); }
   }
-  input.addEventListener("input", () => { clearTimeout(timer); asked++; timer = setTimeout(search, 200); });
+  let due = false;  // typed, and the list hasn't caught up yet
+  input.addEventListener("input", () => { clearTimeout(timer); asked++; due = true; timer = setTimeout(() => { due = false; search(); }, 200); });
   input.addEventListener("focus", () => { if (drop.hidden) search(); });
   input.addEventListener("keydown", e => {
     if (e.isComposing) return;
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && items.length) {
       e.preventDefault(); choose((at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
-    } else if (e.key === "Enter") { e.preventDefault(); if (timer && drop.hidden && !(e.ctrlKey || e.metaKey)) return search(); e.ctrlKey || e.metaKey ? all() : pick(at); }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) return all();
+      if (due) {  // Enter right after typing: the list for what's typed now, its menu items at once
+        clearTimeout(timer); due = false;
+        const s = search();
+        return items[at] && !items[at].hit ? pick(at) : s;
+      }
+      if (timer && drop.hidden) return search();
+      pick(at);
+    }
     else if (e.key === "Escape") {
       e.preventDefault(); e.stopPropagation(); close(); input.blur();
       if (back && document.contains(back)) back.focus();  // where you were, e.g. in a note
@@ -5401,6 +5468,10 @@ document.addEventListener("keydown", e => {
   }
   const on = document.activeElement;  // typing somewhere: a text box, or an editor such as the notes' Visual mode
   const typing = on && (/INPUT|TEXTAREA|SELECT/.test(on.tagName) || on.isContentEditable);
+  if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    return drawer.hidden || document.activeElement !== menuFilter ? setMenu(true, true) : setMenu(false);  // again closes it
+  }
   if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && quick.shown()) {
     e.preventDefault();
     return quick.focus();  // also while typing in a note
