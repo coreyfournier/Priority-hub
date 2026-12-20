@@ -417,7 +417,8 @@ def search_code(query: str, repo: str | None = None, path: str | None = None, la
     for alternatives: "(TransferService OR PaymentService) Retry"). Good for identifiers, config keys,
     error messages and SQL. Returns files with matching lines and links. Files where each term is a whole word of an
     identifier (SSN in EmployeeSsn or ssn_last4) come first; files where it is only inside a word (SSN in className)
-    are marked "partial match".
+    are marked "partial match". A term also matches the file's path ("Transfer/TransferService" finds
+    src/Transfer/TransferService.cs); such files say "Matched by the file path" and show the start of the file.
 
     Args:
         query: Terms that must all appear in a file, e.g. "TransferService FailOpen". Alternatives with OR (in
@@ -438,8 +439,11 @@ def search_code(query: str, repo: str | None = None, path: str | None = None, la
         meta = ", ".join(x for x in (h["project"] and f"{h['project']} {h['version']}".strip(),
                                      h["status"] != "active" and h["status"], h["language"]) if x)
         out.append(f"## {h['repo_label']}: {h['path']}" + (f" ({meta})" if meta else "")
-                   + f"\n{h['matches']} matching line(s){' (partial match: inside a word)' if h.get('match') == 'partial' else ''}"
-                   f" | {h['url']}")
+                   + ("\nMatched by the file path: " + ", ".join(h["in_path"]) if h.get("in_path") else "")
+                   + (f"\n{h['matches']} matching line(s)" if h["matches"] or not h.get("in_path")
+                      else " (not in the file's text; the start of the file is shown)")
+                   + (" (partial match: inside a word)" if h.get("match") == "partial" else "")
+                   + (f" | {h['url']}" if h["url"] else ""))
         for sn in h["snippets"]:
             numbered = "\n".join(f"{sn['line'] + i:>5}  {t}" for i, t in enumerate(sn["text"].split("\n")))
             out.append("```\n" + numbered + "\n```")

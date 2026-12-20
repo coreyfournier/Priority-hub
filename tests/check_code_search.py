@@ -195,4 +195,16 @@ except QueryError as e:
 ok(found("secret OR other_persons_code") == [], "alternatives keep to the person's own code")
 ok(("github:acme/app", "src/Employee.cs") in found(r'"[\"id\"]" OR Employee') and ("github:acme/app", "src/Employee.cs") in found(r'path\to"x OR Employee'),
    "an alternative holding a quote or a backslash is searched as written")
+
+# a term found only in the file's path says so, and shows the start of the file
+sync(code, "github:acme/app", [{"path": "src/Transfer/TransferService.cs", "language": "C#", "content": "class TransferService {\n  void Run() {}\n}\n"},
+                              {"path": "src/api.py", "language": "Python", "content": "route('api/users/login')\n"}])
+publish(code)
+r = codesearch.search("Transfer/Transfer", user=1)["results"]
+ok(len(r) == 1 and r[0]["in_path"] == ["Transfer/Transfer"] and r[0]["matches"] == 0 and r[0]["snippets"][0]["line"] == 1
+   and "class TransferService" in r[0]["snippets"][0]["text"], "matched by the path: says so, with the start of the file", r)
+r = codesearch.search("api/users/login", user=1)["results"]
+ok(len(r) == 1 and r[0]["in_path"] == [] and r[0]["matches"] == 1, "matched in the text: nothing about the path", r)
+r = codesearch.search("Transfer Run", user=1)["results"]
+ok(r and r[0]["in_path"] == [] and r[0]["matches"] == 2, "a term in both the path and the text counts as in the text", r)
 print(f"{checks} checks: ALL CODE SEARCH CHECKS PASSED")

@@ -3236,7 +3236,10 @@ async function viewCode(params) {
         h("div", { class: "meta" }, h("span", { class: "badge meaning" }, f.repo_label),
           f.project ? h("span", null, `${f.project} ${f.version}`.trim()) : null,
           f.status !== "active" ? h("span", { class: "badge warn" }, f.status) : null,
-          f.language ? h("span", null, f.language) : null, h("span", null, `${f.matches} matching lines`),
+          f.language ? h("span", null, f.language) : null,
+          f.matches || !f.in_path?.length ? h("span", null, `${f.matches} matching lines`) : null,
+          f.in_path?.length ? h("span", { class: "badge", title: "Found in the file's path, not its text: the start of the file is shown" },
+            `in the path: ${f.in_path.join(", ")}`) : null,
           f.match === "partial" ? h("span", { class: "badge", title: "The term is only inside another word here (like SSN in className). Tick Whole words to leave these out." }, "partial") : null,
           f.url ? h("a", { href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open ↗") : null),
         f.snippets.map(sn => codeBlock(sn.text, sn.line, words))))));

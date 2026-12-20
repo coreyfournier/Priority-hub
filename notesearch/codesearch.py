@@ -346,7 +346,11 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
         if short := [t for t in lowered if len(t) < 3]:  # short terms are checked here, not by the index
             if not all(t in row["content"].lower() for t in short):
                 continue
+        text = row["content"].lower()
+        in_path = [t for t in terms if t.lower() not in text]  # found in the file's path, not its text
         windows, last_end = [], -1
+        if not hits:  # matched by its path only: the start of the file, so there is something to see
+            windows.append({"start": 0, "end": min(len(lines), 2 * context + 1)})
         for i in hits:
             start, end = max(0, i - context), min(len(lines), i + context + 1)
             if start <= last_end and windows:
@@ -361,7 +365,7 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
             "repo": r["key"], "repo_label": r["label"], "project": r["project"], "version": r["version"],
             "status": r["status"], "path": row["path"], "language": row["language"],
             "url": _file_url(r, row["path"], hits[0] + 1 if hits else None),
-            "matches": len(hits), "match": "word" if row["whole"] else "partial",
+            "matches": len(hits), "match": "word" if row["whole"] else "partial", "in_path": in_path,
             "snippets": [{"line": w["start"] + 1, "text": "\n".join(lines[w["start"]:w["end"]])} for w in windows],
         })
         if len(results) >= limit:
