@@ -157,4 +157,42 @@ ok(all(x["match"] == "partial" for x in r[1:]), "the className files after it, m
 ok([x["path"] for x in codesearch.search("SSN", user=1, whole_words=True)["results"]] == ["src/Employee.cs"],
    "whole words only")
 ok(codesearch.search("SSN", user=1)["results"][0]["snippets"][0]["text"].count("Ssn") == 1, "the snippet shows the word")
+
+# OR and parentheses: the query as alternatives, side by side binding tighter than OR
+G = codesearch._groups
+ok(G("a b OR c") == [["a", "b"], ["c"]], "words side by side bind tighter than OR", G("a b OR c"))
+ok(G("(aaa OR bbb) ccc") == [["aaa", "ccc"], ["bbb", "ccc"]], "parentheses group", G("(aaa OR bbb) ccc"))
+ok(G("(aaa OR bbb) (ccc OR ddd)") == [["aaa", "ccc"], ["aaa", "ddd"], ["bbb", "ccc"], ["bbb", "ddd"]], "two groups multiply")
+ok(G("((aaa OR bbb) ccc) OR ddd") == [["aaa", "ccc"], ["bbb", "ccc"], ["ddd"]], "groups nest")
+ok(G("aaa AND bbb") == [["aaa", "bbb"]] and G("aaa or bbb") == [["aaa", "or", "bbb"]], "AND changes nothing; only OR in capitals is the operator")
+ok(G('"x OR y" zzz') == [["x OR y", "zzz"]], "quoted text is literal", G('"x OR y" zzz'))
+ok(G(r'"say \"hi\"" Parser') == [['say "hi"', "Parser"]], "\\\" is a quote inside quotes", G(r'"say \"hi\"" Parser'))
+ok(G(r'"C:\\temp\\" OR "[\"id\"]"') == [["C:\\temp\\"], ['["id"]']], "\\\\ is a backslash", G(r'"C:\\temp\\" OR "[\"id\"]"'))
+ok(G(r'path\to say"hi') == [["path\\to", 'say"hi']], "outside quotes a backslash and a lone quote are plain text", G(r'path\to say"hi'))
+ok(G("print(x) foo() list[0]") == [["print(x)", "foo()", "list[0]"]], "brackets in code stay in the term", G("print(x) foo() list[0]"))
+ok(G("(getUser(id) OR setUser(id))") == [["getUser(id)"], ["setUser(id)"]], "a call inside a group", G("(getUser(id) OR setUser(id))"))
+ok(G("aaa OR aaa") == [["aaa"]], "the same alternative twice counts once")
+ok(G("aaa) bbb") == [["aaa)", "bbb"]], "a ) with no ( before it is code text", G("aaa) bbb"))
+for bad, words in (("(aaa OR bbb", "not closed"), ("aaa OR", "both sides"), ("OR aaa", "both sides"),
+                   (" ".join(f"(a{i}a OR b{i}b)" for i in range(5)), "combinations")):
+    try:
+        G(bad); ok(False, f"refused: {bad}")
+    except QueryError as e:
+        ok(words in str(e), f"refused with a reason: {bad}", str(e))
+ok(found("Employee OR UserByIdCache") == [("github:acme/app", "src/Employee.cs"), ("github:acme/lib", "lib/UserByIdCache.cs")],
+   "a file matching any alternative, in the order written", found("Employee OR UserByIdCache"))
+ok(found("(Employee OR Cache) Ssn") == [("github:acme/app", "src/Employee.cs")], "a group with a term both need",
+   found("(Employee OR Cache) Ssn"))
+r = [x for x in codesearch.search("Employee OR Ssn", user=1)["results"] if x["path"] == "src/Employee.cs"]
+ok(len(r) == 1 and r[0]["matches"] == 2 and r[0]["match"] == "word", "a file found by two alternatives shows once",
+   [(x["matches"], x["match"]) for x in r])
+r = codesearch.search("Employee OR UserByIdCache", user=1, facets=True)
+ok(sorted(x[0] for x in r["facets"]["repo"]) == ["github:acme/app", "github:acme/lib"], "facets count every alternative", r["facets"])
+try:
+    codesearch.search("Employee OR db", user=1); ok(False, "short alternative refused")
+except QueryError as e:
+    ok("each alternative" in str(e), "every alternative needs a 3-character word", str(e))
+ok(found("secret OR other_persons_code") == [], "alternatives keep to the person's own code")
+ok(("github:acme/app", "src/Employee.cs") in found(r'"[\"id\"]" OR Employee') and ("github:acme/app", "src/Employee.cs") in found(r'path\to"x OR Employee'),
+   "an alternative holding a quote or a backslash is searched as written")
 print(f"{checks} checks: ALL CODE SEARCH CHECKS PASSED")

@@ -186,6 +186,80 @@ def _terms(query: str) -> list[str]:
     return [t for t in terms if t.strip()]
 
 
+MAX_GROUPS = 16  # alternatives one query may expand to: (a OR b) (c OR d) is 4
+
+
+def _groups(query: str) -> list[list[str]]:
+    """The query as alternatives, each a list of terms that must all be in a file: "(a OR b) c" -> [[a, c], [b, c]].
+    Words side by side must all match and bind tighter than OR, as in SQL: "a b OR c" is (a AND b) OR c; parentheses
+    group. Only OR in capitals is the operator (AND in capitals is allowed and changes nothing); "quoted text" is
+    always literal, with \" for a quote and \\ for a backslash inside it: "say \"hi\"" finds say "hi". Brackets that
+    are part of code stay in the term: print(x), foo(), list[0]."""
+    tokens = []  # ("(", None) | (")", None) | ("or", None) | ("term", text)
+    depth = 0
+    for quoted, word in re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', query or ""):
+        if word == "":
+            quoted = re.sub(r'\\(.)', r'\1', quoted)  # \" is a quote, \\ a backslash
+            if quoted.strip():
+                tokens.append(("term", quoted))
+            continue
+        if word in ("OR", "|"):
+            tokens.append(("or", None)); continue
+        if word == "AND":
+            continue
+        while word.startswith("(") and word.count("(") > word.count(")"):  # opens a group
+            tokens.append(("(", None)); depth += 1; word = word[1:]
+        closes = 0
+        while word.endswith(")") and depth > 0 and word.count(")") > word.count("("):  # closes one
+            closes += 1; depth -= 1; word = word[:-1]
+        if word:
+            tokens.append(("term", word))
+        tokens += [(")", None)] * closes
+    pos = 0
+
+    def peek():
+        return tokens[pos][0] if pos < len(tokens) else None
+
+    def expr():  # alternatives: and_part (OR and_part)*
+        nonlocal pos
+        out = and_part()
+        while peek() == "or":
+            pos += 1
+            out = out + and_part()
+        return out
+
+    def and_part():  # side by side: every alternative of each part combined with every one of the next
+        nonlocal pos
+        out = [[]]
+        while peek() in ("term", "("):
+            if peek() == "term":
+                part = [[tokens[pos][1]]]; pos += 1
+            else:
+                pos += 1
+                part = expr()
+                if peek() != ")":
+                    raise QueryError("A parenthesis is not closed: add a ) after the alternatives.")
+                pos += 1
+            out = [a + b for a in out for b in part]
+            if len(out) > MAX_GROUPS:
+                raise QueryError(f"That query has more than {MAX_GROUPS} combinations: use fewer ORs.")
+        if out == [[]]:
+            raise QueryError("OR needs words on both sides, e.g. TransferService OR PaymentService.")
+        return out
+
+    if not tokens:
+        return []
+    groups = expr()
+    if pos < len(tokens):
+        raise QueryError("A ) has no ( to close." if peek() == ")" else "OR needs words on both sides.")
+    seen, out = set(), []
+    for g in groups:
+        key = tuple(sorted({t.lower() for t in g}))
+        if key not in seen:
+            seen.add(key); out.append(g)
+    return out
+
+
 def _file_url(r: dict, path: str, line: int | None) -> str:
     base = r.get("web_url") or ""
     commit = r.get("indexed_commit") or r.get("branch") or r.get("default_branch")
@@ -202,18 +276,20 @@ def _file_url(r: dict, path: str, line: int | None) -> str:
 FACET_FILES = 300  # facets count at most this many matching files ("300+")
 
 
-def _facets(user: int, terms: list[str], catalog: dict, path: str | None, words_only: bool = False) -> dict:
+def _facets(user: int, groups: list[list[str]], catalog: dict, path: str | None, words_only: bool = False) -> dict:
     """Matching files counted per repository and per language, most first, over every searchable repository and
     language (so another one can be picked): {"repo": [[key, label, files]], "language": [[name, files]],
-    "capped": bool}."""
-    long_terms = [t for t in terms if len(t) >= 3]
-    rows = _matching_files(user, long_terms, list(catalog), path, None, FACET_FILES,
-                           (lambda f: _whole_words(f, long_terms)) if words_only else None)
-    short = [t.lower() for t in terms if len(t) < 3]
+    "capped": bool}. A file matching several alternatives counts once."""
+    rows, seen = [], set()
+    for terms in groups:
+        long_terms = [t for t in terms if len(t) >= 3]
+        short = [t.lower() for t in terms if len(t) < 3]
+        for r in _matching_files(user, long_terms, list(catalog), path, None, FACET_FILES,
+                                 (lambda f, lt=long_terms: _whole_words(f, lt)) if words_only else None):
+            if r["id"] not in seen and not (short and not all(t in r["content"].lower() for t in short)):
+                seen.add(r["id"]); rows.append(r)
     by_repo, by_lang = {}, {}
-    for r in rows:
-        if short and not all(t in r["content"].lower() for t in short):
-            continue
+    for r in rows[:FACET_FILES]:
         by_repo[r["repo"]] = by_repo.get(r["repo"], 0) + 1
         if r["language"]:
             by_lang[r["language"]] = by_lang.get(r["language"], 0) + 1
@@ -227,11 +303,16 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     """Files containing every term (case-insensitive; terms need 3+ characters), best first, with the matching
     lines. Files where each term is a whole word of an identifier (SSN in EmployeeSsn) come before files where it is
     only part of one (SSN in className), which are marked match: "partial"; whole_words leaves those out.
+    OR and parentheses give alternatives (see _groups): a file matching any of them is found.
     facets: also {"facets": ...} (see _facets)."""
-    terms = _terms(query)
+    groups = _groups(query)
+    if not groups or any(not [t for t in g if len(t) >= 3] for g in groups):
+        raise QueryError("Search for at least one word of 3 or more characters (e.g. a function or class name)"
+                         + (" in each alternative." if len(groups) > 1 else "."))
+    if len(groups) > 1:
+        return _search_any(groups, repo, path, language, limit, context, user=user, facets=facets, whole_words=whole_words)
+    terms = groups[0]
     long_terms = [t for t in terms if len(t) >= 3]
-    if not long_terms:
-        raise QueryError("Search for at least one word of 3 or more characters (e.g. a function or class name).")
     limit = max(1, min(int(limit), 50))
     keys = _resolve(repo, user)
     catalog = {r["key"]: r for r in repos(user=user)}
@@ -239,7 +320,7 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
     extra = {}
     if facets and catalog:
         with _lock:
-            extra["facets"] = _facets(user, terms, catalog, path, whole_words)
+            extra["facets"] = _facets(user, [terms], catalog, path, whole_words)
     if not allowed:
         return {"results": [], "total": 0, **extra}
     whole = lambda f: _whole_words(f, long_terms)
@@ -286,6 +367,40 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
         if len(results) >= limit:
             break
     return {"results": results, "total": len(results), **extra}
+
+
+def _search_any(groups: list[list[str]], repo, path, language, limit, context, *, user: int, facets: bool,
+                whole_words: bool) -> dict:
+    """search() for each alternative, merged: whole-word matches first, then the order the alternatives were written
+    in; a file found by several shows the lines of all of them. Facets count each file once."""
+    limit = max(1, min(int(limit), 50))
+    found, order = {}, []  # (repo, path) -> result
+    for n, terms in enumerate(groups):
+        quote = lambda t: '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'  # each term searched as written
+        for r in search(" ".join(quote(t) for t in terms), repo, path, language, limit, context,
+                        user=user, whole_words=whole_words)["results"]:
+            key = (r["repo"], r["path"])
+            if key not in found:
+                found[key] = {**r, "_rank": (r["match"] != "word", n, len(order))}
+                order.append(key)
+                continue
+            have = found[key]  # found again: add the lines it shows that aren't there yet
+            have["matches"] += r["matches"]
+            if r["match"] == "word" and have["match"] != "word":
+                have["match"], have["_rank"] = "word", (False, have["_rank"][1], have["_rank"][2])
+            lines = {s["line"] for s in have["snippets"]}
+            have["snippets"] = sorted(have["snippets"] + [s for s in r["snippets"] if s["line"] not in lines],
+                                      key=lambda s: s["line"])[:6]
+    results = sorted(found.values(), key=lambda r: r["_rank"])[:limit]
+    for r in results:
+        del r["_rank"]
+    out = {"results": results, "total": len(results)}
+    if facets:
+        catalog = {r["key"]: r for r in repos(user=user)}
+        if catalog:
+            with _lock:
+                out["facets"] = _facets(user, groups, catalog, path, whole_words)
+    return out
 
 
 def read_file(repo: str, path: str, start: int | None = None, end: int | None = None, *, user: int) -> dict:

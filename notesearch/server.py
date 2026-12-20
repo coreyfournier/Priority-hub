@@ -54,7 +54,7 @@ server = MCPServer(
         "list_documents/read_document are documents Ask wrote; ask_history/read_ask are earlier Ask answers. "
         "Code: list_repos shows the user's repositories with their aliases, project, version (v1/v2), status and "
         "descriptions (names have changed over time and some projects exist in both GitHub and Azure DevOps); "
-        "search_code finds files containing exact identifiers or text; read_code_file reads a file."
+        "search_code finds files containing exact identifiers or text (OR and parentheses for alternatives); read_code_file reads a file."
     ),
 )
 
@@ -413,13 +413,17 @@ def list_repos(ctx: Context = None) -> str:
 def search_code(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
                 limit: int = 10, whole_words: bool = False, ctx: Context = None) -> str:
     """Search the indexed code of the user's repositories for files containing all the given terms (exact
-    substrings, case-insensitive; each term needs 3+ characters; "quote phrases"). Good for identifiers, config keys,
+    substrings, case-insensitive; each term needs 3+ characters; "quote phrases"; OR in capitals and parentheses
+    for alternatives: "(TransferService OR PaymentService) Retry"). Good for identifiers, config keys,
     error messages and SQL. Returns files with matching lines and links. Files where each term is a whole word of an
     identifier (SSN in EmployeeSsn or ssn_last4) come first; files where it is only inside a word (SSN in className)
     are marked "partial match".
 
     Args:
-        query: Terms that must all appear in a file, e.g. "TransferService FailOpen".
+        query: Terms that must all appear in a file, e.g. "TransferService FailOpen". Alternatives with OR (in
+            capitals): "TransferService OR PaymentService"; words side by side bind tighter than OR, and
+            parentheses group: "(TransferService OR PaymentService) FailOpen". Quote text to search it literally,
+            OR and brackets included: "OR", "(legacy"; inside quotes write \\" for a quote and \\\\ for a backslash.
         repo: Optional repository: name, alias, project or "project v2" (see list_repos).
         path: Optional part of the file path, e.g. "src/Payments" or ".sql".
         language: Optional language, e.g. C#, TypeScript, Python, SQL.

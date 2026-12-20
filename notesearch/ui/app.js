@@ -3189,7 +3189,8 @@ async function viewCode(params) {
   const q = params.get("q") || "", repo = params.get("repo") || "", path = params.get("path") || "", language = params.get("lang") || "";
   const wholeWords = params.get("words") === "1";
   if (!repoCache) repoCache = await api("/repos").then(r => r.repos).catch(() => []);
-  const input = h("input", { type: "search", name: "q", value: q, placeholder: "Identifiers or text, e.g. TransferService FailOpen", autocomplete: "off", "aria-label": "Search code" });
+  const input = h("input", { type: "search", name: "q", value: q, placeholder: "Identifiers or text, e.g. TransferService FailOpen", autocomplete: "off", "aria-label": "Search code",
+    title: "Every word must be in the file. OR (in capitals) for alternatives, parentheses to group: (TransferService OR PaymentService) FailOpen" });
   const groups = {};
   for (const r of repoCache) (groups[r.project || "Other repositories"] ||= []).push(r);
   const repoSel = h("select", { name: "repo" }, h("option", { value: "" }, "All repositories"),

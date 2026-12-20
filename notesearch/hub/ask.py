@@ -56,7 +56,8 @@ TOOLS = {
     "action_notes": "The user's own notes on what they did about Focus items (replies sent, decisions, hand-offs), "
                     "newest first, including items no longer in Focus. args: query (words in the note or the item's "
                     "title; may be empty), limit (<= 20)",
-    "search_code": "Search indexed code for files containing all terms (exact identifiers or text). args: query, "
+    "search_code": "Search indexed code for files containing all terms (exact identifiers or text; OR in capitals and "
+                   "parentheses for alternatives, e.g. (OrderService OR InvoiceService) retry). args: query, "
                    "repo (name/alias/project), path, language",
     "read_code_file": "Read a code file. args: repo, path, start_line, end_line",
     "list_repos": "The user's repositories with aliases, projects, versions and descriptions. args: none",
