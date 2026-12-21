@@ -35,9 +35,10 @@ Needs Python 3.10 or later; nothing else to install. Outlook desktop also needs 
    .\notesearch\collect\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York
    ```
 
-   This registers, for you only: the collector at log-on (restarted if it stops), and each agent every 30 minutes to
-   2 hours as its instructions say, skipped while the hub can't be reached. Options: `-Agents teams,zoom` for some
-   agents only, `-Every 20` for another interval, `-NoCollector` or `-NoAgents`, `-AllowedTools` to pass Claude Code
+   This registers, for you only: the collector at log-on (restarted if it stops), and each agent every 1 to 2 hours
+   on the model its instructions say (Sonnet; never the Claude Code default, Opus), skipped while the hub can't be
+   reached. Options: `-Agents teams,zoom` for some agents only, `-Every 20` for another interval, `-Model haiku` for
+   another model (kept when you run the script again without it), `-NoCollector` or `-NoAgents`, `-AllowedTools` to pass Claude Code
    the tools an agent needs (it can't stop to ask when it runs unattended), and `-Remove` to take everything away.
    Logs are in `%USERPROFILE%\.notesearch\logs`. Run it again after updating the project, to refresh the prompts.
 

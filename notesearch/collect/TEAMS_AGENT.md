@@ -21,11 +21,15 @@ for notes. Mail is not part of this: the Outlook desktop connector brings that i
 In a Claude Code session on the work PC (while you're on the VPN), paste:
 
 ```
-/loop 30m <the prompt below>
+/loop 60m <the prompt below>
 ```
 
-The session must stay open. To run without a session, run `install-tasks.ps1` from this folder (see README.md), or set up Windows Task Scheduler every 30 minutes with
-`claude -p "<the prompt below>"`, after allowing the Microsoft 365 tools and PowerShell in Claude Code's settings so it
+Model: `sonnet`
+
+Switch the session to Sonnet first (`/model sonnet`): the copying is mechanical, and on Opus this agent used most of
+the work PC's tokens. The session must stay open. To run without a session, run `install-tasks.ps1` from this folder
+(see README.md): it uses the interval and model above. Or set up Windows Task Scheduler every 60 minutes with
+`claude -p --model sonnet "<the prompt below>"`, after allowing the Microsoft 365 tools and PowerShell in Claude Code's settings so it
 doesn't stop to ask. If you run the Zoom agent too, they can share one session: run them one after the other.
 
 ## The prompt
@@ -39,6 +43,22 @@ Setup
   {"last_check": "<ISO time>", "done": {"<id>": "<ISO time>"}, "channels": [...], "files": {"<contentUrl>": "<lastModified>"}}. If it is missing, create it with last_check = 3 days
   ago and an empty done map. When you (or any helper script) write it back, keep every key that is there, including
   ones not named here: dropping "channels" or "files" makes those parts start over.
+- Sent copies folder: %USERPROFILE%\.notesearch\teams-agent\sent (create it if missing). The state file's "sent" map
+  (add it if missing) has one entry per chat or channel day already sent: {"<item id>": {"last": "<ISO time of the
+  newest message in it>", "file": "<file name in the sent folder>"}}. Remove entries (and their files) for days more
+  than 3 days old.
+
+How to read (this keeps each run small)
+- Do every read yourself, in this session. Never start a subagent or a Task for it, and never write helper scripts
+  to parse transcripts or tool output.
+- List first, then read only what is new. List chats with their last-updated time (teams_list_chats) and open only
+  chats updated after last_check minus 1 hour. For a chat or channel day already in "sent", read only the messages
+  newer than its "last": take the saved copy from the sent folder, add the new messages to the end of its body, set
+  "modified" to the newest message's time, and send that. Read the whole day only when it is not in "sent" yet or its
+  saved copy is missing.
+- Use the message text the listing gives you. Call read_resource only for a message the listing shows cut off or
+  empty, or a card or attachment whose contents the listing doesn't show. Never re-read a message the listing gave
+  you in full.
 - Outbox folder: %USERPROFILE%\.notesearch\teams-agent\outbox (create it if missing).
 - Hub: {HUB_URL}/ingest/v1/items, with the header "Authorization: Bearer <token>", where the token
   is the contents of %USERPROFILE%\.notesearch\token. Never print the token or write it anywhere else.
@@ -194,7 +214,8 @@ Sending
 7. Send each outbox file with PowerShell:
    Invoke-RestMethod -Method Post -Uri {HUB_URL}/ingest/v1/items -ContentType "application/json; charset=utf-8" -Headers @{Authorization = "Bearer " + (Get-Content "$env:USERPROFILE\.notesearch\token" -Raw).Trim()} -InFile <file>
    A good reply looks like {"added": 1, "updated": 0, ..., "rejected": []}. If it succeeded with nothing rejected,
-   delete the file; for a transcript add its id to "done" with the current time, and for a shared file add its
+   move a chat or channel day's file to the sent folder and record it in "sent" (its newest message's time and the
+   file name); delete any other file; for a transcript add its id to "done" with the current time, and for a shared file add its
    contentUrl to "files" (step 3e). If the item was rejected or the
    hub could not be reached, leave the file in the outbox and keep going. When the hub answers with an error, its reply
    body is JSON with an "error" message that says what is wrong (for example, that the teams-agent connector doesn't

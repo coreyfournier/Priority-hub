@@ -11,7 +11,8 @@
       `claude -p` with the agent's prompt. A run is skipped when the hub can't be reached (off the VPN), and never
       overlaps the previous run.
   Each agent's prompt is read from this folder's <NAME>_AGENT.md ("The prompt" block), with {HUB_URL} and {TIME_ZONE}
-  filled in, and saved to %USERPROFILE%\.notesearch\agents\<name>.md. Output goes to
+  filled in, its interval from the "/loop" line and its model from the "Model:" line (sonnet when there is none: never
+  the Claude Code default, which is the most expensive model), and saved to %USERPROFILE%\.notesearch\agents\<name>.md. Output goes to
   %USERPROFILE%\.notesearch\logs\<name>-<date>.log (kept 7 days). Run the script again after updating the project to
   refresh the prompts; with -PromptsOnly it changes nothing else.
 
@@ -27,8 +28,12 @@
   Only the Teams agent, every 20 minutes, with those tools allowed.
 
 .EXAMPLE
+  .\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York -Agents zoom -Model haiku
+  The Zoom agent on Haiku. Running the script again later keeps an agent's model and allowed tools unless you give them.
+
+.EXAMPLE
   .\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York -PromptsOnly
-  New prompts for the agents already set up here; their tasks, intervals and allowed tools stay as they are.
+  New prompts for the agents already set up here; their tasks, intervals, models and allowed tools stay as they are.
 
 .EXAMPLE
   .\install-tasks.ps1 -Remove
@@ -42,6 +47,7 @@ param(
   [string[]]$Agents = @(),            # e.g. teams, zoom, artifacts; empty = all
   [int]$Every = 0,                    # minutes between agent runs; 0 = each agent's own interval
   [string[]]$AllowedTools = @(),      # passed to claude -p --allowedTools
+  [string]$Model = "",                # claude -p --model (sonnet, haiku, opus); empty = each agent's own (Model: line)
   [switch]$NoCollector,
   [switch]$NoAgents,
   [switch]$PromptsOnly,               # only refresh the prompts of agents already set up
@@ -121,6 +127,8 @@ if (-not $NoAgents) {
       $loop = [regex]::Match($text, "(?m)^/loop (\d+)([mh]) ")
       $minutes = if ($loop.Success) { [int]$loop.Groups[1].Value * $(if ($loop.Groups[2].Value -eq "h") { 60 } else { 1 }) } else { 60 }
     }
+    $own = [regex]::Match($text, "(?m)^Model: ``?([A-Za-z0-9.\-]+)``?")
+    $model = if ($own.Success) { $own.Groups[1].Value } else { "sonnet" }
     $promptFile = Join-Path $agentDir "$id.md"
     if ($PromptsOnly) {
       if (-not (Test-Path $promptFile)) { Write-Host "Agent $($id): not set up here; left out"; continue }
@@ -131,9 +139,15 @@ if (-not $NoAgents) {
     [IO.File]::WriteAllText($promptFile, $prompt, (New-Object Text.UTF8Encoding $false))
     $allow = if ($AllowedTools.Count) { "--allowedTools " + (($AllowedTools | ForEach-Object { "'$_'" }) -join " ") } else { "" }
     $runner = Join-Path $agentDir "run-$id.ps1"
-    if (-not $allow -and (Test-Path $runner)) {  # run again without -AllowedTools: keep the ones it has
-      $had = [regex]::Match((Get-Content -Raw -Encoding UTF8 $runner), "claude -p (--allowedTools (?:'[^']*' ?)+)")
+    $before = if (Test-Path $runner) { Get-Content -Raw -Encoding UTF8 $runner } else { "" }
+    if (-not $allow -and $before) {  # run again without -AllowedTools: keep the ones it has
+      $had = [regex]::Match($before, "(--allowedTools (?:'[^']*' ?)+)")
       if ($had.Success) { $allow = $had.Groups[1].Value.Trim(); Write-Host "Agent $($id): keeping its allowed tools ($allow)" }
+    }
+    if ($Model) { $model = $Model }
+    elseif ($before) {  # run again without -Model: keep the model it has (a local change survives an update)
+      $had = [regex]::Match($before, "--model ([A-Za-z0-9.\-]+)")
+      if ($had.Success -and $had.Groups[1].Value -ne $model) { $model = $had.Groups[1].Value; Write-Host "Agent $($id): keeping its model ($model)" }
     }
     @"
 # Written by install-tasks.ps1: runs the $id agent once. Edit $id.md to change its prompt.
@@ -142,7 +156,7 @@ Get-ChildItem '$logDir' -Filter '$id-*.log' | Where-Object LastWriteTime -lt (Ge
 try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 '$($Hub.TrimEnd("/"))/health' | Out-Null }
 catch { Add-Content `$log "`$(Get-Date -Format s) the hub isn't reachable (off the VPN?): skipped"; exit 0 }
 Add-Content `$log "===== `$(Get-Date -Format s) start"
-Get-Content -Raw -Encoding UTF8 '$promptFile' | & claude -p $allow 2>&1 | Out-File -Append -Encoding utf8 `$log
+Get-Content -Raw -Encoding UTF8 '$promptFile' | & claude -p --model $model $allow 2>&1 | Out-File -Append -Encoding utf8 `$log
 Add-Content `$log "===== `$(Get-Date -Format s) end (exit `$LASTEXITCODE)"
 exit `$LASTEXITCODE
 "@ | Set-Content -Encoding UTF8 $runner
@@ -153,7 +167,7 @@ exit `$LASTEXITCODE
       -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes ([Math]::Max(20, $minutes - 5)))
     Register-ScheduledTask -TaskPath $Folder -TaskName "Priority Hub agent - $id" -Action $action -Principal $principal `
       -Trigger $trigger -Settings $settings -Force | Out-Null
-    Write-Host "Agent $($id): every $minutes min; prompt $promptFile; logs $logDir\$id-<date>.log"
+    Write-Host "Agent $($id): every $minutes min on $model; prompt $promptFile; logs $logDir\$id-<date>.log"
   }
 }
 if ($PromptsOnly) { return }
