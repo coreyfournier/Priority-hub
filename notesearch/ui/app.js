@@ -2192,6 +2192,20 @@ function reuseNotesView(kind, id) {
   return true;
 }
 
+// The Notes list's filter: every word must match. "#sop" or "tag:sop" means a tag starting with sop; other words
+// are found in the title, first line, notebook or tags.
+function noteFilter(text) {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean).map(w => {
+    const tag = w.match(/^(?:#|tag:)(.*)$/);
+    return tag ? { tag: tag[1] } : { word: w };
+  });
+  return n => {
+    const tags = (n.tags || []).map(t => t.toLowerCase());
+    const hay = [n.title, n.preview, n.notebook, ...tags].join(" ").toLowerCase();
+    return words.every(w => w.tag !== undefined ? tags.some(t => t.startsWith(w.tag)) : hay.includes(w.word));
+  };
+}
+
 async function viewNotes(params) {
   const id = params.get("id");
   if (reuseNotesView("notes", id)) return;
@@ -2243,17 +2257,21 @@ async function drawNoteList(side, currentId) {
   r = { ...r, notes: [...Object.values(pend).filter(e => !onServer.has(e.id)).map(summary),
                       ...r.notes.map(n => (pend[n.id] ? { ...n, ...summary(pend[n.id]) } : n))].sort((a, b) => b.modified - a.modified) };
   notesCache = r.notes;
-  const filter = h("input", { type: "search", placeholder: "Filter notes…", "aria-label": "Filter notes" });
+  const filter = h("input", { type: "search", placeholder: "Filter notes… (#tag for a tag)", "aria-label": "Filter notes",
+    title: "Words match the title, first line, notebook and tags. #sop or tag:sop shows only notes with a tag starting with sop. Several words: all must match." });
   const list = h("ul", { class: "note-list" });
+  const byTag = t => { filter.value = "#" + t; draw(); filter.focus(); };
   const draw = () => {
-    const f = filter.value.toLowerCase();
-    list.replaceChildren(...r.notes.filter(n => (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f)).map(n =>
+    const match = noteFilter(filter.value);
+    list.replaceChildren(...r.notes.filter(match).map(n =>
       h("li", { class: "note-item" + (n.id === currentId ? " selected" : ""), tabindex: 0, "data-id": n.id,
         onpointerdown: () => prefetch(`${HUB}/notes/${encodeURIComponent(n.id)}`),
         onclick: () => go("notes", { id: n.id }), onkeydown: e => { if (e.key === "Enter") go("notes", { id: n.id }); } },
         h("div", { class: "card-title" }, veil(n.title || "(untitled)", hubNoteDocId(n.id), true), pend[n.id] ? " " : null, pendingBadge(pend[n.id])),
         h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)),
-          n.notebook ? h("span", null, n.notebook) : null),
+          n.notebook ? h("span", null, n.notebook) : null,
+          ...(n.tags || []).map(t => h("button", { type: "button", class: "tag-chip", title: `Only notes tagged ${t}`,
+            onclick: e => { e.stopPropagation(); byTag(t); } }, "#" + t))),
         n.preview ? veil(h("div", { class: "muted small" }, n.preview), hubNoteDocId(n.id)) : null)));
     if (!r.notes.length) list.replaceChildren(h("li", { class: "muted small", style: "padding:10px" }, "No notes yet."));
   };
@@ -2490,6 +2508,44 @@ async function openEditor(main, id) {
     body.setRangeText(prefix, start, start, "end");
     body.focus(); changed();
   };
+  // change every line the selection touches: fn(line, index) gives the new line; the lines stay selected
+  const lineRange = () => {  // [start, end) of the whole lines the selection touches
+    const v = body.value, s0 = body.selectionStart, s1 = body.selectionEnd;
+    let end = v.indexOf("\n", s1 > s0 && v[s1 - 1] === "\n" ? s1 - 1 : s1); if (end < 0) end = v.length;
+    return [v.lastIndexOf("\n", s0 - 1) + 1, end];
+  };
+  const eachLine = fn => {
+    const v = body.value, s0 = body.selectionStart, s1 = body.selectionEnd, [start, end] = lineRange();
+    const out = v.slice(start, end).split("\n").map(fn).join("\n");
+    body.setRangeText(out, start, end, "select");
+    if (s0 === s1) body.setSelectionRange(start + out.length, start + out.length);
+    body.focus(); changed();
+  };
+  const LIST = /^(\s*)(?:[-*+] \[[ xX]\] |[-*+] |\d+\. |> )?/;
+  // a list or quote marker on each line; pressing it again where every line has it takes it off
+  const markLines = kind => {
+    const [start, end] = lineRange();
+    const has = { bullet: /^\s*[-*+] (?!\[[ xX]\] )/, numbered: /^\s*\d+\. /, todo: /^\s*[-*+] \[[ xX]\] /, quote: /^\s*> / }[kind];
+    const lines = body.value.slice(start, end).split("\n");
+    const off = lines.every(l => !l.trim() || has.test(l));
+    let n = 0;
+    eachLine(l => {
+      if (!l.trim() && lines.length > 1) return l;
+      const [, indent] = l.match(LIST); const text = l.replace(LIST, "");
+      if (off) return indent + text;
+      return indent + { bullet: "- ", numbered: `${++n}. `, todo: "- [ ] ", quote: "> " }[kind] + text;
+    });
+  };
+  const headingLines = level => eachLine(l => (level ? "#".repeat(level) + " " : "") + l.replace(/^#{1,6}\s+/, ""));
+  const indentLines = out => eachLine(l => out ? l.replace(/^( {1,2}|\t)/, "") : (l.trim() ? "  " + l : l));
+  const block = (text, own = false) => {  // on lines of its own
+    const v = body.value, s0 = body.selectionStart, s1 = body.selectionEnd;
+    const before = s0 && v[s0 - 1] !== "\n" ? "\n\n" : (s0 > 1 && v[s0 - 2] !== "\n" ? "\n" : "");
+    body.setRangeText(before + text + (v[s1] === "\n" || own ? "\n" : "\n\n"), s0, s1, "end");
+    body.focus(); changed();
+  };
+  const codeBlock = () => { const sel = body.value.slice(body.selectionStart, body.selectionEnd); block("```\n" + (sel || "code") + "\n```"); };
+  const stamp = () => new Date().toLocaleString([], { weekday: "short", month: "numeric", day: "numeric", year: "2-digit", hour: "numeric", minute: "2-digit" });
   async function uploadFile(file) {
     if (local) await save();  // the server needs the note before its files
     if (local) {
@@ -2527,6 +2583,16 @@ async function openEditor(main, id) {
   });
   body.addEventListener("keydown", e => {
     if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); clearTimeout(timer); save(); }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && ["b", "i", "k"].includes(e.key.toLowerCase())) {
+      e.preventDefault();
+      ({ b: () => insert("**", "**", "bold"), i: () => insert("_", "_", "italic"), k: () => insert("[", "](https://)", "text") })[e.key.toLowerCase()]();
+    }
+    // Tab indents list lines (or any selected lines), Shift+Tab takes the indent off; elsewhere Tab moves on as usual
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey) {
+      const v = body.value, start = v.lastIndexOf("\n", body.selectionStart - 1) + 1;
+      const many = v.slice(body.selectionStart, body.selectionEnd).includes("\n");
+      if (many || /^\s*([-*+] |\d+\. )/.test(v.slice(start))) { e.preventDefault(); indentLines(e.shiftKey); }
+    }
     if (e.key === "Enter") {
       // continue lists and checklists on Enter
       const s0 = body.selectionStart;
@@ -2577,13 +2643,33 @@ async function openEditor(main, id) {
   const tool = (label, title, md, visual) => h("button", { class: "btn small tool", type: "button", title, onmousedown: e => e.preventDefault(),
     onclick: () => { if (mode !== "visual" || !vis) return md(); visual(); vis.focus(); } }, label);
   const askLink = () => { const href = prompt("Link address", "https://"); return href && /^(https?:|mailto:|files\/)/.test(href) ? href : null; };
+  const textStyle = h("select", { class: "tool-select", title: "Text style", "aria-label": "Text style", onmousedown: e => e.stopPropagation(),
+    onchange: () => {
+      const level = +textStyle.value; textStyle.value = "";
+      if (mode !== "visual" || !vis) return headingLines(level);
+      level ? vis.run("heading", level) : vis.run("paragraph"); vis.focus();
+    } }, [["", "Style"], ["0", "Normal text"], ["1", "Title (H1)"], ["2", "Heading (H2)"], ["3", "Subheading (H3)"], ["4", "Small heading (H4)"]].map(([v, l]) => h("option", { value: v, hidden: !v }, l)));
+  const sep = () => h("span", { class: "tool-sep", "aria-hidden": "true" });
   const toolbar = h("div", { class: "ed-toolbar" },
-    tool("H", "Heading", () => lineStart("## "), () => vis.run("heading", 2)),
-    tool("B", "Bold", () => insert("**", "**", "bold"), () => vis.run("bold")),
-    tool("I", "Italic", () => insert("_", "_", "italic"), () => vis.run("italic")),
-    tool("☐", "To-do", () => lineStart("- [ ] "), () => vis.run("todo")),
-    tool("•", "Bullet", () => lineStart("- "), () => vis.run("bullet")),
-    tool("🔗", "Link", () => insert("[", "](https://)", "text"), () => { const href = askLink(); if (href) vis.run("link", { href }); }),
+    textStyle,
+    tool("B", "Bold (Ctrl+B)", () => insert("**", "**", "bold"), () => vis.run("bold")),
+    tool("I", "Italic (Ctrl+I)", () => insert("_", "_", "italic"), () => vis.run("italic")),
+    tool(h("s", null, "S"), "Strikethrough", () => insert("~~", "~~", "text"), () => vis.run("strike")),
+    tool("</>", "Code (inline)", () => insert("`", "`", "code"), () => vis.run("code")),
+    sep(),
+    tool("•", "Bulleted list", () => markLines("bullet"), () => vis.run("bullet")),
+    tool("1.", "Numbered list", () => markLines("numbered"), () => vis.run("ordered")),
+    tool("☐", "To-do", () => markLines("todo"), () => vis.run("todo")),
+    tool("⇤", "Outdent (Shift+Tab)", () => indentLines(true), () => vis.run("outdent")),
+    tool("⇥", "Indent (Tab)", () => indentLines(false), () => vis.run("indent")),
+    sep(),
+    tool("❝", "Quote", () => markLines("quote"), () => vis.run("quote")),
+    tool("{ }", "Code block", codeBlock, () => vis.run("codeblock")),
+    tool("⊞", "Table", () => block("| Column | Column |\n| --- | --- |\n|  |  |"), () => vis.run("table")),
+    tool("―", "Divider", () => block("---", true), () => vis.run("divider")),
+    tool("📅", "Insert the date and time", () => insert(stamp()), () => vis.insertText(stamp())),
+    sep(),
+    tool("🔗", "Link (Ctrl+K)", () => insert("[", "](https://)", "text"), () => { const href = askLink(); if (href) vis.run("link", { href }); }),
     tool("🖼", "Image or file", () => fileInput.click(), () => fileInput.click()),
     h("span", { class: "ed-status", role: "status" }, status), modeBtns);  // here it's in view however long the note is
   panes.append(body, preview, visualHost);

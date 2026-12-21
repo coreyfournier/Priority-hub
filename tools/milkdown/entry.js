@@ -2,7 +2,8 @@
 // Markdown stays the stored format: the editor loads Markdown and hands back Markdown.
 import { Editor, rootCtx, defaultValueCtx, editorViewCtx, schemaCtx } from "@milkdown/kit/core";
 import { commonmark, toggleStrongCommand, toggleEmphasisCommand, wrapInHeadingCommand, wrapInBulletListCommand,
-  wrapInOrderedListCommand, toggleLinkCommand, insertImageCommand, toggleInlineCodeCommand, turnIntoTextCommand } from "@milkdown/kit/preset/commonmark";
+  wrapInOrderedListCommand, toggleLinkCommand, insertImageCommand, toggleInlineCodeCommand, turnIntoTextCommand,
+  wrapInBlockquoteCommand, createCodeBlockCommand, insertHrCommand, sinkListItemCommand, liftListItemCommand } from "@milkdown/kit/preset/commonmark";
 import { gfm, toggleTaskListCommand, toggleStrikethroughCommand, insertTableCommand } from "@milkdown/kit/preset/gfm";
 import { history } from "@milkdown/kit/plugin/history";
 import { clipboard } from "@milkdown/kit/plugin/clipboard";
@@ -18,7 +19,8 @@ const COMMANDS = {
   bold: toggleStrongCommand, italic: toggleEmphasisCommand, code: toggleInlineCodeCommand, strike: toggleStrikethroughCommand,
   heading: wrapInHeadingCommand, paragraph: turnIntoTextCommand, bullet: wrapInBulletListCommand,
   ordered: wrapInOrderedListCommand, todo: toggleTaskListCommand, link: toggleLinkCommand, image: insertImageCommand,
-  table: insertTableCommand,
+  table: insertTableCommand, quote: wrapInBlockquoteCommand, codeblock: createCodeBlockCommand, divider: insertHrCommand,
+  indent: sinkListItemCommand, outdent: liftListItemCommand,
 };
 
 /** create({ root, value, onChange(markdown), onUpload(file) -> Promise<{ href, name, image }> }) */
@@ -70,6 +72,7 @@ export async function create({ root, value = "", onChange = () => {}, onUpload =
     set: markdown => { quiet = true; try { editor.action(replaceAll(markdown)); } finally { quiet = false; } },
     run: (name, payload) => editor.action(callCommand(COMMANDS[name].key, payload)),
     focus: () => editor.action(ctx => ctx.get(editorViewCtx).focus()),
+    insertText: text => editor.action(ctx => { const view = ctx.get(editorViewCtx); view.dispatch(view.state.tr.insertText(text)); }),
     insertFiles: async files => {  // the toolbar's file button
       if (!onUpload) return;
       for (const file of Array.from(files)) {

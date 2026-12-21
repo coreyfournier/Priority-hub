@@ -142,6 +142,8 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1
 .chip .count { color: var(--muted); font-size: 11px; }
 .chip.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .chip-x { border: 0; background: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 0 0 2px; }
+.tag-chip { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; }
+.tag-chip:hover { text-decoration: underline; }
 .more { display: flex; justify-content: center; margin: 16px 0; }
 .empty, .error { color: var(--muted); padding: 40px 10px; text-align: center; }
 .error { color: var(--warn); }
@@ -297,6 +299,8 @@ kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-
 .ed-toolbar { display: flex; gap: 4px; align-items: center; margin-bottom: 6px; flex-wrap: wrap;
   position: sticky; top: 0; z-index: 4; background: var(--bg); padding: 6px 0; }  /* in view however long the note is */
 .ed-toolbar .tool { min-width: 34px; }
+.ed-toolbar .tool-select { width: 9em; flex: none; padding: 3px 6px; font-size: 13px; }
+.tool-sep { width: 1px; align-self: stretch; margin: 4px 3px; background: var(--line); }
 .ed-status { flex: 1 1 150px; min-width: 0; text-align: right; padding: 0 8px; overflow-wrap: anywhere; }
 .grow { flex: 1; }
 .ed-panes { display: grid; gap: 12px; flex: 1 0 auto; min-height: 420px; }
