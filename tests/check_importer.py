@@ -97,29 +97,7 @@ assert r4["edited_since_import"] == ["Release plan"] and "My own edit" in note.r
 
 # Note Station is only read
 assert not list(ns.rglob("*.md")) and json.loads((ns / plan / "version" / "text" / encode_name("content")).read_text()) == "<div>Rewritten</div>"
-# the hub shows the dry run read-only: report, notes, a note and its image (and nothing when there's no preview)
-from starlette.testclient import TestClient
-from notesearch.hub.app import Publisher, build_app
 from notesearch.hub.store import HubDB
-from notesearch import web
-hub_data = root / "hub-data"
-(hub_data / "import-preview").mkdir(parents=True)
-db = HubDB(hub_data / "hub.db")
-pub = Publisher(db, None, root / "pub")
-pub.notes = NoteStore(hub_data / "notes", ZoneInfo("UTC"), on_change=pub.notes_changed)
-c = TestClient(build_app(db, pub.notes, pub, "a" * 40, "i" * 40)); A = {"Authorization": "Bearer " + "a" * 40}
-assert c.get("/notes-preview", headers=A).json() == {"notes": [], "report": None}
-importer.main(["--from", str(ns), "--to", str(hub_data / "import-preview")])
-pv = c.get("/notes-preview", headers=A).json()
-assert pv["report"]["notes"] == 2 and len(pv["notes"]) == 2, pv
-nid = next(n["id"] for n in pv["notes"] if n["title"] == "Release plan")
-got = c.get(f"/notes-preview/{nid}", headers=A).json()
-assert "Rewritten" in got["body"] and got["files"] == ["budget.xlsx", "diagram.png"], got
-assert c.get(f"/notes-preview/{nid}/files/diagram.png", headers=A).content == PNG
-assert c.put(f"/notes-preview/{nid}", headers=A, json={"body": "x"}).status_code == 405, "read only"
-allowed = lambda m, path: any(mm == m and rx.fullmatch(path) for mm, rx in web.HUB_ALLOWED)
-assert allowed("GET", "notes-preview") and allowed("GET", f"notes-preview/{nid}") and allowed("GET", f"notes-preview/{nid}/files/diagram.png")
-assert not allowed("PUT", f"notes-preview/{nid}") and not allowed("DELETE", f"notes-preview/{nid}")
 
 # daily notes get their day, so the Day page uses them: one per day, and a day with a note of its own keeps it
 from notesearch.hub.day import Day

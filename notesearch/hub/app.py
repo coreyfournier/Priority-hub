@@ -805,30 +805,6 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         logged(request, "note.attach", request.path_params["note_id"], name)
         return JSONResponse({"name": name}, 201)
 
-    # the Note Station import's dry run (data/hub/import-preview), read only
-    def preview_store(request):
-        folder = S(request).notes.root.parent / "import-preview"
-        if not (folder / "import-report.json").exists():
-            raise NoteError("no import preview yet: run the importer's dry run first", 404)
-        return NoteStore(folder, S(request).notes.tz)
-
-    async def preview_list(request):
-        try:
-            store = preview_store(request)
-        except NoteError:
-            return JSONResponse({"notes": [], "report": None})
-        report = json.loads((store.root / "import-report.json").read_text(encoding="utf-8"))
-        return JSONResponse({"notes": await run_in_threadpool(store.list), "report": report})
-
-    async def preview_get(request):
-        return JSONResponse(await run_in_threadpool(preview_store(request).get, request.path_params["note_id"]))
-
-    async def preview_file(request):
-        path = preview_store(request).file_path(request.path_params["note_id"], request.path_params["name"])
-        return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
-                                           "Content-Security-Policy": "default-src 'none'; img-src 'self'",
-                                           "X-Content-Type-Options": "nosniff"})
-
     async def notes_file(request):
         path = S(request).notes.file_path(request.path_params["note_id"], request.path_params["name"])
         return FileResponse(path, headers={"Cache-Control": "private, max-age=86400",
@@ -1519,9 +1495,6 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/documents/{doc_id}", doc_call(docs_delete), methods=["DELETE"]),
         Route("/documents/{doc_id}/restore", doc_call(docs_restore), methods=["POST"]),
         Route("/documents/{doc_id}/download/{fmt}", doc_call(docs_download), methods=["GET"]),
-        Route("/notes-preview", notes_call(preview_list), methods=["GET"]),
-        Route("/notes-preview/{note_id}", notes_call(preview_get), methods=["GET"]),
-        Route("/notes-preview/{note_id}/files/{name}", notes_call(preview_file), methods=["GET"]),
         Route("/notes", notes_call(notes_list), methods=["GET"]),
         Route("/notes", notes_call(notes_create), methods=["POST"]),
         Route("/notes/{note_id}", notes_call(notes_get), methods=["GET"]),

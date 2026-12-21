@@ -2011,7 +2011,7 @@ function renderMarkdownLines(md, noteId, onToggle) {
 
 let notesCache = null;
 
-// The Notes view (or Import preview) still on screen, so moving between notes keeps its list: { kind, root, side, show(id) }
+// The Notes view still on screen, so moving between notes keeps its list: { kind, root, side, show(id) }
 let notesView = null;
 
 // ---- notes on this device: drafts and offline notes
@@ -2193,7 +2193,6 @@ function reuseNotesView(kind, id) {
 }
 
 async function viewNotes(params) {
-  if (params.get("preview")) return viewImportPreview(params);
   const id = params.get("id");
   if (reuseNotesView("notes", id)) return;
   const { root, side, main } = notesLayout(id);
@@ -2272,81 +2271,9 @@ async function drawNoteList(side, currentId) {
         const d = new Date();
         newNote({ title: `Daily ${d.getMonth() + 1}/${d.getDate()}/${String(d.getFullYear()).slice(2)}`, notebook: "Daily Notes", body: DAILY_BODY });
       } }, "New daily note")),
-    h("a", { class: "small", href: "#/notes?preview=1", title: "The Note Station import's dry run, read only" }, "Import preview from Note Station ›"),
     filter, list);
 }
 
-// The Note Station import's dry run, read only: the report, the notes worth checking, and each note as it would look
-async function viewImportPreview(params) {
-  const id = params.get("id");
-  if (reuseNotesView("preview", id)) return;
-  const { root, side, main } = notesLayout(id);
-  mount(root);
-  if (!listCache[`${HUB}/notes-preview`]) loading(side);
-  const noteReq = id ? fetchNote(`${HUB}/notes-preview/${encodeURIComponent(id)}`) : null;  // at the same time as the list
-  noteReq?.catch(() => {});
-  let r;
-  try { r = await cachedList(`${HUB}/notes-preview`); } catch (err) { return failed(side, err); }
-  const back = h("a", { class: "small", href: "#/notes" }, "‹ Back to your notes");
-  if (!r.report) {
-    side.replaceChildren(back, h("p", { class: "muted" }, "No import preview yet. It's made by the importer's dry run (see the README's Where it's going)."));
-    main.replaceChildren();
-    return;
-  }
-  const rep = r.report;
-  const check = new Set((rep.spot_check || []).map(n => n.id));
-  const filter = h("input", { type: "search", placeholder: "Filter imported notes…" });
-  const onlyCheck = h("input", { type: "checkbox" });
-  const list = h("ul", { class: "note-list" });
-  const draw = () => {
-    const f = filter.value.toLowerCase();
-    const shown = r.notes.filter(n => (!onlyCheck.checked || check.has(n.id)) && (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f));
-    list.replaceChildren(...shown.map(n => h("li", { class: "note-item" + (n.id === id ? " selected" : ""), tabindex: 0, "data-id": n.id,
-      onpointerdown: () => prefetch(`${HUB}/notes-preview/${encodeURIComponent(n.id)}`),
-      onclick: () => go("notes", { preview: 1, id: n.id }) },
-      h("div", { class: "card-title" }, n.title || "(untitled)", check.has(n.id) ? h("span", { class: "badge" }, " worth checking") : null),
-      h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)), n.notebook ? h("span", null, n.notebook) : null))));
-  };
-  filter.addEventListener("input", draw); onlyCheck.addEventListener("change", draw);
-  draw();
-  const line = (label, v) => h("div", null, h("b", null, label + ": "), v);
-  side.replaceChildren(back,
-    h("div", { class: "note-banner" }, h("b", null, "Import preview (read only). "), `Made ${fmtDateTime(rep.finished)} from Note Station. Nothing here is searched or changes your notes.`),
-    h("details", { class: "import-report", open: !id },
-      h("summary", null, `${rep.notes} notes · ${rep.new + rep.updated + rep.unchanged} imported`),
-      line("Imported", `${rep.new} new, ${rep.updated} updated, ${rep.unchanged} unchanged`),
-      line("Attachments", `${rep.attachments} copied` + (rep.missing_attachments.length ? `, ${rep.missing_attachments.length} missing` : "")),
-      line("To-dos", `${rep.todos} (added to their notes, or to "To-dos from Note Station")`),
-      line("Skipped", `${rep.encrypted.length} encrypted, ${rep.trashed} in the trash`),
-      rep.encrypted.length ? h("div", { class: "muted small" }, "Encrypted (export these from Note Station yourself): " + rep.encrypted.join(", ")) : null,
-      rep.missing_attachments.length ? h("div", { class: "muted small" }, "Missing attachments: " + rep.missing_attachments.slice(0, 20).join("; ")) : null,
-      rep.edited_since_import.length ? h("div", { class: "muted small" }, "Edited here since the import (left alone): " + rep.edited_since_import.join(", ")) : null,
-      h("div", { class: "muted small" }, "Notes with " + Object.entries(rep.features || {}).map(([k, v]) => `${k} ${v}`).join(", "))),
-    h("label", { class: "inline small" }, onlyCheck, " Only the notes worth checking (tables, images, checklists)"),
-    filter, list);
-  const show = async (noteId, req) => {
-    if (!noteId) return main.replaceChildren(h("div", { class: "empty" }, "Choose a note to see how it would look after the move. Compare it with Note Station."));
-    loading(main);
-    let n;
-    try { n = await (req || fetchNote(`${HUB}/notes-preview/${encodeURIComponent(noteId)}`)); } catch (err) { return failed(main, err); }
-    drawPreviewNote(main, noteId, n);
-  };
-  notesView = { kind: "preview", root, side, show, fresh: () => !!listCache[`${HUB}/notes-preview`] && Date.now() - listCache[`${HUB}/notes-preview`].at < 60000 };
-  return show(id, noteReq);
-}
-
-function drawPreviewNote(main, id, n) {
-  if (route().params.get("id") === id) crumb(n.title || "(untitled)");
-  const asText = h("pre", { class: "md-code", hidden: true }, n.body);
-  const rendered = h("div", { class: "note-body md-preview" }, ...renderMarkdown(n.body, null, null, `${API}${HUB}/notes-preview/${encodeURIComponent(id)}/`));
-  main.replaceChildren(
-    h("div", { class: "ed-head" }, h("h2", { class: "page-h" }, n.title || "(untitled)"),
-      h("div", { class: "muted small" }, [n.notebook, (n.tags || []).join(", "), `created ${fmtDateTime(n.created)}`, `changed ${fmtDateTime(n.modified)}`].filter(Boolean).join(" · "))),
-    h("div", { class: "row" }, h("button", { class: "btn small", type: "button", onclick: e => {
-      const show = asText.hidden; asText.hidden = !show; rendered.hidden = show; e.target.textContent = show ? "Show formatted" : "Show the Markdown";
-    } }, "Show the Markdown")),
-    rendered, asText);
-}
 
 async function newNote(data) {
   const now = Date.now() / 1000, id = newNoteId();
