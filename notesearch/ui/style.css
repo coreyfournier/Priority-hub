@@ -144,9 +144,14 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1
 .chip-x { border: 0; background: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 0 0 2px; }
 .tag-chip { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; }
 .tag-chip:hover { text-decoration: underline; }
-.note-filters { display: flex; gap: 6px; }
-.note-filters input { flex: 1; min-width: 0; }
-.note-filters select { width: auto; flex: none; }
+/* the Notes filter and type menu share one row at any width: the type menu keeps a fixed width on the right, and
+   the filter box, while typing in it, widens over the menu (no reflow, nothing off the side of a phone) */
+.note-filters { position: relative; display: flex; justify-content: flex-end; min-height: 38px; }
+.note-filters select { flex: none; width: 104px; max-width: 104px; padding: 7px 6px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--panel); color: inherit; text-overflow: ellipsis; }
+.notes-side .note-filters input[type=search] { position: absolute; inset: 0 110px 0 0; width: auto; min-width: 0;
+  box-sizing: border-box; z-index: 1; transition: right .15s ease; }
+.notes-side .note-filters input[type=search]:focus { right: 0; }
 .more { display: flex; justify-content: center; margin: 16px 0; }
 .empty, .error { color: var(--muted); padding: 40px 10px; text-align: center; }
 .error { color: var(--warn); }

@@ -2257,7 +2257,7 @@ async function drawNoteList(side, currentId) {
   r = { ...r, notes: [...Object.values(pend).filter(e => !onServer.has(e.id)).map(summary),
                       ...r.notes.map(n => (pend[n.id] ? { ...n, ...summary(pend[n.id]) } : n))].sort((a, b) => b.modified - a.modified) };
   notesCache = r.notes;
-  const filter = h("input", { type: "search", placeholder: "Filter notes… (#tag for a tag)", "aria-label": "Filter notes",
+  const filter = h("input", { type: "search", placeholder: "Filter… #tag", "aria-label": "Filter notes",
     title: "Words match the title, first line, notebook and tags. #sop or tag:sop shows only notes with a tag starting with sop. Several words: all must match." });
   const list = h("ul", { class: "note-list" });
   const byTag = t => { filter.value = "#" + t; draw(); filter.focus(); };
