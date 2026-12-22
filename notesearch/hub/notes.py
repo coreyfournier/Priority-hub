@@ -17,6 +17,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from ..textproc import is_one_on_one_text, one_on_one_name
+
 MAX_HISTORY = 50
 MAX_NOTE_CHARS = 2_000_000
 MAX_FILE_BYTES = 25_000_000
@@ -32,6 +34,23 @@ _FILE = re.compile(r"[\w][\w.\- ]{0,120}")
 
 _LIST_CACHE: dict[str, dict[str, tuple]] = {}  # folder -> note id -> ((mtime_ns, size), summary)
 
+
+
+OPEN_TODO = re.compile(r"^\s*[-*+] \[ \]", re.M)
+
+
+def note_types(n: dict) -> list[str]:
+    """What the Notes list can filter by, worked out like search's kinds: daily (a daily note), one_on_one (a 1:1 by
+    its title, notebook or a heading), todo (has an unticked checkbox); note when none of these."""
+    out = []
+    if n.get("day") or (n.get("notebook") or "").strip().lower() == "daily notes":
+        out.append("daily")
+    heads = (l.lstrip("#").strip() for l in n.get("body", "").splitlines() if l.startswith("#"))
+    if is_one_on_one_text(n.get("title", "")) or is_one_on_one_text(n.get("notebook", "")) or any(one_on_one_name(h) for h in heads):
+        out.append("one_on_one")
+    if OPEN_TODO.search(n.get("body", "")):
+        out.append("todo")
+    return out or ["note"]
 
 class NoteError(Exception):
     def __init__(self, message: str, status: int = 400):
@@ -105,7 +124,7 @@ class NoteStore:
                     continue
                 first = next((l.strip("# ").strip() for l in n["body"].splitlines() if l.strip()), "")
                 hit = (sig, {k: n[k] for k in ("id", "title", "notebook", "tags", "created", "modified", "day")}
-                       | {"preview": first[:160], "chars": len(n["body"])})
+                       | {"preview": first[:160], "chars": len(n["body"]), "types": note_types(n)})
                 cache[path.stem] = hit
             out.append(hit[1])
         for gone in set(cache) - seen:

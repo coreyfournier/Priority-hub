@@ -144,6 +144,9 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1
 .chip-x { border: 0; background: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 0 0 2px; }
 .tag-chip { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; }
 .tag-chip:hover { text-decoration: underline; }
+.note-filters { display: flex; gap: 6px; }
+.note-filters input { flex: 1; min-width: 0; }
+.note-filters select { width: auto; flex: none; }
 .more { display: flex; justify-content: center; margin: 16px 0; }
 .empty, .error { color: var(--muted); padding: 40px 10px; text-align: center; }
 .error { color: var(--warn); }

@@ -2261,9 +2261,14 @@ async function drawNoteList(side, currentId) {
     title: "Words match the title, first line, notebook and tags. #sop or tag:sop shows only notes with a tag starting with sop. Several words: all must match." });
   const list = h("ul", { class: "note-list" });
   const byTag = t => { filter.value = "#" + t; draw(); filter.focus(); };
+  const typeSel = h("select", { class: "note-type", "aria-label": "Note type", title: "Only notes of this type",
+    onchange: () => { localStorage.setItem("noteType", typeSel.value); draw(); } },
+    [["", "All notes"], ["daily", "Daily notes"], ["one_on_one", "1:1s"], ["todo", "With open to-dos"], ["note", "Other notes"]]
+      .map(([v, l]) => h("option", { value: v }, l)));
+  typeSel.value = localStorage.getItem("noteType") || "";
   const draw = () => {
-    const match = noteFilter(filter.value);
-    list.replaceChildren(...r.notes.filter(match).map(n =>
+    const match = noteFilter(filter.value), type = typeSel.value;
+    list.replaceChildren(...r.notes.filter(n => match(n) && (!type || (n.types || ["note"]).includes(type))).map(n =>
       h("li", { class: "note-item" + (n.id === currentId ? " selected" : ""), tabindex: 0, "data-id": n.id,
         onpointerdown: () => prefetch(`${HUB}/notes/${encodeURIComponent(n.id)}`),
         onclick: () => go("notes", { id: n.id }), onkeydown: e => { if (e.key === "Enter") go("notes", { id: n.id }); } },
@@ -2274,6 +2279,7 @@ async function drawNoteList(side, currentId) {
             onclick: e => { e.stopPropagation(); byTag(t); } }, "#" + t))),
         n.preview ? veil(h("div", { class: "muted small" }, n.preview), hubNoteDocId(n.id)) : null)));
     if (!r.notes.length) list.replaceChildren(h("li", { class: "muted small", style: "padding:10px" }, "No notes yet."));
+    else if (!list.children.length) list.replaceChildren(h("li", { class: "muted small", style: "padding:10px" }, "No note matches."));
   };
   filter.addEventListener("input", draw);
   draw();
@@ -2289,7 +2295,7 @@ async function drawNoteList(side, currentId) {
         const d = new Date();
         newNote({ title: `Daily ${d.getMonth() + 1}/${d.getDate()}/${String(d.getFullYear()).slice(2)}`, notebook: "Daily Notes", body: DAILY_BODY });
       } }, "New daily note")),
-    filter, list);
+    h("div", { class: "note-filters" }, filter, typeSel), list);
 }
 
 
@@ -3937,10 +3943,13 @@ function reviewAskSection(reviewId, res) {
 
 // Ask boxes: Enter asks, Shift+Enter starts a new line (Ctrl+Enter still asks). Not while an input method is composing
 // a word, and a held-down Enter asks once.
-const ASK_HINT = "Enter to ask · Shift+Enter for a new line";
+// on a phone or tablet (touch, no mouse) Enter starts a new line and the Ask button sends: no Shift key to reach for
+const TOUCH_ONLY = matchMedia("(pointer: coarse) and (hover: none)");
+const ASK_HINT = TOUCH_ONLY.matches ? "Enter for a new line · tap Ask to send" : "Enter to ask · Shift+Enter for a new line";
 function askKeys(ta, form) {
+  if (TOUCH_ONLY.matches) ta.setAttribute("enterkeyhint", "enter");
   ta.addEventListener("keydown", e => {
-    if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    if (TOUCH_ONLY.matches || e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     if (!e.repeat) form.requestSubmit();
   });
