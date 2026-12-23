@@ -565,6 +565,11 @@ MCP tools:
   checklist items (checkbox before or after the text) and open Note Station to-dos. Items ticked in a later note are
   hidden, and items copied forward are listed once.
 - `list_people`, `list_notebooks`, `recent_notes`, `get_image`.
+- `list_agents`, `get_agent` (the push agents' instructions and prompts), `collector_download` (a signed link to the
+  collector zip, valid 10 minutes, with the zip's and every file's sha256 and the install steps, so Claude installs or
+  updates it with one download that never passes through the conversation; never the token). The link is
+  `/download/collector.zip`, open without sign-in but checked: an HMAC over the hub address, time zone and expiry,
+  keyed from `ADMIN_TOKEN`. The zip's entries carry a fixed date, so the same files make the same zip.
 - Writing, for notes in the Notes tab only (Note Station notes are read only), through the hub's notes API. Off
   until the person turns on "Let Claude write notes" (`mcp_write_notes`); the MCP server marks each call
   `X-Written-By: claude`, and the hub checks the setting, allows the person's "changes an hour" setting (60 by default), refuses deletes and records

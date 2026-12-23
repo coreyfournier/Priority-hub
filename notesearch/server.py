@@ -52,7 +52,10 @@ server = MCPServer(
         "or week; day_summary is a whole day (meetings, chats, emails, PRs, what got done). pr_reviews lists PRs "
         "waiting on the user's review, their own open PRs, or AI reviews run in Priority Hub (get_review reads one); record_review saves a review Claude did "
         "outside Priority Hub (its verdict, findings and notes) when the user asks, and posts nothing to the PR. "
-        "list_documents/read_document are documents Ask wrote; ask_history/read_ask are earlier Ask answers."
+        "list_documents/read_document are documents Ask wrote; ask_history/read_ask are earlier Ask answers. "
+        "Push agents and the collector: list_agents and get_agent give the agents' instructions and prompts; "
+        "collector_download gives a signed link to install or update the collector on the user's work PC, "
+        "with the steps."
         # each module adds a sentence about its tools
         + "".join(" " + m.mcp_instructions for m in modules_mod.enabled() if m.mcp_instructions)
     ),
@@ -1038,6 +1041,95 @@ def read_ask(ask_id: str, ctx: Context = None) -> str:
     return "\n".join(out).strip() or "That conversation is empty."
 
 
+# ---------------------------------------------------------------- push agents and the collector package
+
+def _agents(ctx) -> tuple[list[dict], str, str]:
+    """The push agents (with whether each one's connector exists), the hub address the agents send to, the time zone.
+    From the hub when it answers; else from this server's own copy of the instructions."""
+    from .hub import agents as agent_docs
+    tz = os.environ.get("TZ") or "UTC"
+    tz = tz if re.fullmatch(r"[A-Za-z0-9_+\-/]{1,64}", tz) else "UTC"
+    try:
+        r = _hub("GET", "admin/agents", _user(ctx))
+        found, hub = r.get("agents") or [], (r.get("hub_url") or "").rstrip("/")
+    except ToolError:
+        found, hub = agent_docs.load(), ""
+    if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d{1,5})?", hub):
+        try:
+            host = ctx.request_context.request.url.hostname
+        except (AttributeError, LookupError, ValueError):
+            host = None
+        hub = f"http://{host or 'nas.local'}:8767"
+    for a in found:
+        for k in ("intro", "setup", "running", "checking", "prompt"):
+            a[k] = (a.get(k) or "").replace("{HUB_URL}", hub).replace("{TIME_ZONE}", tz)
+    return found, hub, tz
+
+
+@server.tool()
+def list_agents(ctx: Context = None) -> str:
+    """The push agents (Claude Code sessions on the user's work PC that copy Teams chats, Zoom meetings, Claude
+    artifacts ... into Priority Hub): each one's id, schedule, model, connector and the fingerprint of its prompt; and
+    the collector package's version. Use get_agent for an agent's full instructions and prompt, collector_download to
+    install or update the collector and the agents on this computer."""
+    from . import collector_package
+    found, hub, tz = _agents(ctx)
+    package = collector_package.files(hub, tz)
+    lines = [f"Collector package version {collector_package.version(package)} ({len(package)} files); hub address {hub}."]
+    for a in found:
+        state = {"ready": "its connector exists", "missing": "its connector isn't set up yet (Settings > Push agents)",
+                 "other type": "a connector of another type has its name"}.get(a.get("connector_state"), "")
+        lines.append(f"- {a['id']}: {a['title']}{' — ' + a['subtitle'] if a.get('subtitle') else ''}. Every {a['every']}, "
+                     f"model {a.get('model') or 'sonnet'}, connector {a.get('connector') or 'none'}"
+                     + (f" ({state})" if state else "") + f"; prompt {collector_package.sha256(a['prompt'].encode())[:12]}"
+                     + f"; file {a['file']}.")
+    return "\n".join(lines)
+
+
+@server.tool()
+def get_agent(agent_id: str, ctx: Context = None) -> str:
+    """One push agent's full instructions: what it does, one-time setup, how it runs (schedule and model), how to
+    check it, and its prompt, with the hub address and time zone filled in.
+
+    Args:
+        agent_id: From list_agents, e.g. teams, zoom, artifacts.
+    """
+    found, hub, tz = _agents(ctx)
+    a = next((x for x in found if x["id"] == agent_id.strip().lower()), None)
+    if not a:
+        raise ToolError(f"No agent {agent_id!r}; list_agents shows them: {', '.join(x['id'] for x in found)}.")
+    return (f"# {a['title']}{' — ' + a['subtitle'] if a.get('subtitle') else ''}\n"
+            f"Every {a['every']}, model {a.get('model') or 'sonnet'}, connector {a.get('connector') or 'none'}.\n\n"
+            f"{a['intro']}\n\n## One-time setup\n{a['setup']}\n\n## Running it\n{a['running']}\n\n"
+            f"## Checking it\n{a['checking']}\n\n## The prompt\n```\n{a['prompt']}\n```")
+
+
+@server.tool()
+def collector_download(ctx: Context = None) -> str:
+    """Install or update the collector package on the user's work PC: a signed download link (valid for a few
+    minutes) to the zip, the zip's sha256, every file's sha256 (to see whether the installed copy is up to date) and
+    the steps. The package holds the collector, the push agents' instructions and the Task Scheduler installer, set to
+    this hub; never the ingest token. Run the download yourself (Invoke-WebRequest): don't read the files through
+    this conversation."""
+    from . import collector_package as pkg
+    found, hub, tz = _agents(ctx)
+    secret = os.environ.get("ADMIN_TOKEN", "")
+    if not secret:
+        raise ToolError("Downloads aren't set up on this server (ADMIN_TOKEN).")
+    try:
+        base = str(ctx.request_context.request.base_url).rstrip("/")
+    except (AttributeError, LookupError, ValueError):
+        raise ToolError("A download link needs the server's address; use the Settings page's download instead.")
+    import urllib.parse
+    link = f"{base}/download/collector.zip?{urllib.parse.urlencode(pkg.signed_query(secret, hub, tz))}"
+    package = pkg.files(hub, tz)
+    rows = [f"- {path}  sha256 {pkg.sha256(c)}" for path, c in sorted(package.items())]
+    return (f"Collector package version {pkg.version(package)}, for hub {hub} (time zone {tz}).\n"
+            f"Link (valid {pkg.LINK_MINUTES} minutes): {link}\n"
+            f"Zip sha256: {pkg.sha256(pkg.zip_bytes(hub, tz)).upper()}\n\nFiles:\n" + "\n".join(rows)
+            + "\n\n" + pkg.INSTALL_STEPS)
+
+
 # ---------------------------------------------------------------- HTTP transport
 
 # ---------------------------------------------------------------- the modules' tools
@@ -1117,6 +1209,8 @@ class Auth:
             if path == "/health":
                 snap = reader.current()
                 return await self._respond(send, 200, {"status": "ok", "snapshot": snap.id if snap else None})
+            if path == "/download/collector.zip":  # a signed link: the route checks the signature (web.py)
+                return await self.app(scope, receive, send)
             is_mcp = path == "/mcp" or path.startswith("/mcp/")
             headers = dict(scope["headers"])
             auth = headers.get(b"authorization", b"")

@@ -44,6 +44,17 @@ Needs Python 3.10 or later; nothing else to install. Outlook desktop also needs 
 
 The PC must reach the NAS on port 8767: at home, or over your VPN.
 
+### Letting Claude install or update it
+
+The MCP server offers the same package to Claude: `list_agents` and `get_agent` give each push agent's
+instructions and prompt (hub address and time zone filled in), and `collector_download` gives a signed link to the
+zip (valid 10 minutes), its sha256, every file's sha256 and the install steps. Ask Claude Code on the work PC to
+"install or update the Priority Hub collector": it downloads the zip itself (the files never pass through the
+conversation), checks the hash, unpacks it over the folder and runs `install-tasks.cmd` (first time) or
+`update-prompts.cmd`. The link is signed with a key derived from the server's `ADMIN_TOKEN`, so the read-only server
+checks it without storing anything; an altered or expired link is refused. The ingest token is never part of the package; you put it in
+`%USERPROFILE%\.notesearch\token` yourself.
+
 ## Connectors
 
 | Type | What it brings in | What you need |

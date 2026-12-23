@@ -159,48 +159,21 @@ def _collector_zip(request: Request):
         hub = f"http://{host}:8767"
     tz = os.environ.get("TZ") or "UTC"
     tz = tz if re.fullmatch(r"[A-Za-z0-9_+\-/]{1,64}", tz) else "UTC"
-    tasks = ("@echo off\r\n%s\r\ncd /d %%~dp0\r\npowershell -NoProfile -ExecutionPolicy Bypass -File notesearch\\collect\\install-tasks.ps1 "
-             f"-Hub {hub} -TimeZone {tz}%s %%*\r\npause\r\n")
-    pkg = Path(__file__).parent
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("notesearch-collector/notesearch/__init__.py", '"""NoteSearch (collector only)."""\n')
-        shared = set()
-        for f in sorted((pkg / "collect").glob("*.py")):
-            # writestr with today's date: files in the image are stamped 1970, which zip can't store
-            z.writestr(f"notesearch-collector/notesearch/collect/{f.name}", f.read_bytes())
-            shared |= set(re.findall(r"^\s*from \.\. import ([\w, ]+)", f.read_text(encoding="utf-8"), re.M))
-        for name in sorted({m.strip() for s in shared for m in s.split(",")}):  # notesearch modules the collector uses
-            z.writestr(f"notesearch-collector/notesearch/{name}.py", (pkg / f"{name}.py").read_bytes())
-        for f in sorted((pkg / "collect").glob("*.md")):
-            z.writestr(f"notesearch-collector/{f.name}", f.read_bytes())
-            z.writestr(f"notesearch-collector/notesearch/collect/{f.name}", f.read_bytes())  # where install-tasks.ps1 looks
-        z.writestr("notesearch-collector/notesearch/collect/install-tasks.ps1",
-                   (pkg / "collect" / "install-tasks.ps1").read_bytes())
-        z.writestr("notesearch-collector/install-tasks.cmd", tasks % (
-            "REM Runs the collector and the push agents (Teams, Zoom, artifacts) from Windows Task Scheduler.\r\n"
-            "REM For some agents only: install-tasks.cmd -Agents teams", ""))
-        z.writestr("notesearch-collector/update-prompts.cmd", tasks % (
-            "REM New prompts for the agents already set up on this computer; nothing else changes.", " -PromptsOnly"))
-        z.writestr("notesearch-collector/run-collector.cmd",
-                   "@echo off\r\nREM NoteSearch collector. Put the token from Admin > Sources and connectors in\r\n"
-                   "REM %USERPROFILE%\\.notesearch\\token, then run this file (or schedule it at log on).\r\n"
-                   "cd /d %~dp0\r\n"
-                   "set PY=py\r\nwhere py >nul 2>nul || set PY=python\r\n"  # no py launcher: python on PATH
-                   f"%PY% -m notesearch.collect --hub {hub} --name work-pc --token-file "
-                   "%USERPROFILE%\\.notesearch\\token\r\n")
-        z.writestr("notesearch-collector/README.txt",
-                   "NoteSearch collector\r\n====================\r\n"
-                   "Needs Python 3.10 or later (https://www.python.org/downloads/ or the Microsoft Store). Nothing else\r\n"
-                   "to install, except pywin32 for the Outlook desktop connector:  py -m pip install pywin32\r\n\r\n"
-                   "1. In NoteSearch, Admin > Sources and connectors > Set up a collector on another computer: copy the\r\n"
-                   "   token into %USERPROFILE%\\.notesearch\\token (a text file with only the token).\r\n"
-                   "2. Double-click run-collector.cmd. Leave it running; it checks every minute.\r\n"
-                   "3. Add connectors in Admin with \"runs on\" = work-pc.\r\n"
-                   "To run it and the push agents by themselves (Windows Task Scheduler): double-click install-tasks.cmd.\r\n"
-                   "Already set up, and the agents' instructions changed: double-click update-prompts.cmd.\r\n")
-    return Response(buf.getvalue(), media_type="application/zip",
+    from . import collector_package
+    return Response(collector_package.zip_bytes(hub, tz), media_type="application/zip",
                     headers={"Content-Disposition": "attachment; filename=notesearch-collector.zip"})
+
+
+def _signed_collector_zip(request: Request):
+    """The collector zip through a signed link (from the MCP tool collector_download): no sign-in, the signature is
+    the permission, and it expires."""
+    from . import collector_package
+    got = collector_package.check(os.environ.get("ADMIN_TOKEN", ""), request.query_params)
+    if not got:
+        return JSONResponse({"error": "this download link isn't valid or has expired; ask for a new one"}, 403)
+    return Response(collector_package.zip_bytes(*got), media_type="application/zip",
+                    headers={"Content-Disposition": "attachment; filename=notesearch-collector.zip",
+                             "Cache-Control": "no-store"})
 
 
 def _image(request: Request):
@@ -509,4 +482,5 @@ def routes() -> list:
         api.extend(m.rest_routes(server))
     return [Route("/api/v1", _json(_index)),  # without the trailing slash, which the mount below does not match
             Mount("/api/v1", routes=api), Route("/modules/{module_id}.js", _module_ui),
+            Route("/download/collector.zip", _signed_collector_zip),
             Mount("/", app=UIFiles(directory=UI_DIR, html=True), name="ui")]
