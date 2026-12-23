@@ -3162,8 +3162,11 @@ function connectorForm(editor, hub, existing) {
       ...Object.entries(t.settings).map(([k, def]) => {
         const v = current[k] ?? def;
         let input;
-        if (k === "organization") input = h("select", null, h("option", { value: 0 }, "My first organization"),
-          (hub.orgs || []).map(o => h("option", { value: o.id, selected: o.id === v }, `${o.name}${o.role === "admin" ? "" : " (member)"}`)));
+        if (k === "organization") {  // required: its members will see this connector's code
+          const orgs = hub.orgs || [], pick = v || (orgs.length === 1 ? orgs[0].id : 0);
+          input = h("select", null, h("option", { value: 0, disabled: true, selected: !pick }, "Choose an organization"),
+            orgs.map(o => h("option", { value: o.id, selected: o.id === pick }, `${o.name}${o.role === "admin" ? "" : " (member)"}`)));
+        }
         else if (typeof def === "boolean") input = h("input", { type: "checkbox", checked: v });
         else if (Array.isArray(def)) input = h("input", { value: v.join(", "), size: 40 });
         else if (typeof def === "number") input = h("input", { type: "number", value: v });

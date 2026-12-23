@@ -142,8 +142,11 @@ as2 = {"Authorization": f"Bearer {ADMIN}", "X-User-Id": "2"}
 
 ok(client.get("/me", headers={"Authorization": f"Bearer {ADMIN}", "X-User-Id": "9"}).status_code == 403,
    "an unknown user is refused")
-for h in (as1, as2):
-    r = client.put("/admin/connectors/github", headers=h, json={"type": "github", "secrets": {"token": f"tok{h['X-User-Id']}"}})
+user2_org = db.repo("orgs").create("Fabrikam")["id"]  # a code connector needs an organization its person is in
+db.repo("orgs").set_member(user2_org, 2, "admin")
+for h, org in ((as1, 1), (as2, user2_org)):
+    r = client.put("/admin/connectors/github", headers=h, json={"type": "github", "secrets": {"token": f"tok{h['X-User-Id']}"},
+                                                                "settings": {"organization": org}})
     ok(r.status_code == 200, f"user {h['X-User-Id']} makes a connector named github")
 ok(db.connectors_with_secrets(1)[0]["secrets"]["token"] == "tok1" and db.connectors_with_secrets(2)[0]["secrets"]["token"] == "tok2",
    "same name, separate connectors and secrets")

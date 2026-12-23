@@ -49,7 +49,7 @@ class CodeHub:
                 user, connector = hub.user_of(request), body.get("connector") or ""
                 org = connector_org(hub.db, connector, user)
                 if org is None:
-                    return hub.err("you aren't in an organization, so there is nowhere to keep code", 403)
+                    return hub.err("this connector has no organization: choose the one its code belongs to in Settings, Connectors", 403)
                 sync = store.begin(org, connector, body.get("key") or "", str(body.get("commit") or ""), user)
             except ValueError as e:
                 return hub.err(str(e))

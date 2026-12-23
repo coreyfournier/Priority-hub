@@ -2,8 +2,10 @@
 
 1. The first organization is the owner's, with the owner as its admin. A hub admin makes organizations and people;
    an organization's admins manage its members; a member can't; an organization keeps an admin.
-2. A source-control connector collects for its organization (its "organization" setting, else the person's first
-   organization where they're an admin): its repositories go there, and only that organization's admins change them.
+2. A source-control connector collects for the organization its "organization" setting names, and for nothing when
+   none is set (no default, so code never lands where nobody chose); saving one needs an organization the person is
+   in; connectors from before are pinned once to where they collected. Its repositories go there, and only that
+   organization's admins change them.
 3. The hub publishes access.json (organizations and members); the search server's scopes come from it.
 4. Code search: a person in two organizations sees both organizations' code, each result saying whose; the same
    repository in both is told apart, and reading a file that is in both asks which; someone in neither sees nothing.
@@ -79,11 +81,29 @@ ok([o["id"] for o in client.get("/admin/orgs", headers=H(sam)).json()["orgs"]] =
 
 # ------------------------------------------------------------------ 2. connectors collect for an organization
 
-db.save_connector("gh", {"type": "github"}, 1)
+db.save_connector("gh", {"type": "github"}, 1)  # as from before the organization had to be chosen
 db.save_connector("gh", {"type": "github", "settings": {"organization": contoso}}, sam)
 app_repo = {"key": "github:acme/app", "full_name": "acme/app", "name": "app"}
-client.post("/ingest/v1/repos", headers=INGEST, json={"connector": "gh", "repos": [app_repo]})  # the owner's
-ok(repos.repo("github:acme/app", 1) is not None, "the owner's connector: the first organization")
+r = client.post("/ingest/v1/repos", headers=INGEST, json={"connector": "gh", "repos": [app_repo]})  # the owner's
+ok(r.status_code == 403 and "organization" in r.json()["error"] and repos.repo("github:acme/app", 1) is None,
+   "a connector with no organization collects nothing (no default)", r.text)
+ok(client.get("/ingest/v1/config?collector=nas", headers=INGEST).json()["connectors"][0]["selected_repos"] == [],
+   "and its collector is given no repositories")
+from notesearch.hub.repositories import pin_connector_orgs  # noqa: E402
+
+ok(pin_connector_orgs(db) == 1 and pin_connector_orgs(db) == 0, "connectors from before are pinned once")
+ok(next(c for c in db.connectors(1) if c["name"] == "gh")["settings"]["organization"] == 1,
+   "to the organization they collected for")
+client.post("/ingest/v1/repos", headers=INGEST, json={"connector": "gh", "repos": [app_repo]})
+ok(repos.repo("github:acme/app", 1) is not None, "the owner's connector, once set: its organization")
+put = lambda user, name, body: client.put(f"/admin/connectors/{name}", headers=H(user), json=body)
+r = put(sam, "gh2", {"type": "github"})
+ok(r.status_code == 400 and "organization" in r.json()["error"], "saving a code connector needs an organization", r.text)
+ok(put(sam, "gh2", {"type": "github", "settings": {"organization": 1}}).status_code == 400,
+   "and one the person is in (Sam isn't in the first)")
+ok(put(sam, "gh2", {"type": "github", "settings": {"organization": contoso}}).status_code == 200, "Contoso, his: saved")
+ok(put(sam, "gh2", {"enabled": False}).status_code == 200, "a later change keeps the organization already set")
+ok(put(sam, "zm", {"type": "zoom"}).status_code == 200, "other connectors need none")
 # Sam's connector, through a token of his own (ingest permission)
 from notesearch.hub.tokens import Tokens  # noqa: E402
 

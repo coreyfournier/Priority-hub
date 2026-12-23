@@ -37,7 +37,7 @@ from ..users import OWNER, scoped_id
 from .documents import Documents
 from .documents import for_snapshot as documents_for_snapshot
 from .priority import notes_for_snapshot as action_notes_for_snapshot
-from .repositories import RepositoryList, connector_org, open_repositories
+from .repositories import RepositoryList, check_connector_org, connector_org, open_repositories, pin_connector_orgs
 from .. import access
 from . import snapshots
 from .. import modules as modules_mod
@@ -423,7 +423,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err("there is no repository list", 503)
         org = connector_org(db, connector, U(request))
         if org is None:
-            return err("you aren't in an organization, so there is nowhere to keep repositories", 403)
+            return err("this connector has no organization: choose the one its code belongs to in Settings, Connectors", 403)
         n = await run_in_threadpool(repositories.discovered, org, connector, U(request), repos)
         return JSONResponse({"repos": n})
 
@@ -700,7 +700,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def admin_save_connector(request: Request):
         try:
-            c = db.save_connector(request.path_params["name"], await body_json(request), U(request))
+            body = await body_json(request)
+            check_connector_org(db, request.path_params["name"], body, U(request))
+            c = db.save_connector(request.path_params["name"], body, U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
@@ -1670,6 +1672,8 @@ def main() -> None:
     out = Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))
     db = HubDB(data / "hub.db")
     repositories = open_repositories(db, legacy=data / "code.db")  # code.db's list from before organizations
+    if pinned := pin_connector_orgs(db):
+        log.info("set the organization on %d source-control connectors from before it had to be chosen", pinned)
     events = Events()
     # model calls go to the enricher with LLM_TOKEN, which can do nothing else there
     llm_token = os.environ.get("LLM_TOKEN", "")

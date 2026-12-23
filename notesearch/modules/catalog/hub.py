@@ -45,10 +45,10 @@ class CatalogHub:
 
     def begin(self, user: int, body: dict) -> dict:
         scope = access.hub_scope(self.hub.db, user)
-        org = body.get("org")
+        org = body.get("org")  # always named: a default could put one organization's catalog in another
         if org is None:
-            org = scope.admin_of[0] if scope.admin_of else None
-        if not isinstance(org, int) or not scope.manages(org):
+            raise ValueError("name the organization this catalog belongs to (the uploader's --org)")
+        if not isinstance(org, int) or isinstance(org, bool) or not scope.manages(org):
             raise PermissionError("only an admin of an organization can upload its catalog")
         if str(body.get("schemaVersion")) not in ingest.SCHEMA_VERSIONS:
             raise ValueError(f"catalog schemaVersion {body.get('schemaVersion')!r} is not one this hub reads "

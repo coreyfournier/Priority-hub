@@ -102,7 +102,12 @@ for _ in range(100):
 TOKEN = "i" * 40
 
 e, d = uploader.folders(None, str(enriched), str(deltas))
-got = uploader.upload(HUB, TOKEN, e, d)
+try:  # the organization is always named: no default that could put a catalog in the wrong one
+    uploader.upload(HUB, TOKEN, e, d, None)
+    ok(False, "an upload without an organization is refused")
+except uploader.CollectError as x:
+    ok("--org" in str(x), "an upload without an organization is refused, saying to name it", str(x))
+got = uploader.upload(HUB, TOKEN, e, d, 1)
 ok(got["projects"] == 3 and got["deltas"] == 1 and got["changes"] == 1, "everything sent the first time", got)
 
 node = lambda id_, project="": json.loads(json.dumps(dict(store.conn.execute(
@@ -162,12 +167,12 @@ ok(len(rows) == 1 and rows[0][0] == f"orders-service:{'a' * 40}" and rows[0][1] 
 
 # 8. again: nothing
 v = store.version
-got = uploader.upload(HUB, TOKEN, e, d)
+got = uploader.upload(HUB, TOKEN, e, d, 1)
 ok(got["projects"] == 0 and got["deltas"] == 0 and store.version == v, "uploading again changes nothing", got)
 billing["topics"][0]["environments"] = ["qa", "dev"]  # re-enriched: same commit, new content
 write_all({"orders-service": (orders, "a" * 40, "1"), "billing-service": (billing, None, "1"),
            "legacy-service": (legacy, "c" * 40, "1")})
-got = uploader.upload(HUB, TOKEN, e, d)
+got = uploader.upload(HUB, TOKEN, e, d, 1)
 ok(got["projects"] == 1 and "dev" in summary("topic:sbt-order-events"), "a re-enriched project is sent again", got)
 
 # 9. refused and skipped; a project gone
@@ -183,7 +188,7 @@ except CollectError:
 before = summary("service:orders-service", "orders-service")
 orders["services"][0]["description"] = "Changed under a new schema."
 write_all({"orders-service": (orders, "b" * 40, "2"), "billing-service": (billing, None, "1")})
-got = uploader.upload(HUB, TOKEN, e, d)
+got = uploader.upload(HUB, TOKEN, e, d, 1)
 ok(got["skipped"] == ["orders-service"] and summary("service:orders-service", "orders-service") == before,
    "another schemaVersion is skipped and keeps what it had", got)
 ok(got["removed"] == 1 and not node("service:legacy-service", "legacy-service"), "a project gone from the manifest goes")

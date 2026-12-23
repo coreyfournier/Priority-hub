@@ -1,7 +1,7 @@
 """Catalog upload: the catalog crawler's output (enriched project documents, their manifest, and per-project deltas) to
 the hub, after a successful crawl. The crawler itself is not touched; run this after it, only when it succeeded:
 
-    python crawl_changed.py --config crawl-config.json && python -m notesearch.collect catalog --hub http://nas.local:8767 --token-file %USERPROFILE%\\.notesearch\\token --config crawl-config.json
+    python crawl_changed.py --config crawl-config.json && python -m notesearch.collect catalog --hub http://nas.local:8767 --token-file %USERPROFILE%\\.notesearch\\token --config crawl-config.json --org 1
 
 --config is the crawler's own runner config (enrichedDir, deltaDir); --enriched and --deltas name the folders
 instead. Only the enriched folder and the delta folder are read. A folder that holds a PR crawl (base.json or
@@ -52,7 +52,7 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def upload(hub: str, token: str, enriched: Path, deltas: Path | None, org: int | None = None) -> dict:
+def upload(hub: str, token: str, enriched: Path, deltas: Path | None, org: int) -> dict:
     """Send what the hub needs; returns counts."""
     headers = {"Authorization": f"Bearer {token}"}
     post = lambda what, body, timeout=300: http("POST", f"{hub.rstrip('/')}/ingest/v1/catalog/{what}", headers=headers,
@@ -104,7 +104,8 @@ def main(argv=None) -> int:
     p.add_argument("--config", help="the crawler's runner config (crawl-config.json): its enrichedDir and deltaDir")
     p.add_argument("--enriched", help="the enriched folder (catalog-manifest.json and <project>.json)")
     p.add_argument("--deltas", help="the delta folder (<project>.delta.json)")
-    p.add_argument("--org", type=int, help="the organization it belongs to (default: your first one you're an admin of)")
+    p.add_argument("--org", type=int, required=True,
+                   help="the id of the organization it belongs to (one you're an admin of; Settings, Organizations)")
     a = p.parse_args(argv)
     from .. import logs
     logs.setup("collector", "%(asctime)s %(levelname)s %(message)s")

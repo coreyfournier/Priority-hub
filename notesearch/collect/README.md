@@ -119,11 +119,11 @@ documents, a manifest and per-project deltas. Upload them after each successful 
 so a failed crawl uploads nothing:
 
 ```
-python scripts\crawl_changed.py --config crawl-config.json && py -m notesearch.collect catalog --hub http://nas.local:8767 --token-file %USERPROFILE%\.notesearch\token --config crawl-config.json
+python scripts\crawl_changed.py --config crawl-config.json && py -m notesearch.collect catalog --hub http://nas.local:8767 --token-file %USERPROFILE%\.notesearch\token --config crawl-config.json --org 1
 ```
 
 `--config` is the crawler's own runner config: the uploader reads its `enrichedDir` and `deltaDir` (or give
-`--enriched` and `--deltas`). `--org` names the organization (default: the first one you're an admin of). Only what
+`--enriched` and `--deltas`). `--org` names the organization by id (required, and one you're an admin of; there is no default, so a catalog never lands in an organization nobody chose). Only what
 changed is sent: a project whose commit or enriched file changed, and deltas the hub hasn't stored. A folder holding
 a PR crawl (`base.json` or `head.json`) is refused.
 

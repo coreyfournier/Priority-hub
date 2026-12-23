@@ -49,7 +49,7 @@
   function emptyCatalog(out, err) {
     if (err && err.status === 503) {
       put(out, h("div", { class: "empty" }, "No catalog has been uploaded yet. After the catalog crawler runs on your work computer, the collector sends its output: ",
-        h("code", null, "py -m notesearch.collect catalog --hub … --token-file … --config crawl-config.json"), "."));
+        h("code", null, "py -m notesearch.collect catalog --hub … --token-file … --config crawl-config.json --org …"), "."));
       return true;
     }
     return false;

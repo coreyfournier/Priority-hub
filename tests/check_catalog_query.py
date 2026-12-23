@@ -51,7 +51,7 @@ def upload(docs: dict, commits: dict):
     manifest = [{"name": n, "commit": commits.get(n), "commitDate": "2026-12-01T12:00:00Z", "schemaVersion": "1",
                  "sha256": str(hash(json.dumps(d, sort_keys=True))), "provider": "GitHub", "branch": "main"}
                 for n, d in docs.items()]
-    plan = cat.hub.begin(1, {"schemaVersion": "1", "projects": manifest,
+    plan = cat.hub.begin(1, {"org": 1, "schemaVersion": "1", "projects": manifest,
                              "deltas": [{"project": "orders-service", "toCommit": "a" * 40, "hasChanges": True}]})
     for n in plan["projects"]:
         cat.hub.project(1, {"sync": plan["sync"], "manifest": next(m for m in manifest if m["name"] == n),

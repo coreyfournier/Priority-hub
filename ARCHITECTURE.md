@@ -111,8 +111,11 @@ uses it (`hub/repos/orgs.py`, `notesearch/access.py`, Settings > Organizations).
 - **What belongs to one:** the repository list (`hub/repositories.py`, in hub.db) and each module's data (the code
   module's files, code_state and index entries are keyed by organization). Notes, connectors, PRs, issues, review
   requests, Focus and settings stay each person's own.
-- **Connectors:** a GitHub or Azure DevOps connector collects for one organization (its `organization` setting; 0 is
-  the person's first organization where they're an admin). The repositories it lists go there, its collector gets
+- **Connectors:** a GitHub or Azure DevOps connector collects for the one organization its `organization` setting
+  names. It must be set (saving refuses one the person isn't in); with none, it collects nothing. There is no default,
+  so code never lands in an organization nobody chose, whose members would then see it. Connectors from before are
+  pinned once at startup to the organization they collected for. The catalog uploader names its organization too
+  (`--org`, required). The repositories it lists go there, its collector gets
   that organization's chosen ones, and the code it fetches is that organization's. Repository rows record whose
   connector found them, since connector names are only unique per person.
 - **Scopes:** modules ask `access` for a person's scope instead of using their user id: the organizations they see,

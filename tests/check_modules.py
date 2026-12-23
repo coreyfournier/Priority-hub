@@ -87,7 +87,7 @@ def hub(mods):
     repos = open_repositories(db)
     pub = Publisher(db, None, ROOT / f"hub-pub-{len(mods)}", repos, modules=mods)
     pub.hub = start_modules(mods, ROOT / f"hub-{len(mods)}", db, repos, pub)
-    db.save_connector("gh", {"type": "github"})
+    db.save_connector("gh", {"type": "github", "settings": {"organization": 1}})
     repos.discovered(1, "gh", 1, [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}])
     repos.update(1, ["github:acme/app"], {"searchable": True})
     client = TestClient(build_app(db, None, pub, "a" * 40, "i" * 40))
