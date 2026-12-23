@@ -1,5 +1,5 @@
-"""Code search over the hub's published code snapshot: code.db (the repository catalog and files, repos/code_snapshot.py)
-and its search index (repos/code_index.py).
+"""Code search over the hub's published code snapshot: code.db (the repository catalog and files, repos/snapshot.py)
+and its search index (repos/index.py).
 
 Read-only: code.db is opened straight from the published volume; the index is copied into a private local folder
 first (Tantivy can't open an index on a read-only mount).
@@ -12,9 +12,9 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-from .core import QueryError
-from .repos.code_index import TantivyCodeSearch
-from .repos.code_snapshot import SqliteCodeSnapshot
+from ...core import QueryError
+from .repos.index import TantivyCodeSearch
+from .repos.snapshot import SqliteCodeSnapshot
 
 CODE_DIR = Path(os.environ.get("HUB_PUBLISHED_DIR", "/hub-published")) / "code"
 LOCAL_DIR = Path(os.environ.get("CODE_LOCAL_DIR", "/tmp/notesearch-code"))  # private copies of the search index

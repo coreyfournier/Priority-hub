@@ -74,7 +74,7 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
   connectors and their status, settings, reviews and rules, Focus state and notes, questions, Day links, reports),
   code.db (repositories and files: two people can have the same repository) and the search index (documents,
   sections, people, notebooks, and a `user_id` field in Tantivy). A PR review's events and threads, and a section's
-  links, belong to their parent row. The query layer (`core.py`, `codesearch.py`) takes `user=` as a required
+  links, belong to their parent row. The query layer (`core.py`, `modules/code/search.py`) takes `user=` as a required
   keyword, so a caller can't leave it out.
 - **Ids:** ids must be unique across people. The owner's are unchanged from before users (so nothing was renamed or
   reprocessed); everyone else's start with `u<id>.` (an ingested item `u2.github:…`).
@@ -321,6 +321,36 @@ flowchart LR
 - **Kept current:** a day's rows are rebuilt when a fingerprint changes (the person's items, the day's links and daily
   note, the conversation and sitting gaps, the rules version `RULES`).
 
+## Modules
+
+Features that can be left out are modules (`notesearch/modules/`): today code search, next the catalog. A module is a
+package with a `MODULE` object (a `Module` subclass), found in `notesearch/modules/<id>/` or, for a package installed
+on its own, through the entry point group `priorityhub.modules`. `PRIORITYHUB_MODULES` picks which run: a
+comma-separated list of ids; unset or empty runs every installed module, `none` runs none. The hub and the search
+server read the same variable. A module whose required modules (`requires`) don't run is left out.
+
+Every part of a module is optional:
+
+| Where | Hook | What |
+|---|---|---|
+| hub | `hub_start(hub)` | opens its store; `hub` (a `HubContext`) has the data folder, hub.db, the repository list and a way to wake the publisher |
+| | `hub_routes(hub)` | its routes; collectors' routes under `/ingest/` get the ingest token's check like the core's |
+| | `hub_publish(out)` | runs in the publisher's loop; publishes its snapshot when something changed (`hub/snapshots.py`) |
+| | `collector_config(connector, user)` | extra keys in a connector's settings for the collectors (the code module: `code_repos`) |
+| search server | `mcp_tools(mcp, tools)`, `mcp_instructions` | its MCP tools, and a sentence about them in the server's instructions |
+| | `rest_routes(tools)` | its routes under `/api/v1` |
+| hub (Ask) | `ask_tools()` | tools for Ask, which calls the search server as the person |
+| web UI | `ui_script`, `nav` | a script in its package's `ui/` folder, served at `/modules/<id>.js`, and its menu entries |
+
+The page asks `GET /api/v1/modules` which modules run, adds their menu entries and loads their scripts before it
+draws. A script adds itself through `Hub` in `app.js`: `Hub.view(name, fn)` for a page, `Hub.opener(type, fn)` for a
+kind of source Ask cites, `Hub.quickSearch(fn)` for results in the quick search.
+
+A module keeps its data in its own store through its own repositories (a `repos/` package, so the repository rule
+holds) and never reads another module's tables. What modules share is the core's: users, settings and the repository
+list. When the code module doesn't run, connectors still get their chosen repositories (`selected_repos`) for pull
+requests and issues, and PR reviews still read a repository's project and description.
+
 ## Data access (repositories)
 
 No feature code writes SQL. Every database read and write goes through a repository: an interface (a
@@ -332,8 +362,8 @@ appears anywhere else.
 | Database | Interfaces and SQLite implementations | Chosen in |
 |---|---|---|
 | `hub.db` | `hub/repos/`: hub (items, connectors, settings, users), Focus, reviews, Ask, documents, tokens and the change log, chat summaries, day links, activities, reports, items (read side) | `hub/repos/__init__.py` (`HubDB.repo(name)`) |
-| `code.db` | `hub/repos/code.py` (written by the hub), `repos/code_snapshot.py` (read by code search) | `hub/code.py` |
-| search indexes | `repos/notes_search.py` (notes: written by the indexer, read by search), `repos/code_index.py` (code: written by the hub, read by code search); Tantivy today | `indexer.py` and `searchindex.py`; `hub/code.py` and `codesearch.py` |
+| `code.db` | `hub/repos/repositories.py` (the core's repository list), `modules/code/repos/store.py` (the code module's files), `modules/code/repos/snapshot.py` (read by code search) | `hub/repositories.py`, `modules/code/hub.py` |
+| search indexes | `repos/notes_search.py` (notes: written by the indexer, read by search), `modules/code/repos/index.py` (code: written by the hub, read by code search); Tantivy today | `indexer.py` and `searchindex.py`; `modules/code/hub.py` and `modules/code/search.py` |
 | `enrich.db` | `enrich/repos/enrich.py` | `enrich/db.py` |
 | `notes.db` | `repos/notes.py` (the indexer's working copy), `repos/notes_snapshot.py` (published copies) | `indexer.py`, `searchindex.py` |
 | snapshots | `repos/sources_snapshot.py` (`sources.db`), `repos/enrich_snapshot.py` (`annotations.db`) | their writers and readers |
@@ -768,8 +798,11 @@ The hub (`notesearch/hub/`, container `notesearch-hub`) is the writable side:
     before; never `api/`), so the app opens with the server down. The note list and the 30 notes opened lately are
     kept too. Pictures and files need the server. It needs HTTPS (or localhost) for the service worker.
 
-**Repositories and code** (`notesearch/hub/code.py`, `notesearch/hub/repos/code.py`, `notesearch/collect/code.py`, `notesearch/codesearch.py`):
-the hub's code.db holds the repository catalog and the code of searchable repositories.
+**Repositories and code** (the core's repository list: `notesearch/hub/repositories.py`; the code module:
+`notesearch/modules/code/`; the collectors' side: `notesearch/collect/code.py`): the hub's code.db holds the
+repository list and the code of searchable repositories. The list is the core's (connectors, PR reviews and the
+sources snapshot use it); the files, the code index, code search and the Code page are the code module's, which
+can be left out (see "Modules").
 
 - **Catalog:** discovered by the GitHub and Azure DevOps connectors, plus your settings: searchable (shown as
   "Collect"), index code, aliases, description, project, version, status, same-as and branch.
@@ -780,7 +813,7 @@ the hub's code.db holds the repository catalog and the code of searchable reposi
   chosen since the last run gets `days_back` of history. Azure DevOps work items belong to projects, so they are
   collected either way. A collector from before this (no `selected_repos`) collects everything; the snapshot still
   hides unchosen repositories.
-- **Code:** one row per text file in code.db, and the code search index beside it (`repos/code_index.py`, Tantivy, in
+- **Code:** one row per text file in code.db, and the code search index beside it (`modules/code/repos/index.py`, Tantivy, in
   `code-index/` next to code.db). Path and content are cut into lowercase trigrams, so any piece of 3+ characters is
   found (identifiers included); a search finds files holding every trigram of each term, ranked by BM25 with the path
   weighted 8 times the content, then keeps only files where each term really appears (trigrams can come together by

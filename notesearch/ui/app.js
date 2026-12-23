@@ -20,6 +20,15 @@ new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) i
 // This page, on changes it makes: its live updates skip those (it has shown them already)
 const CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 const HUB = "/hub";  // the hub's routes, through the server (defined first: used by code that runs at load)
+
+// Modules (notesearch/modules: code search, ...) bring their own scripts, loaded after this one, which add their pages,
+// openers for what Ask cites and quick-search results here
+const moduleViews = {}, sourceOpeners = {}, quickProviders = [];
+const Hub = {
+  view(name, fn) { moduleViews[name] = fn; },             // fn(params): draws the page #/name
+  opener(type, fn) { sourceOpeners[type] = fn; },         // fn(source, label) -> a link for an Ask source of this type
+  quickSearch(fn) { quickProviders.push(fn); },           // async fn(q) -> {label, items: [{target, title, detail}]}
+};
 const listPane = document.getElementById("list-pane");
 const notePane = document.getElementById("note-pane");
 const layout = document.getElementById("layout");
@@ -462,7 +471,7 @@ function render() {
   if (listKey !== lastListKey) {
     lastListKey = listKey;
     if (view !== "notes") window.onbeforeunload = null;
-    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk, metrics: viewMetrics, time: viewMetrics, documents: viewDocuments };
+    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, reviews: viewReviews, focus: viewFocus, ask: viewAsk, metrics: viewMetrics, time: viewMetrics, documents: viewDocuments, ...moduleViews };
     const seq = ++renderSeq, quiet = quietNext;
     if (!quiet) pendingMount = null;
     const keep = { top: listPane.scrollTop, y: window.scrollY };
@@ -3200,110 +3209,6 @@ async function recentItems() {
   } catch (err) { return h("p", { class: "error" }, err.message); }
 }
 
-// ---------------------------------------------------------------- code search
-
-let repoCache = null;
-
-async function viewCode(params) {
-  const q = params.get("q") || "", repo = params.get("repo") || "", path = params.get("path") || "", language = params.get("lang") || "";
-  const wholeWords = params.get("words") === "1";
-  if (!repoCache) repoCache = await api("/repos").then(r => r.repos).catch(() => []);
-  const input = h("input", { type: "search", name: "q", value: q, placeholder: "Identifiers or text, e.g. TransferService FailOpen", autocomplete: "off", "aria-label": "Search code",
-    title: "Every word must be in the file. OR (in capitals) for alternatives, parentheses to group: (TransferService OR PaymentService) FailOpen" });
-  const groups = {};
-  for (const r of repoCache) (groups[r.project || "Other repositories"] ||= []).push(r);
-  const repoSel = h("select", { name: "repo" }, h("option", { value: "" }, "All repositories"),
-    Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([g, rs]) => h("optgroup", { label: g },
-      rs.map(r => h("option", { value: r.key, selected: r.key === repo }, `${r.label}${r.status !== "active" ? ` (${r.status})` : ""} · ${r.full_name}`)))));
-  const form = h("form", { onsubmit: e => { e.preventDefault(); go("code", Object.fromEntries(new FormData(form))); } },
-    h("div", { class: "searchbar" }, input, h("button", { class: "btn primary", type: "submit" }, "Search code")),
-    h("div", { class: "filters" },
-      h("label", null, "Repository", repoSel),
-      h("label", null, "Path contains", h("input", { name: "path", value: path, placeholder: "e.g. src/Payments or .sql" })),
-      h("label", null, "Language", h("input", { name: "lang", value: language, placeholder: "e.g. C#", size: 10 })),
-      h("label", { class: "check", title: "Only files where each term is a whole word of a name: SSN in EmployeeSsn or ssn_last4, not in className" },
-        h("input", { type: "checkbox", name: "words", value: "1", checked: wholeWords, onchange: () => q && form.requestSubmit() }), " Whole words")));
-  repoSel.addEventListener("change", () => q && form.requestSubmit());
-  const out = h("div");
-  mount(h("div", { class: "list-inner" }, form, out));
-  if (!repoCache.length) {
-    out.replaceChildren(h("div", { class: "empty" }, "No repositories are searchable yet. Choose them in Admin › Repositories."));
-    return;
-  }
-  if (!q) {
-    input.focus();
-    out.replaceChildren(h("div", { class: "panel-title" }, "Searchable repositories"),
-      h("ul", { class: "results" }, repoCache.map(r => h("li", { class: "card", onclick: () => { repoSel.value = r.key; input.focus(); } },
-        h("div", { class: "card-title" }, r.label, h("span", { class: "heading" }, ` · ${r.full_name}`)),
-        h("div", { class: "meta" }, r.project ? h("span", null, `${r.project} ${r.version}`.trim()) : null,
-          r.status !== "active" ? h("span", { class: "badge warn" }, r.status) : null,
-          h("span", null, `branch ${r.branch || r.default_branch}`), h("span", null, r.files ? `${num(r.files)} files` : "not indexed yet"),
-          r.aliases.length ? h("span", null, "aka " + r.aliases.join(", ")) : null),
-        r.description || r.source_description ? h("div", { class: "snippet" }, r.description || r.source_description) : null))));
-    return;
-  }
-  loading(out, "Searching code…");
-  try {
-    const r = await api("/code/search", { q, repo, path, language, limit: 30, facets: 1, words: wholeWords ? 1 : "" });
-    const facets = codeFacets(r.facets, { q, repo, path, lang: language, words: wholeWords ? "1" : "" });
-    if (!r.results.length) return out.replaceChildren(facets || "", h("div", { class: "empty" }, "No files matched. Each term must appear in the file (3+ characters)."));
-    const words = q.toLowerCase().match(/"[^"]+"|\S+/g).map(w => w.replace(/"/g, "")).filter(w => w.length > 1);
-    out.replaceChildren(h("div", { class: "summary-line" }, `${r.total} file${r.total === 1 ? "" : "s"}, best first`),
-      facets || "",
-      h("ul", { class: "results" }, r.results.map(f => h("li", { class: "card code-card" },
-        h("div", { class: "card-title" }, h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(f.repo, f.path, f.snippets[0]?.line, words); } }, f.path)),
-        h("div", { class: "meta" }, h("span", { class: "badge meaning" }, f.repo_label),
-          f.project ? h("span", null, `${f.project} ${f.version}`.trim()) : null,
-          f.status !== "active" ? h("span", { class: "badge warn" }, f.status) : null,
-          f.language ? h("span", null, f.language) : null,
-          f.matches || !f.in_path?.length ? h("span", null, `${f.matches} matching lines`) : null,
-          f.in_path?.length ? h("span", { class: "badge", title: "Found in the file's path, not its text: the start of the file is shown" },
-            `in the path: ${f.in_path.join(", ")}`) : null,
-          f.match === "partial" ? h("span", { class: "badge", title: "The term is only inside another word here (like SSN in className). Tick Whole words to leave these out." }, "partial") : null,
-          f.url ? h("a", { href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open ↗") : null),
-        f.snippets.map(sn => codeBlock(sn.text, sn.line, words))))));
-  } catch (err) { failed(out, err); }
-}
-
-// Matching files per repository and language: each narrows the search to it; the chosen one, clicked again, clears it
-function codeFacets(facets, p) {
-  if (!facets || (!facets.repo.length && !facets.language.length)) return null;
-  const go2 = changes => go("code", Object.fromEntries(Object.entries({ ...p, ...changes }).filter(([, v]) => v)));
-  const plus = facets.capped ? "+" : "";
-  const group = (label, vals, key) => vals.length ? h("div", { class: "facet-group" }, h("span", { class: "facet-label" }, label),
-    vals.slice(0, 10).map(([v, show, n]) => h("button", { type: "button", class: "chip" + (p[key] === v ? " active" : ""),
-      title: p[key] === v ? "All again" : `Only ${show}`, onclick: () => go2({ [key]: p[key] === v ? "" : v }) },
-      `${show} `, h("span", { class: "count" }, `${n}${plus}`)))) : null;
-  return h("div", { class: "facets" }, group("Repository", facets.repo, "repo"),
-    group("Language", facets.language.map(([v, n]) => [v, v, n]), "lang"));
-}
-
-function codeBlock(text, firstLine, words, focusLine) {
-  const re = words && words.length ? new RegExp(`(${words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi") : null;
-  return h("pre", { class: "code" }, text.split("\n").map((line, i) => h("div", { class: "code-line" + (firstLine + i === focusLine ? " focus" : ""), "data-line": firstLine + i },
-    h("span", { class: "ln" }, String(firstLine + i)),
-    h("span", { class: "lc" }, re ? line.split(re).map((part, j) => (j % 2 ? h("mark", null, part) : part)) : line))));
-}
-
-async function showCodeFile(repo, path, line, words) {
-  openPeek();
-  notePane.hidden = false;
-  layout.classList.add("reading");
-  loading(notePane);
-  try {
-    const f = await api("/code/file", { repo, path });
-    const block = codeBlock(f.text, 1, words, line);
-    notePane.replaceChildren(
-      h("div", { class: "note-tools" },
-        h("button", { class: "btn small", onclick: closeNote }, "✕ Close"),
-        f.url ? h("a", { class: "btn small", href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open in host ↗") : null),
-      h("header", { class: "note-head" }, h("h1", null, f.path), h("div", { class: "note-meta" }, h("span", null, f.repo_label), h("span", null, f.language || ""), h("span", null, `${num(f.lines)} lines`))),
-      block);
-    const target = block.querySelector(`[data-line="${line}"]`);
-    if (target) target.scrollIntoView({ block: "center" });
-  } catch (err) { failed(notePane, err); }
-}
-
 // ---------------------------------------------------------------- admin: repositories
 
 // mine: this connector's repositories; all: every repository (for "same as")
@@ -5308,9 +5213,9 @@ function askTurn(a) {
 }
 
 function sourceAnchor(src) {
-  const label = src.type === "code" ? src.title : `${src.title || "(untitled)"}${src.heading ? " › " + src.heading : ""}${src.date ? " · " + fmtDate(src.date, false) : ""}`;
+  const label = sourceOpeners[src.type] ? src.title : `${src.title || "(untitled)"}${src.heading ? " › " + src.heading : ""}${src.date ? " · " + fmtDate(src.date, false) : ""}`;
   if (src.note_id) return h("a", { href: "#", onclick: e => { e.preventDefault(); showNote(src.note_id, src.section_id || null, ""); } }, label);
-  if (src.type === "code") return h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(src.repo, src.path, null, []); } }, label);
+  if (sourceOpeners[src.type]) return sourceOpeners[src.type](src, label);
   if (src.type === "document") return h("a", { href: `#/documents?id=${encodeURIComponent(src.doc_id)}` }, "📄 ", label);
   if (src.url) return h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, label);
   return h("span", null, label);
@@ -5436,7 +5341,7 @@ const quick = (() => {
     reset(); goTo(q, 5);  // shown at once; the search's results join them when they come
     if (items.length) { choose(0); say(""); }
     if (q.length < 2) { if (!items.length) open(false); return; }
-    const codeAsk = q.length > 2 ? api("/code/search", { q, limit: 3 }).catch(() => null) : null;  // shown last, when it's there
+    const moduleAsks = q.length > 2 ? quickProviders.map(p => p(q).catch(() => null)) : [];  // shown last, when they're there
     let r;
     try { r = await api("/search", { q, limit: 8 }); }
     catch (err) { if (mine === asked) { reset(); say(err.message); } return; }
@@ -5451,11 +5356,11 @@ const quick = (() => {
       hit.snippet ? h("div", { class: "snippet small" }, veil([marked(hit.snippet)], hit.note_id, true, true)) : null);
     choose(Math.max(0, items.findIndex(x => x.href === kept && x.open && !x.hit)));
     say(r.results.length ? `${r.total} matching. ` : items.length ? "" : "Nothing matched. ", true);
-    const code = await codeAsk;
-    if (mine !== asked || drop.hidden || !code) return;
-    for (const f of code.results) add("Code", { href: `#/code?${new URLSearchParams({ q, repo: f.repo, path: f.path })}`,
-      open: () => showCodeFile(f.repo, f.path, f.snippets[0]?.line, terms(q)) }, f.path.split("/").pop(), `${f.repo_label} · ${f.path}`);
-    if (items.length === code.results.length && items.length) { choose(0); say("Only in code. ", true); }
+    const more = (await Promise.all(moduleAsks)).filter(g => g && g.items.length);
+    if (mine !== asked || drop.hidden || !more.length) return;
+    let added = 0;
+    for (const g of more) for (const it of g.items) { add(g.label, it.target, it.title, it.detail); added++; }
+    if (items.length === added) { choose(0); say(`Only in ${more.map(g => g.label.toLowerCase()).join(" and ")}. `, true); }
   }
   let due = false;  // typed, and the list hasn't caught up yet
   input.addEventListener("input", () => { clearTimeout(timer); asked++; due = true; timer = setTimeout(() => { due = false; search(); }, 200); });
@@ -5510,8 +5415,28 @@ document.addEventListener("keydown", e => {
   }
 });
 
+// The modules that run: their menu entries, then their scripts (each adds itself through Hub). Without an answer (the
+// server is down) only the core pages show.
+async function loadModules() {
+  let mods = [];
+  try { mods = (await api("/modules")).modules || []; } catch { return; }
+  for (const m of mods) {
+    for (const n of m.nav) {
+      if (drawer.querySelector(`a[data-view="${n.view}"]`)) continue;
+      const a = h("a", { href: `#/${n.view}`, "data-view": n.view }, n.label);
+      const after = n.after && drawer.querySelector(`a[data-view="${n.after}"]:not([data-section])`);
+      after ? after.after(a) : drawer.append(a);
+    }
+    if (m.script) await new Promise(done => {
+      const el = document.createElement("script");
+      el.src = m.script; el.onload = el.onerror = done;
+      document.head.append(el);
+    });
+  }
+}
+
 window.addEventListener("hashchange", render);
-Promise.all([me().then(r => { DISPLAY = { ...DISPLAY, ...(r.display || {}) }; }), loadSensitive()]).finally(render);
+Promise.all([me().then(r => { DISPLAY = { ...DISPLAY, ...(r.display || {}) }; }), loadSensitive(), loadModules()]).finally(render);
 status();
 setInterval(status, 60000);
 // notes kept on this device go to the server when it answers (see "notes on this device"); sw.js keeps the page itself

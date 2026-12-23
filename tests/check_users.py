@@ -33,7 +33,9 @@ from notesearch import users  # noqa: E402
 from notesearch.persistence import sqlite_migrate as migrate  # noqa: E402
 from notesearch.hub.app import Publisher, build_app  # noqa: E402
 from notesearch.hub.ask import Ask  # noqa: E402
-from notesearch.hub.code import CodeStore  # noqa: E402
+from notesearch.hub.repositories import open_repositories  # noqa: E402
+from notesearch import modules  # noqa: E402
+from notesearch.hub.app import start_modules  # noqa: E402
 from notesearch.hub.notes import NoteStore  # noqa: E402
 from notesearch.hub.priority import Priorities  # noqa: E402
 from notesearch.hub.review import Reviews  # noqa: E402
@@ -115,7 +117,7 @@ ok(len(odb.recent_items(None, 10, user=1)) == 1, "a second start-up converts not
 db = HubDB(ROOT / "hub" / "hub.db")
 db.conn.execute("INSERT INTO users (id, name, is_admin, created) VALUES (2, 'Priya', 0, ?)", (time.time(),))
 db.conn.commit()
-code = CodeStore(ROOT / "hub" / "code.db")
+repos = open_repositories(ROOT / "hub" / "code.db")
 services = {}
 
 
@@ -123,7 +125,7 @@ def svc(user):
     if user not in services:
         st = lambda: db.settings(user)
         n = NoteStore(ROOT / "hub" / f"notes-{user}", None)
-        rv = Reviews(db, code, st, lambda: db.connectors_with_secrets(user), "", "", "", "", user=user)
+        rv = Reviews(db, repos, st, lambda: db.connectors_with_secrets(user), "", "", "", "", user=user)
         pr = Priorities(db, st, "", "", "", "", ["Jordan Lee"] if user == 1 else [], rv, user=user)
         ask = Ask(db, st, "", "", "", "", pr, user=user)
         from types import SimpleNamespace
@@ -131,8 +133,10 @@ def svc(user):
     return services[user]
 
 
-pub = Publisher(db, None, hub_out, code, notes_for=lambda u: svc(u).notes)
-client = TestClient(build_app(db, svc(1).notes, pub, ADMIN, "i" * 40, code, for_user=svc))
+pub = Publisher(db, None, hub_out, repos, notes_for=lambda u: svc(u).notes, modules=modules.enabled())
+pub.hub = start_modules(pub.modules, ROOT / "hub", db, repos, pub)
+code = modules.get("code").hub.store
+client = TestClient(build_app(db, svc(1).notes, pub, ADMIN, "i" * 40, repos, for_user=svc))
 as1 = {"Authorization": f"Bearer {ADMIN}", "X-User-Id": "1"}
 as2 = {"Authorization": f"Bearer {ADMIN}", "X-User-Id": "2"}
 
@@ -203,10 +207,10 @@ ok(client.get(f"/notes/{n1['id']}", headers=as2).status_code == 404 and client.g
    "new notes are your own")
 
 # code: the same repository for two people
-code.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}], 1)
-code.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}], 2)
-code.update(["github:acme/app"], {"searchable": True, "aliases": ["Mine"]}, 1)
-ok(code.repo("github:acme/app", 2)["aliases"] == [] and not code.repo("github:acme/app", 2)["searchable"],
+repos.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}], 1)
+repos.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}], 2)
+repos.update(["github:acme/app"], {"searchable": True, "aliases": ["Mine"]}, 1)
+ok(repos.repo("github:acme/app", 2)["aliases"] == [] and not repos.repo("github:acme/app", 2)["searchable"],
    "the same repository is separate per person")
 s1 = code.begin("github", "github:acme/app", "c1", 1)
 code.add_files(s1, [{"path": "a.py", "content": "owner_secret = 1"}], 1)

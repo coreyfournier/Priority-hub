@@ -11,9 +11,10 @@ from pathlib import Path
 ROOT = Path(tempfile.mkdtemp())
 os.environ.update(HUB_PUBLISHED_DIR=str(ROOT / "pub"), CODE_LOCAL_DIR=str(ROOT / "local"))
 
-from notesearch import codesearch  # noqa: E402
+from notesearch.modules.code import search as codesearch  # noqa: E402
 from notesearch.core import QueryError  # noqa: E402
-from notesearch.hub.code import CodeStore  # noqa: E402
+from notesearch.hub.repositories import open_repositories  # noqa: E402
+from notesearch.modules.code.hub import open_store  # noqa: E402
 
 checks = 0
 
@@ -42,12 +43,13 @@ def sync(code, key, files, user=1):
     return code.end(s, "", user)
 
 
-code = CodeStore(ROOT / "hub" / "code.db")
+repos = open_repositories(ROOT / "hub" / "code.db")
+code = open_store(repos)
 wait_ready(code)
 for user in (1, 2):
-    code.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"},
+    repos.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"},
                                {"key": "github:acme/lib", "full_name": "acme/lib", "name": "lib"}], user)
-    code.update(["github:acme/app", "github:acme/lib"], {"searchable": True, "index_code": True}, user)
+    repos.update(["github:acme/app", "github:acme/lib"], {"searchable": True, "index_code": True}, user)
 sync(code, "github:acme/app", [
     {"path": "src/users.py", "language": "Python", "content": "def getUserById(user_id):\n    return db.get(user_id)\n"},
     {"path": "src/other.py", "language": "Python", "content": "user = 1\nherby = 2  # all the trigrams are here, but apart\n"},
@@ -87,7 +89,7 @@ ok(found("UserBy") == [("github:acme/lib", "lib/UserByIdCache.cs")], "changed an
 ok(found("AccountBy") == [("github:acme/app", "src/users.py")], "changed files are found by their new text")
 
 # a repository no longer searchable: its code goes, from the index too
-code.update(["github:acme/lib"], {"searchable": False}, 1)
+repos.update(["github:acme/lib"], {"searchable": False}, 1)
 publish(code)
 ok(found("UserBy") == [], "a repository taken out of search")
 
@@ -96,7 +98,9 @@ s = code.begin("github", "github:acme/app", "c2", 1)
 code.add_files(s, [{"path": "src/new.py", "content": "def freshFunction(): pass\n"}], 1)
 code.index.delete_repo(1, "github:acme/app")  # as if the index lost what it had been sent
 code.conn.close()
-code = CodeStore(ROOT / "hub" / "code.db")
+repos.conn.close()
+repos = open_repositories(ROOT / "hub" / "code.db")
+code = open_store(repos)
 wait_ready(code)
 ok(code.index.count() == code.conn.execute("SELECT count(*) FROM files").fetchone()[0], "rebuilt from code.db")
 publish(code)
@@ -106,8 +110,9 @@ ok(found("freshFunction") == [("github:acme/app", "src/new.py")], "and searchabl
 old = ROOT / "old" / "code.db"
 old.parent.mkdir()
 conn = sqlite3.connect(old)
-from notesearch.hub.repos.code import SCHEMA  # noqa: E402
-conn.executescript(SCHEMA)
+from notesearch.hub.repos.repositories import SCHEMA as REPOS_SCHEMA  # noqa: E402
+from notesearch.modules.code.repos.store import SCHEMA  # noqa: E402
+conn.executescript(REPOS_SCHEMA + SCHEMA)
 conn.executescript("""
 CREATE VIRTUAL TABLE files_fts USING fts5(path, content, content='files', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
@@ -118,13 +123,13 @@ conn.execute("INSERT INTO files (user_id, repo, path, language, size, content) V
              "'Python', 10, 'legacyThing = 1')")
 conn.commit()
 conn.close()
-moved = CodeStore(old)
+moved = open_store(open_repositories(old))
 wait_ready(moved)
 names = {r[0] for r in moved.conn.execute("SELECT name FROM sqlite_master")}
 ok("files_fts" not in names and "files_ai" not in names, "the old full-text table and triggers are gone", names)
 ok(moved.index.count() == 1, "the index is built from the files already there")
 # facets: confirmed matches per repository and language, over every repository and language
-code.update(["github:acme/lib"], {"searchable": True, "index_code": True}, 1)
+repos.update(["github:acme/lib"], {"searchable": True, "index_code": True}, 1)
 sync(code, "github:acme/lib", [{"path": "lib/UserByIdCache.cs", "language": "C#", "content": "class Cache {}\n"}])
 sync(code, "github:acme/app", [
     {"path": "src/users.py", "language": "Python", "content": "def getUserById(user_id): pass\n"},
@@ -139,7 +144,7 @@ r = codesearch.search("UserBy", repo="lib", user=1, facets=True)
 ok(len(r["results"]) == 1 and len(r["facets"]["repo"]) == 2, "counts ignore the repository filter", r)
 ok("facets" not in codesearch.search("UserBy", user=1), "only when asked")
 # whole words inside identifiers: SSN is a word in EmployeeSsn and ssn_last4, only part of one in className
-from notesearch.codesearch import word_match  # noqa: E402
+from notesearch.modules.code.search import word_match  # noqa: E402
 for term, text, want in [("SSN", "EmployeeSsn", True), ("SSN", "ssn_last4 = 1", True), ("SSN", "SSN_KEY", True),
                          ("ssn", "const SSN = 1", True), ("SSN", 'className="x"', False), ("SSN", "lessNumber", False),
                          ("UserBy", "getUserById", True), ("Parser", "XMLParser", True), ("XML", "XMLParser", True),

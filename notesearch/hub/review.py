@@ -1025,9 +1025,9 @@ def _json(text: str) -> dict:
 # ---------------------------------------------------------------- the store and the job
 
 class Reviews:
-    def __init__(self, db, code, settings_fn, connectors_fn, search_url: str, search_token: str, enricher_url: str,
-                 admin_token: str, user: int = OWNER):
-        self.db, self.code, self.user = db, code, user
+    def __init__(self, db, repositories, settings_fn, connectors_fn, search_url: str, search_token: str,
+                 enricher_url: str, admin_token: str, user: int = OWNER):
+        self.db, self.repositories, self.user = db, repositories, user  # the repository list (hub/repositories.py)
         self.settings_fn, self.connectors_fn = settings_fn, connectors_fn
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
@@ -1071,7 +1071,7 @@ class Reviews:
         with httpx.Client(timeout=60, trust_env=False) as client:
             pr = host.fetch(client, ref)
             pr["conventions"] = self._conventions(client, host, ref, pr)
-        repo = self.code.repo(ref["key"], self.user) if self.code else None
+        repo = self.repositories.repo(ref["key"], self.user) if self.repositories else None
         for k in [k for k, v in cache.items() if time.time() - v["at"] >= PREPARED_SECONDS]:
             del cache[k]
         cache[key] = {"at": time.time(), "pr": pr, "repo": repo, "summary": None}
@@ -1576,7 +1576,7 @@ class Reviews:
                 host = self._host(ref)
                 self._update(review_id, step="reading the pull request")
                 pr = host.fetch(client, ref)
-                repo = self.code.repo(ref["key"], self.user) if self.code else None
+                repo = self.repositories.repo(ref["key"], self.user) if self.repositories else None
                 pr_view = {k: pr[k] for k in ("title", "description", "author", "url", "source_branch",
                                               "target_branch", "state", "work_items")}
                 pr_view["files"] = [{"path": f["path"], "status": f["status"]} for f in pr["files"]]
@@ -1853,8 +1853,8 @@ class Reviews:
                 context.append({"label": f"S{len(context) + 1}", "kind": "code", "title": f"{f['repo_label']}: {f['path']}",
                                 "date": "", "people": [], "url": f["url"], "repo": f["repo"], "path": f["path"],
                                 "query": q, "text": text})
-        if repo and self.code and sources.get("code"):
-            related = [r for r in self.code.repos(self.user) if r["searchable"] and r["key"] != repo["key"] and repo["project"]
+        if repo and self.repositories and sources.get("code"):
+            related = [r for r in self.repositories.repos(self.user) if r["searchable"] and r["key"] != repo["key"] and repo["project"]
                        and r["project"].lower() == repo["project"].lower()]
             for r in related[:5]:
                 context.append({"label": f"S{len(context) + 1}", "kind": "repository", "title": r["label"],

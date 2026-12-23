@@ -1,5 +1,5 @@
 """The hub's published code snapshot's code.db (the repository catalog and the files), read by the search server's code
-search (codesearch.py), which finds files through the snapshot's search index (repos/code_index.py). Read-only:
+search (modules/code/search.py), which finds files through the snapshot's search index (repos/index.py). Read-only:
 opened with immutable=1, straight from the published volume."""
 from __future__ import annotations
 

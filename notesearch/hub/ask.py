@@ -21,7 +21,7 @@ from datetime import datetime
 
 import httpx
 
-from .. import users
+from .. import modules, users
 from ..users import OWNER
 
 log = logging.getLogger("notesearch.hub")
@@ -56,11 +56,6 @@ TOOLS = {
     "action_notes": "The user's own notes on what they did about Focus items (replies sent, decisions, hand-offs), "
                     "newest first, including items no longer in Focus. args: query (words in the note or the item's "
                     "title; may be empty), limit (<= 20)",
-    "search_code": "Search indexed code for files containing all terms (exact identifiers or text; OR in capitals and "
-                   "parentheses for alternatives, e.g. (OrderService OR InvoiceService) retry). args: query, "
-                   "repo (name/alias/project), path, language",
-    "read_code_file": "Read a code file. args: repo, path, start_line, end_line",
-    "list_repos": "The user's repositories with aliases, projects, versions and descriptions. args: none",
     "list_people": "People mentioned in notes, most frequent first. args: none",
 }
 REVIEW_TOOLS = {
@@ -209,6 +204,14 @@ def _step(obj: dict) -> dict:
     return out
 
 
+def module_tools() -> dict:
+    """The Ask tools of the modules that run ({name: modules.AskTool})."""
+    out = {}
+    for m in modules.enabled():
+        out.update(m.ask_tools())
+    return out
+
+
 def _fmt_list(items, fmt, limit=None):
     return "\n".join(fmt(i) for i in items[:limit] if i) or "(nothing found)"
 
@@ -338,8 +341,8 @@ class Ask:
         run = run or self.mode()
         extra, guide = {"review": (REVIEW_TOOLS, REVIEW_GUIDE), "focus": (FOCUS_TOOLS, FOCUS_GUIDE),
                         "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE), "task": ({}, TASK_GUIDE)}.get(kind, ({}, ""))
-        tools = {**TOOLS, **extra, **(WEB_TOOLS if s.get("ask_web_search") else {}),
-                 **(DOC_TOOLS if self.documents else {})}
+        tools = {**TOOLS, **{k: t.description for k, t in module_tools().items()}, **extra,
+                 **(WEB_TOOLS if s.get("ask_web_search") else {}), **(DOC_TOOLS if self.documents else {})}
         system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
                            run["steps"]) + (DOC_GUIDE if self.documents else "") + \
             (guide % brief if guide else "")
@@ -851,30 +854,11 @@ class Ask:
                 when = datetime.fromtimestamp(n["created"]).strftime("%Y-%m-%d %H:%M")
                 lines.append(f"[{lab}] {when} on \"{n['title'][:150]}\": {n['text'][:600]}")
             return _fmt_list(lines, str), f"{len(lines)} of {got['total']} action note(s)"
-        if tool == "search_code":
-            r = self._get(client, "code/search", q=a.get("query", ""), repo=a.get("repo"), path=a.get("path"),
-                          language=a.get("language"), limit=8)
-            lines = []
-            for f in r.get("results", []):
-                lab = self._label(sources, {"type": "code", "repo": f["repo"], "repo_label": f["repo_label"],
-                                            "path": f["path"], "url": f["url"], "title": f"{f['repo_label']}: {f['path']}"})
-                snip = "\n".join(f"      {sn['line']}: " + sn["text"].replace("\n", "\n      ") for sn in f["snippets"][:2])
-                lines.append(f"[{lab}] {f['repo_label']}: {f['path']} ({f['language']})\n{snip[:1200]}")
-            return _fmt_list(lines, str), f"{len(lines)} file(s) for “{a.get('query', '')}”"
-        if tool == "read_code_file":
-            f = self._get(client, "code/file", repo=a.get("repo"), path=a.get("path"), start=a.get("start_line"),
-                          end=a.get("end_line"))
-            lab = self._label(sources, {"type": "code", "repo": f["repo"], "repo_label": f["repo_label"], "path": f["path"],
-                                        "url": f["url"], "title": f"{f['repo_label']}: {f['path']}"})
-            return (f"[{lab}] {f['repo_label']}: {f['path']} lines {f['start']}-{f['end']} of {f['lines']}\n"
-                    f"{f['text'][:5500]}"), f"read {f['path']}"
-        if tool == "list_repos":
-            r = self._get(client, "repos")
-            lines = [f"- {x['label']} [{x['key']}] project {x['project']} {x['version']} status {x['status']}"
-                     f"{' aka ' + ', '.join(x['aliases']) if x['aliases'] else ''}: {x['description'] or x['source_description']}"
-                     for x in r.get("repos", [])]
-            return _fmt_list(lines, str), f"{len(lines)} repositories"
         if tool == "list_people":
             r = self._get(client, "people", limit=150)
             return ", ".join(f"{p['name']} ({p['sections']})" for p in r.get("people", [])), "people list"
-        raise RuntimeError(f"unknown tool {tool!r}; use one of: {', '.join(TOOLS)}")
+        found = module_tools().get(tool)
+        if found:  # a module's tool (code search, ...)
+            return found.run(lambda path, **params: self._get(client, path, **params),
+                             lambda source: self._label(sources, source), a)
+        raise RuntimeError(f"unknown tool {tool!r}; use one of: {', '.join([*TOOLS, *module_tools()])}")

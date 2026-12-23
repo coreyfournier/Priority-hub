@@ -37,7 +37,10 @@ from ..users import OWNER, scoped_id
 from .documents import Documents
 from .documents import for_snapshot as documents_for_snapshot
 from .priority import notes_for_snapshot as action_notes_for_snapshot
-from .code import CodeStore
+from .repositories import RepositoryList, open_repositories
+from . import snapshots
+from .. import modules as modules_mod
+from ..modules import HubContext
 from .events import Events, topic_of
 from .notes import NoteError, NoteStore
 from .ask import Ask
@@ -49,7 +52,6 @@ from .tokens import PERMISSIONS, Tokens
 log = logging.getLogger("notesearch.hub")
 PUBLISH_EVERY = 5          # seconds between checks for changes to publish
 KEEP_SNAPSHOTS = 3
-MIN_SNAPSHOT_AGE_TO_DELETE = 600
 MAX_ITEMS_PER_POST = 500
 DOCUMENT_TEXT = "full1"     # what a document's search text is made of: summary + full text (part of its signature)
 TOKEN_KEY = "notesearch.token"  # ASGI scope: the access token a request (or the change it forwards) came through
@@ -80,13 +82,15 @@ def thread_of(item) -> str:
 class Publisher:
     """Writes a snapshot of everything that should be searched whenever something changed."""
 
-    def __init__(self, db: HubDB, notes: NoteStore, out: Path, code: CodeStore | None = None, notes_for=None):
-        self.db, self.notes, self.out, self.code = db, notes, out, code
+    def __init__(self, db: HubDB, notes: NoteStore, out: Path, repositories: RepositoryList | None = None,
+                 notes_for=None, modules=()):
+        """modules: those that publish snapshots of their own (each one's hub_publish runs in this loop)."""
+        self.db, self.notes, self.out, self.repositories = db, notes, out, repositories
+        self.modules = list(modules)
+        self.hub: HubContext | None = None  # the context the modules were started with
         self.notes_for = notes_for  # user -> their NoteStore; without it only the owner has notes (self.notes)
         self.notes_version = 0
         self.published = None
-        self.code_published = None
-        self.code_changed_at = 0.0
         self.wake = threading.Event()
         self._hashes: dict[str, tuple] = {}  # a note's file -> ((mtime_ns, size), md5)
 
@@ -131,7 +135,7 @@ class Publisher:
 
     def run(self):
         while True:
-            key = (self.db.version, self.notes_version, self.code.catalog_version if self.code else 0)
+            key = (self.db.version, self.notes_version, self.repositories.catalog_version if self.repositories else 0)
             if key != self.published or not (self.out / "CURRENT").exists():
                 try:
                     snap = self.publish()
@@ -139,39 +143,13 @@ class Publisher:
                     log.info("published sources snapshot %s", snap)
                 except Exception:
                     log.exception("publishing the sources snapshot failed")
-            if self.code:
-                self._maybe_publish_code()
+            for m in self.modules:
+                try:
+                    m.hub_publish(self.out)
+                except Exception:
+                    log.exception("module %s: publishing failed", m.id)
             self.wake.wait(PUBLISH_EVERY)
             self.wake.clear()
-
-    def _maybe_publish_code(self):
-        """Publish code.db when it changed and has been quiet for a moment (a sync sends many batches)."""
-        v = self.code.version
-        if v == self.code_published and (self.out / "code" / "CURRENT").exists():
-            return
-        if self.code.syncs and time.time() - self.code_changed_at < 300:
-            return  # a sync is in progress; publish when it ends (or after 5 minutes regardless)
-        try:
-            snaps = self.out / "code" / "snapshots"
-            snaps.mkdir(parents=True, exist_ok=True)
-            snap_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            tmp = snaps / f".{snap_id}"
-            tmp.mkdir()
-            self.code.publish(tmp)  # code.db and the search index
-            for root, dirs, files in os.walk(tmp):
-                os.chmod(root, 0o755)
-                for f in files:
-                    os.chmod(os.path.join(root, f), 0o644)
-            tmp.rename(snaps / snap_id)
-            new = self.out / "code" / ".CURRENT.tmp"
-            new.write_text(snap_id)
-            os.chmod(new, 0o644)
-            new.replace(self.out / "code" / "CURRENT")
-            self._prune(snaps, snap_id, keep=2)
-            self.code_published = v
-            log.info("published code snapshot %s", snap_id)
-        except Exception:
-            log.exception("publishing the code snapshot failed")
 
     def _notes_of(self, user: int):
         if self.notes_for:
@@ -184,10 +162,10 @@ class Publisher:
             key = json.loads(metadata or "{}").get("repo")
         except ValueError:
             key = None
-        if not key or not self.code:
+        if not key or not self.repositories:
             return False, "", None
         if (user, key) not in cache:
-            cache[(user, key)] = self.code.annotation(key, user)
+            cache[(user, key)] = self.repositories.annotation(key, user)
         a = cache[(user, key)]
         if not a or not a["searchable"]:
             return True, "", None  # allow-list: only repositories marked searchable
@@ -272,10 +250,7 @@ class Publisher:
 
     @staticmethod
     def _prune(snaps: Path, keep_id: str, keep: int = KEEP_SNAPSHOTS):
-        old = sorted(p for p in snaps.iterdir() if p.is_dir() and not p.name.startswith("."))
-        for p in old[:-keep]:
-            if p.name != keep_id and time.time() - p.stat().st_mtime > MIN_SNAPSHOT_AGE_TO_DELETE:
-                shutil.rmtree(p, ignore_errors=True)
+        snapshots.prune(snaps, keep_id, keep)
 
 
 def send_notification(url: str, title: str, text: str, click: str = "") -> None:
@@ -339,14 +314,16 @@ def _focus_check(priorities, settings_fn) -> None:
 
 
 def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: str, ingest_token: str,
-              code: CodeStore | None = None, reviews: Reviews | None = None,
+              repositories: RepositoryList | None = None, reviews: Reviews | None = None,
               priorities: Priorities | None = None, ask: Ask | None = None, day=None, for_user=None,
-              events: Events | None = None, mqtt=None) -> Starlette:
+              events: Events | None = None, mqtt=None, hub: HubContext | None = None) -> Starlette:
     """for_user(user) gives a person's services (notes, reviews, priorities, ask, day). Without it, the services
-    passed in are the owner's and no one else has any (tests). events: where changes are announced to open pages."""
+    passed in are the owner's and no one else has any (tests). events: where changes are announced to open pages.
+    The modules are the publisher's (already started with hub, the context they were given)."""
     events = events or Events()
     from . import mqtt as mqtt_mod
-    code = code or publisher.code
+    repositories = repositories or publisher.repositories
+    modules = publisher.modules
     admin_expected = f"Bearer {admin_token}".encode()
     ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
     owner = SimpleNamespace(notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
@@ -398,11 +375,11 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         db.seen_collector(collector, request.query_params.get("version", ""), request.query_params.get("platform", ""),
                           user)
         connectors = db.config_for(collector, user)
-        if code:
-            for c in connectors:
-                if c["type"] in ("github", "azure_devops"):
-                    c["code_repos"] = code.code_repos(c["name"], user)
-                    c["selected_repos"] = code.selected_repos(c["name"], user)
+        for c in connectors:
+            if repositories and c["type"] in ("github", "azure_devops"):
+                c["selected_repos"] = repositories.selected_repos(c["name"], user)
+            for m in modules:
+                c.update(m.collector_config(c, user))
         return JSONResponse({"collector": collector, "connectors": connectors})
 
     async def ingest_agent_config(request: Request):
@@ -411,7 +388,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         channels = [c.strip() for c in db.settings(U(request)).get("teams_channels") or [] if c.strip()]
         return JSONResponse({"teams_channels": channels})
 
-    # ------------------------------------------------------------ repositories and code (collectors)
+    # ------------------------------------------------------------ the repository list (collectors, Admin page)
 
     async def ingest_repos(request: Request):
         try:
@@ -424,56 +401,21 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                 return err("repos must be a list")
         except ValueError as e:
             return err(str(e))
-        n = await run_in_threadpool(code.discovered, connector, repos, U(request))
+        if not repositories:
+            return err("there is no repository list", 503)
+        n = await run_in_threadpool(repositories.discovered, connector, repos, U(request))
         return JSONResponse({"repos": n})
 
-    async def code_begin(request: Request):
-        try:
-            body = await body_json(request)
-            sync = code.begin(body.get("connector") or "", body.get("key") or "", str(body.get("commit") or ""),
-                              U(request))
-        except ValueError as e:
-            return err(str(e))
-        publisher.code_changed_at = time.time()
-        return JSONResponse({"sync": sync})
-
-    async def code_files(request: Request):
-        try:
-            body = await body_json(request)
-            files = body.get("files")
-            if not isinstance(files, list) or len(files) > 2000:
-                return err("files must be a list of at most 2000")
-            n = await run_in_threadpool(code.add_files, str(body.get("sync") or ""), files, U(request))
-        except ValueError as e:
-            return err(str(e))
-        publisher.code_changed_at = time.time()
-        return JSONResponse({"stored": n})
-
-    async def code_end(request: Request):
-        try:
-            body = await body_json(request)
-            r = await run_in_threadpool(code.end, str(body.get("sync") or ""), str(body.get("message") or ""),
-                                        U(request))
-        except ValueError as e:
-            return err(str(e))
-        publisher.wake.set()
-        return JSONResponse(r)
-
-    async def code_problem(request: Request):
-        try:
-            body = await body_json(request)
-        except ValueError as e:
-            return err(str(e))
-        code.code_problem(str(body.get("key") or ""), str(body.get("message") or ""), U(request))
-        return JSONResponse({"ok": True})
-
     async def admin_repos(request: Request):
-        return JSONResponse({"repos": await run_in_threadpool(code.repos, U(request))})
+        return JSONResponse({"repos": await run_in_threadpool(repositories.repos, U(request)) if repositories else []})
 
     async def admin_update_repos(request: Request):
         try:
             body = await body_json(request)
-            repos = await run_in_threadpool(code.update, body.get("keys") or [], body.get("changes") or {}, U(request))
+            if not repositories:
+                return err("there is no repository list", 503)
+            repos = await run_in_threadpool(repositories.update, body.get("keys") or [], body.get("changes") or {},
+                                            U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
@@ -595,7 +537,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     async def admin_overview(request: Request):
         user = U(request)
         connectors = db.connectors(user)
-        counts = code.repo_counts(user) if code else {}
+        counts = repositories.repo_counts(user) if repositories else {}
         for c in connectors:
             if c["type"] in ("github", "azure_devops"):
                 c["repos"] = counts.get(c["name"], {"found": 0, "chosen": 0})
@@ -1417,10 +1359,6 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/ingest/v1/delete", ingest_delete, methods=["POST"]),
         Route("/ingest/v1/status", ingest_status, methods=["POST"]),
         Route("/ingest/v1/repos", ingest_repos, methods=["POST"]),
-        Route("/ingest/v1/code/begin", code_begin, methods=["POST"]),
-        Route("/ingest/v1/code/files", code_files, methods=["POST"]),
-        Route("/ingest/v1/code/end", code_end, methods=["POST"]),
-        Route("/ingest/v1/code/problem", code_problem, methods=["POST"]),
         Route("/admin/repos", admin_repos, methods=["GET"]),
         Route("/admin/repos", admin_update_repos, methods=["PATCH"]),
         Route("/admin", admin_overview),
@@ -1514,6 +1452,12 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/tokens/{token_id}/changes", tokens_changes),
         Route("/changes", tokens_changes),
     ])
+    # each module's routes (collectors under /ingest/, so they get the ingest token's check below)
+    hub = hub or publisher.hub
+    if hub is not None:
+        hub.user_of, hub.body_json, hub.err = U, body_json, err
+        for m in modules:
+            app.router.routes.extend(m.hub_routes(hub))
 
     async def auth(scope, receive, send):
         if scope["type"] == "http" and scope["path"] != "/health":
@@ -1578,14 +1522,16 @@ def main() -> None:
     data = Path(os.environ.get("HUB_DATA_DIR", "/data"))
     out = Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))
     db = HubDB(data / "hub.db")
-    code = CodeStore(data / "code.db")
+    repositories = open_repositories(data / "code.db")  # the table moves to hub.db with organizations
     events = Events()
     # model calls go to the enricher with LLM_TOKEN, which can do nothing else there
     llm_token = os.environ.get("LLM_TOKEN", "")
     if len(llm_token) < 32 or llm_token == admin_token:
         raise SystemExit("LLM_TOKEN must be at least 32 characters and differ from ADMIN_TOKEN")
-    people = People(db, code, data, cfg, admin_token, events, llm_token=llm_token)
-    publisher = Publisher(db, None, out, code, notes_for=lambda user: people.get(user).notes)
+    people = People(db, repositories, data, cfg, admin_token, events, llm_token=llm_token)
+    modules = modules_mod.enabled()
+    publisher = Publisher(db, None, out, repositories, notes_for=lambda user: people.get(user).notes, modules=modules)
+    publisher.hub = start_modules(modules, data, db, repositories, publisher)
     people.publisher = publisher
     publisher.notes = people.get(OWNER).notes
     threading.Thread(target=publisher.run, name="publisher", daemon=True).start()
@@ -1601,11 +1547,21 @@ def main() -> None:
     bridges = Bridges(db, lambda user: people.get(user).priorities, Tokens(db), events)
     threading.Thread(target=bridges.run, name="mqtt", daemon=True).start()
     o = people.get(OWNER)
-    uvicorn.run(build_app(db, o.notes, publisher, admin_token, ingest_token, code, o.reviews, o.priorities, o.ask, o.day,
+    uvicorn.run(build_app(db, o.notes, publisher, admin_token, ingest_token, repositories, o.reviews, o.priorities,
+                          o.ask, o.day,
                           for_user=people.get, events=events, mqtt=bridges),
                 host="0.0.0.0",
                 port=int(os.environ.get("HUB_PORT", "8767")), log_level="warning", log_config=logs.uvicorn_config(),
                 timeout_graceful_shutdown=3)  # open live-update streams never end by themselves
+
+
+def start_modules(modules, data: Path, db: HubDB, repositories, publisher: Publisher) -> HubContext:
+    """Start each module in the hub (its store, its background work). Returns the context they were given."""
+    hub = HubContext(data=data, db=db, repositories=repositories, wake=publisher.wake.set)
+    for m in modules:
+        m.hub_start(hub)
+        log.info("module %s started", m.id)
+    return hub
 
 
 class People:
@@ -1616,9 +1572,9 @@ class People:
     theirs in Settings (my_names).
     """
 
-    def __init__(self, db: HubDB, code: CodeStore, data: Path, cfg, admin_token: str, events: Events | None = None,
-                 llm_token: str = ""):
-        self.db, self.code, self.data, self.cfg, self.admin_token = db, code, data, cfg, admin_token
+    def __init__(self, db: HubDB, repositories: RepositoryList, data: Path, cfg, admin_token: str,
+                 events: Events | None = None, llm_token: str = ""):
+        self.db, self.repositories, self.data, self.cfg, self.admin_token = db, repositories, data, cfg, admin_token
         self.llm_token = llm_token  # for the enricher's /llm/* routes (its only access there)
         self.events = events or Events()
         self.search_url = os.environ.get("SEARCH_URL", "http://notesearch-mcp:8765")
@@ -1651,7 +1607,7 @@ class People:
         names = cfg.owner_names if user == OWNER else []
         # calls carry the person (X-User-Id): to the search server with ADMIN_TOKEN, to the enricher's model calls
         # with LLM_TOKEN
-        reviews = Reviews(db, self.code, settings, lambda: db.connectors_with_secrets(user), search_url=self.search_url,
+        reviews = Reviews(db, self.repositories, settings, lambda: db.connectors_with_secrets(user), search_url=self.search_url,
                           search_token=self.admin_token, enricher_url=self.enricher_url, admin_token=self.llm_token,
                           user=user)
         threading.Thread(target=reviews.watch_loop, name=f"review-watcher-{user}", daemon=True).start()

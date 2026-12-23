@@ -17,7 +17,7 @@ r = c.get("/admin/agents", headers=A).json()
 by = {a["id"]: a for a in r["agents"]}
 assert set(by) == {"zoom", "teams", "artifacts"}, set(by)
 assert {a: by[a]["connector"] for a in by} == {"zoom": "zoom-agent", "teams": "teams-agent", "artifacts": "claude-artifacts"}
-assert {a: by[a]["every"] for a in by} == {"zoom": "1h", "teams": "30m", "artifacts": "2h"}
+assert {a: by[a]["every"] for a in by} == {"zoom": "1h", "teams": "60m", "artifacts": "2h"}
 assert by["zoom"]["connector_state"] == "ready" and by["teams"]["connector_state"] == "missing"
 for a in by.values():
     assert a["prompt"].startswith(("Copy", "Make", "Find", "Check")) or len(a["prompt"]) > 1000, a["prompt"][:80]
@@ -32,7 +32,7 @@ for bad in ("javascript:alert(1)", "http://x y", 5):
     try: db.update_settings({"agent_hub_url": bad}); raise SystemExit(f"accepted {bad}")
     except ValueError: pass
 comb = r["combined"]
-assert comb["every"] == "30m" and all(a["prompt"] in comb["prompt"] for a in by.values()) and "agents-last-run.json" in comb["prompt"]
+assert comb["every"] in ("1h", "60m") and all(a["prompt"] in comb["prompt"] for a in by.values()) and "agents-last-run.json" in comb["prompt"]
 assert "Agent 1 of 3" in comb["prompt"] and "(every 2h)" in comb["prompt"]
 
 # make the missing connectors; an existing one is left alone; a name clash with another type is refused

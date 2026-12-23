@@ -12,9 +12,10 @@ GET /api/v1/people?limit=
 GET /api/v1/notebooks
 GET /api/v1/sensitive                         documents the web UI blurs (may be sensitive), and ones you cleared
 GET /api/v1/action-items?days=&owner=&note_id=   next steps extracted from meetings, with owners
-GET /api/v1/repos                             searchable code repositories with aliases, project, version, status
-GET /api/v1/code/search?q=&repo=&path=&language=&words=1&facets=1&limit=
-GET /api/v1/code/file?repo=&path=&start=&end=
+GET /api/v1/modules                           the modules that run (code, ...): their menu entries and page scripts
+GET /api/v1/repos                             code module: searchable repositories with aliases, project, version
+GET /api/v1/code/search?q=&repo=&path=&language=&words=1&facets=1&limit=      code module
+GET /api/v1/code/file?repo=&path=&start=&end=                                code module
 GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher admin (forwarded; see ADMIN_ALLOWED)
 GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
 GET /api/v1/events                            live updates (Server-Sent Events): which part changed, never the data
@@ -30,11 +31,12 @@ import re
 from pathlib import Path
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import codesearch, core, users
+from . import core, users
+from . import modules as modules_mod
 from .core import QueryError
 
 UI_DIR = Path(__file__).parent / "ui"
@@ -141,23 +143,6 @@ def _action_items(request):
 
 def _link_candidates(request):
     return {"candidates": core.link_candidates(request.path_params["doc_id"], user=_u(request))}
-
-
-def _code_search(request):
-    p = request.query_params
-    return codesearch.search(p.get("q", ""), p.get("repo") or None, p.get("path") or None, p.get("language") or None,
-                             _int(p.get("limit"), "limit", 20), user=_u(request), facets=_flag(p.get("facets")),
-                             whole_words=_flag(p.get("words")))
-
-
-def _code_file(request):
-    p = request.query_params
-    return codesearch.read_file(p.get("repo", ""), p.get("path", ""), _int(p.get("start"), "start", None),
-                                _int(p.get("end"), "end", None), user=_u(request))
-
-
-def _repos(request):
-    return {"repos": codesearch.repos(user=_u(request))}
 
 
 def _collector_zip(request: Request):
@@ -445,14 +430,34 @@ import mimetypes
 mimetypes.add_type("application/manifest+json", ".webmanifest")  # the app manifest (installing NoteSearch as an app)
 
 
+def _module_script(m) -> Path | None:
+    return m.package_dir / "ui" / m.ui_script if m.ui_script and m.package_dir else None
+
+
 def ui_version() -> str:
-    """A fingerprint of the page's own files: it changes when a deploy changes the page, not with server-only changes."""
+    """A fingerprint of the page's own files (the modules' scripts included): it changes when a deploy changes the
+    page, not with server-only changes."""
     digest = hashlib.sha256()
-    for name in ("index.html", "app.js", "style.css", "sw.js"):
-        path = UI_DIR / name
+    paths = [UI_DIR / name for name in ("index.html", "app.js", "style.css", "sw.js")]
+    paths += [p for p in map(_module_script, modules_mod.enabled()) if p]
+    for path in paths:
         if path.exists():
             digest.update(path.read_bytes())
     return digest.hexdigest()[:12]
+
+
+def _modules(request):
+    """The modules that run, for the web UI: their menu entries and scripts."""
+    return {"modules": [m.describe() for m in modules_mod.enabled()]}
+
+
+async def _module_ui(request):
+    """A module's page script (modules/<id>.js), from its package."""
+    m = modules_mod.get(request.path_params["module_id"])
+    path = _module_script(m) if m else None
+    if not path or not path.is_file():
+        return JSONResponse({"error": "no such module script"}, 404)
+    return FileResponse(path, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
 
 
 UI_VERSION = ui_version()
@@ -484,14 +489,16 @@ def routes() -> list:
         Route("/notebooks", _json(_notebooks)),
         Route("/action-items", _json(_action_items)),
         Route("/transcripts/{doc_id}/candidates", _json(_link_candidates)),
-        Route("/code/search", _json(_code_search)),
-        Route("/code/file", _json(_code_file)),
-        Route("/repos", _json(_repos)),
+        Route("/modules", _json(_modules)),
         Route("/collector.zip", _collector_zip),
         Route("/admin/{path:path}", _admin, methods=["GET", "PATCH", "POST"]),
         Route("/events", _events),
         Route("/version", _json(lambda request: {"ui": UI_VERSION})),
         Route("/hub/{path:path}", _hub, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
     ]
+    server = modules_mod.ServerContext(request_user=_u, json=_json, int=_int, flag=_flag)
+    for m in modules_mod.enabled():
+        api.extend(m.rest_routes(server))
     return [Route("/api/v1", _json(_index)),  # without the trailing slash, which the mount below does not match
-            Mount("/api/v1", routes=api), Mount("/", app=UIFiles(directory=UI_DIR, html=True), name="ui")]
+            Mount("/api/v1", routes=api), Route("/modules/{module_id}.js", _module_ui),
+            Mount("/", app=UIFiles(directory=UI_DIR, html=True), name="ui")]

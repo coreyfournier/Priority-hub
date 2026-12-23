@@ -32,7 +32,7 @@ from starlette.testclient import TestClient  # noqa: E402
 
 from notesearch.hub.app import Publisher, build_app  # noqa: E402
 from notesearch.hub.ask import Ask  # noqa: E402
-from notesearch.hub.code import CodeStore  # noqa: E402
+from notesearch.hub.repositories import open_repositories  # noqa: E402
 from notesearch.hub.events import Events, topic_of  # noqa: E402
 from notesearch.hub.notes import NoteStore  # noqa: E402
 from notesearch.hub.priority import Priorities  # noqa: E402
@@ -95,7 +95,7 @@ ok(topic_of("GET", "/notes") is None and topic_of("POST", "/notes") == "notes"
 db = HubDB(ROOT / "hub" / "hub.db")
 db.conn.execute("INSERT INTO users (id, name, is_admin, created) VALUES (2, 'Priya', 0, ?)", (time.time(),))
 db.conn.commit()
-code = CodeStore(ROOT / "hub" / "code.db")
+repos = open_repositories(ROOT / "hub" / "code.db")
 services = {}
 
 
@@ -103,7 +103,7 @@ def svc(user):
     if user not in services:
         st = lambda: db.settings(user)
         n = NoteStore(ROOT / "hub" / f"notes-{user}", None)
-        rv = Reviews(db, code, st, lambda: db.connectors_with_secrets(user), "", "", "", "", user=user)
+        rv = Reviews(db, repos, st, lambda: db.connectors_with_secrets(user), "", "", "", "", user=user)
         pr = Priorities(db, st, "", "", "", "", [], rv, user=user)
         services[user] = SimpleNamespace(notes=n, reviews=rv, priorities=pr, ask=Ask(db, st, "", "", "", "", pr, user=user),
                                          day=None)
@@ -111,8 +111,8 @@ def svc(user):
 
 
 events = Events()
-pub = Publisher(db, None, ROOT / "hub-pub", code, notes_for=lambda u: svc(u).notes)
-hub_app = build_app(db, svc(1).notes, pub, ADMIN, "i" * 40, code, for_user=svc, events=events)
+pub = Publisher(db, None, ROOT / "hub-pub", repos, notes_for=lambda u: svc(u).notes)
+hub_app = build_app(db, svc(1).notes, pub, ADMIN, "i" * 40, repos, for_user=svc, events=events)
 client = TestClient(hub_app)
 as1 = {"Authorization": f"Bearer {ADMIN}", "X-User-Id": "1"}
 as2 = {"Authorization": f"Bearer {ADMIN}", "X-User-Id": "2"}

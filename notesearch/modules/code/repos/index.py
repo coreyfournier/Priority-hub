@@ -4,7 +4,7 @@ Two interfaces: CodeIndexWriter (the hub keeps it in step with code.db as collec
 with each code snapshot) and CodeIndexReader (the search server finds candidate files in a published copy). Today both
 are Tantivy: path and content are cut into lowercase trigrams, so a term matches files holding all of its trigrams,
 ranked by BM25 with the path weighted above the content. Trigrams anywhere in a file can come from different places,
-so a candidate is only a candidate: the caller confirms the term really is in the file (codesearch.py).
+so a candidate is only a candidate: the caller confirms the term really is in the file (modules/code/search.py).
 """
 from __future__ import annotations
 
