@@ -1071,7 +1071,7 @@ class Reviews:
         with httpx.Client(timeout=60, trust_env=False) as client:
             pr = host.fetch(client, ref)
             pr["conventions"] = self._conventions(client, host, ref, pr)
-        repo = self.repositories.repo(ref["key"], self.user) if self.repositories else None
+        repo = self.repositories.find(ref["key"], self.user) if self.repositories else None
         for k in [k for k, v in cache.items() if time.time() - v["at"] >= PREPARED_SECONDS]:
             del cache[k]
         cache[key] = {"at": time.time(), "pr": pr, "repo": repo, "summary": None}
@@ -1576,7 +1576,7 @@ class Reviews:
                 host = self._host(ref)
                 self._update(review_id, step="reading the pull request")
                 pr = host.fetch(client, ref)
-                repo = self.repositories.repo(ref["key"], self.user) if self.repositories else None
+                repo = self.repositories.find(ref["key"], self.user) if self.repositories else None
                 pr_view = {k: pr[k] for k in ("title", "description", "author", "url", "source_branch",
                                               "target_branch", "state", "work_items")}
                 pr_view["files"] = [{"path": f["path"], "status": f["status"]} for f in pr["files"]]
@@ -1854,8 +1854,8 @@ class Reviews:
                                 "date": "", "people": [], "url": f["url"], "repo": f["repo"], "path": f["path"],
                                 "query": q, "text": text})
         if repo and self.repositories and sources.get("code"):
-            related = [r for r in self.repositories.repos(self.user) if r["searchable"] and r["key"] != repo["key"] and repo["project"]
-                       and r["project"].lower() == repo["project"].lower()]
+            related = [r for r in self.repositories.repos(repo["org"]) if r["searchable"] and r["key"] != repo["key"]
+                       and repo["project"] and r["project"].lower() == repo["project"].lower()]
             for r in related[:5]:
                 context.append({"label": f"S{len(context) + 1}", "kind": "repository", "title": r["label"],
                                 "date": "", "people": [], "query": "same project",

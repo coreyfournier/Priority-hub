@@ -12,13 +12,15 @@ def register(mcp, tools: ServerContext) -> None:
     def list_repos(ctx: Context = None) -> str:
         """List the user's searchable code repositories: name, aliases (earlier or informal names), project, version
         (e.g. v1 vs v2), status (active, legacy, deprecated, archived), duplicates across GitHub and Azure DevOps, the
-        indexed branch and the user's description. Use it to pick the right repository before search_code."""
+        indexed branch and the user's description. Use it to pick the right repository before search_code. When the
+        user is in more than one organization, each repository says which one it belongs to."""
         rows = tools.call(codesearch.repos, user=tools.user(ctx))
         if not rows:
             return "No repositories are searchable yet."
+        several = len({r["org"] for r in rows}) > 1
         lines = []
         for r in rows:
-            bits = [f"- {r['label']} [{r['key']}]"]
+            bits = [f"- {r['label']} [{r['key']}]"] + ([f"organization: {r['org_name'] or r['org']}"] if several else [])
             if r["project"]:
                 bits.append(f"project: {r['project']} {r['version']}".strip())
             if r["status"] != "active":
@@ -38,7 +40,7 @@ def register(mcp, tools: ServerContext) -> None:
 
     @mcp.tool()
     def search_code(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
-                    limit: int = 10, whole_words: bool = False, ctx: Context = None) -> str:
+                    limit: int = 10, whole_words: bool = False, org: str | None = None, ctx: Context = None) -> str:
         """Search the indexed code of the user's repositories for files containing all the given terms (exact
         substrings, case-insensitive; each term needs 3+ characters; "quote phrases"; OR in capitals and parentheses
         for alternatives: "(TransferService OR PaymentService) Retry"). Good for identifiers, config keys,
@@ -57,9 +59,10 @@ def register(mcp, tools: ServerContext) -> None:
             language: Optional language, e.g. C#, TypeScript, Python, SQL.
             limit: Maximum number of files (1-50).
             whole_words: Only files where each term is a whole word of an identifier (leave out partial matches).
+            org: Optional organization (name or id), when the user is in more than one.
         """
         r = tools.call(codesearch.search, query, repo, path, language, limit, user=tools.user(ctx),
-                       whole_words=whole_words)
+                       whole_words=whole_words, org=org)
         if not r["results"]:
             return "No files matched. Try fewer terms, a different spelling of the identifier, or no repository filter."
         out = []
@@ -79,7 +82,7 @@ def register(mcp, tools: ServerContext) -> None:
 
     @mcp.tool()
     def read_code_file(repo: str, path: str, start_line: int | None = None, end_line: int | None = None,
-                       ctx: Context = None) -> str:
+                       org: str | None = None, ctx: Context = None) -> str:
         """Read a file (or a range of lines) from an indexed repository, e.g. after search_code.
 
         Args:
@@ -87,8 +90,9 @@ def register(mcp, tools: ServerContext) -> None:
             path: The file's path in the repository.
             start_line: Optional first line.
             end_line: Optional last line.
+            org: Optional organization (name or id), when the repository is in more than one of the user's.
         """
-        f = tools.call(codesearch.read_file, repo, path, start_line, end_line, user=tools.user(ctx))
+        f = tools.call(codesearch.read_file, repo, path, start_line, end_line, user=tools.user(ctx), org=org)
         numbered = "\n".join(f"{f['start'] + i:>5}  {t}" for i, t in enumerate(f["text"].split("\n")))
         return (f"{f['repo_label']}: {f['path']} (lines {f['start']}-{f['end']} of {f['lines']}) | {f['url']}\n"
                 f"```{(f['language'] or '').lower()}\n{numbered}\n```")
@@ -100,12 +104,13 @@ def routes(tools: ServerContext) -> list:
         return codesearch.search(p.get("q", ""), p.get("repo") or None, p.get("path") or None,
                                  p.get("language") or None, tools.int(p.get("limit"), "limit", 20),
                                  user=tools.request_user(request), facets=tools.flag(p.get("facets")),
-                                 whole_words=tools.flag(p.get("words")))
+                                 whole_words=tools.flag(p.get("words")), org=p.get("org") or None)
 
     def code_file(request):
         p = request.query_params
         return codesearch.read_file(p.get("repo", ""), p.get("path", ""), tools.int(p.get("start"), "start", None),
-                                    tools.int(p.get("end"), "end", None), user=tools.request_user(request))
+                                    tools.int(p.get("end"), "end", None), user=tools.request_user(request),
+                                    org=p.get("org") or None)
 
     def repos(request):
         return {"repos": codesearch.repos(user=tools.request_user(request))}

@@ -72,7 +72,7 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
   The collectors' `INGEST_TOKEN` is the owner's.
 - **Storage:** every per-person table has a `user_id` column, and every query filters on it: hub.db (items,
   connectors and their status, settings, reviews and rules, Focus state and notes, questions, Day links, reports),
-  code.db (repositories and files: two people can have the same repository) and the search index (documents,
+  code.db (files, by organization: see "Organizations") and the search index (documents,
   sections, people, notebooks, and a `user_id` field in Tantivy). A PR review's events and threads, and a section's
   links, belong to their parent row. The query layer (`core.py`, `modules/code/search.py`) takes `user=` as a required
   keyword, so a caller can't leave it out.
@@ -98,6 +98,33 @@ is one person, the owner (user 1, an admin), and every request is theirs. Signin
 - **Converting:** on start-up, each table from before users is rebuilt with `user_id` (`notesearch/persistence/sqlite_migrate.py`): its
   rows become the owner's and shared settings move to user 0, in one transaction per module. The search index is
   rebuilt from scratch instead (its schema version changed); enrichment results are kept, so nothing is recomputed.
+
+## Organizations
+
+Shared data, such as code, belongs to an organization, so it is collected once and everyone in the organization
+uses it (`hub/repos/orgs.py`, `notesearch/access.py`, Settings > Organizations).
+
+- **Members:** a person can be in several organizations, as an admin or a member in each. A hub admin makes
+  organizations and adds people; an organization's admins add and remove its members, choose its repositories and set
+  their aliases, projects and branches. Being an admin of one organization says nothing about another. An
+  organization keeps at least one admin.
+- **What belongs to one:** the repository list (`hub/repositories.py`, in hub.db) and each module's data (the code
+  module's files, code_state and index entries are keyed by organization). Notes, connectors, PRs, issues, review
+  requests, Focus and settings stay each person's own.
+- **Connectors:** a GitHub or Azure DevOps connector collects for one organization (its `organization` setting; 0 is
+  the person's first organization where they're an admin). The repositories it lists go there, its collector gets
+  that organization's chosen ones, and the code it fetches is that organization's. Repository rows record whose
+  connector found them, since connector names are only unique per person.
+- **Scopes:** modules ask `access` for a person's scope instead of using their user id: the organizations they see,
+  the ones they manage, and (empty for now) an allow-list of resources per kind and the kinds of attributes they may
+  not see. Restricting someone to some repositories, or hiding attributes such as PII flags, fills those from grants
+  without changing callers. The hub works scopes out from hub.db; the search server reads `access.json`, which the
+  hub publishes (organizations, members, hub admins) whenever they change.
+- **Code search:** covers every organization the person is in; each result says whose. The same repository in two
+  organizations is told apart by its ref (`<org>:<key>`), and reading a file that is in both asks which (`org`).
+- **From before organizations:** on start-up the hub moves code.db's per-person repository list to hub.db: the
+  owner's rows to the first organization, anyone else's to an organization made for them with them as its admin.
+  The code module then moves its files to those organizations and the indexing state to `code_state`.
 
 ## Access tokens and the change log
 
@@ -361,8 +388,8 @@ appears anywhere else.
 
 | Database | Interfaces and SQLite implementations | Chosen in |
 |---|---|---|
-| `hub.db` | `hub/repos/`: hub (items, connectors, settings, users), Focus, reviews, Ask, documents, tokens and the change log, chat summaries, day links, activities, reports, items (read side) | `hub/repos/__init__.py` (`HubDB.repo(name)`) |
-| `code.db` | `hub/repos/repositories.py` (the core's repository list), `modules/code/repos/store.py` (the code module's files), `modules/code/repos/snapshot.py` (read by code search) | `hub/repositories.py`, `modules/code/hub.py` |
+| `hub.db` | `hub/repos/`: hub (items, connectors, settings, users), organizations, the repository list, Focus, reviews, Ask, documents, tokens and the change log, chat summaries, day links, activities, reports, items (read side) | `hub/repos/__init__.py` (`HubDB.repo(name)`) |
+| `code.db` | `modules/code/repos/store.py` (the code module's files and indexing state), `modules/code/repos/snapshot.py` (read by code search; the snapshot adds the repository list) | `modules/code/hub.py` |
 | search indexes | `repos/notes_search.py` (notes: written by the indexer, read by search), `modules/code/repos/index.py` (code: written by the hub, read by code search); Tantivy today | `indexer.py` and `searchindex.py`; `modules/code/hub.py` and `modules/code/search.py` |
 | `enrich.db` | `enrich/repos/enrich.py` | `enrich/db.py` |
 | `notes.db` | `repos/notes.py` (the indexer's working copy), `repos/notes_snapshot.py` (published copies) | `indexer.py`, `searchindex.py` |

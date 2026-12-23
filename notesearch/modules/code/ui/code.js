@@ -8,13 +8,17 @@
     const q = params.get("q") || "", repo = params.get("repo") || "", path = params.get("path") || "", language = params.get("lang") || "";
     const wholeWords = params.get("words") === "1";
     if (!repoCache) repoCache = await api("/repos").then(r => r.repos).catch(() => []);
+    // in more than one organization: each repository and file says whose
+    // a repository in two of your organizations is named with its organization (its ref), as search names it
+    const ident = r => repoCache.filter(x => x.key === r.key).length > 1 ? r.ref : r.key;
+    const orgBadge = name => new Set(repoCache.map(r => r.org)).size > 1 && name ? h("span", { class: "badge" }, name) : null;
     const input = h("input", { type: "search", name: "q", value: q, placeholder: "Identifiers or text, e.g. TransferService FailOpen", autocomplete: "off", "aria-label": "Search code",
       title: "Every word must be in the file. OR (in capitals) for alternatives, parentheses to group: (TransferService OR PaymentService) FailOpen" });
     const groups = {};
     for (const r of repoCache) (groups[r.project || "Other repositories"] ||= []).push(r);
     const repoSel = h("select", { name: "repo" }, h("option", { value: "" }, "All repositories"),
       Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([g, rs]) => h("optgroup", { label: g },
-        rs.map(r => h("option", { value: r.key, selected: r.key === repo }, `${r.label}${r.status !== "active" ? ` (${r.status})` : ""} · ${r.full_name}`)))));
+        rs.map(r => h("option", { value: ident(r), selected: ident(r) === repo }, `${r.label}${r.status !== "active" ? ` (${r.status})` : ""} · ${r.full_name}${ident(r) === r.ref ? ` · ${r.org_name}` : ""}`)))));
     const form = h("form", { onsubmit: e => { e.preventDefault(); go("code", Object.fromEntries(new FormData(form))); } },
       h("div", { class: "searchbar" }, input, h("button", { class: "btn primary", type: "submit" }, "Search code")),
       h("div", { class: "filters" },
@@ -33,8 +37,8 @@
     if (!q) {
       input.focus();
       out.replaceChildren(h("div", { class: "panel-title" }, "Searchable repositories"),
-        h("ul", { class: "results" }, repoCache.map(r => h("li", { class: "card", onclick: () => { repoSel.value = r.key; input.focus(); } },
-          h("div", { class: "card-title" }, r.label, h("span", { class: "heading" }, ` · ${r.full_name}`)),
+        h("ul", { class: "results" }, repoCache.map(r => h("li", { class: "card", onclick: () => { repoSel.value = ident(r); input.focus(); } },
+          h("div", { class: "card-title" }, r.label, h("span", { class: "heading" }, ` · ${r.full_name}`), " ", orgBadge(r.org_name)),
           h("div", { class: "meta" }, r.project ? h("span", null, `${r.project} ${r.version}`.trim()) : null,
             r.status !== "active" ? h("span", { class: "badge warn" }, r.status) : null,
             h("span", null, `branch ${r.branch || r.default_branch}`), h("span", null, r.files ? `${num(r.files)} files` : "not indexed yet"),
@@ -52,7 +56,7 @@
         facets || "",
         h("ul", { class: "results" }, r.results.map(f => h("li", { class: "card code-card" },
           h("div", { class: "card-title" }, h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(f.repo, f.path, f.snippets[0]?.line, words); } }, f.path)),
-          h("div", { class: "meta" }, h("span", { class: "badge meaning" }, f.repo_label),
+          h("div", { class: "meta" }, h("span", { class: "badge meaning" }, f.repo_label), orgBadge(f.org_name),
             f.project ? h("span", null, `${f.project} ${f.version}`.trim()) : null,
             f.status !== "active" ? h("span", { class: "badge warn" }, f.status) : null,
             f.language ? h("span", null, f.language) : null,

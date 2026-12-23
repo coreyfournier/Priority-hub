@@ -9,9 +9,9 @@ from typing import Protocol
 
 
 class CodeSnapshotRepository(Protocol):
-    def repos(self, user: int) -> list[dict]: ...  # by project, then name
-    def files_by_ids(self, user: int, ids: list[int]) -> dict[int, dict]: ...  # id -> repo, path, language, content
-    def file(self, user: int, repo: str, path: str) -> dict | None: ...  # repo, path, language, content
+    def repos(self, orgs: list[int]) -> list[dict]: ...  # these organizations', by project, then name
+    def files_by_ids(self, orgs: list[int], ids: list[int]) -> dict[int, dict]: ...  # id -> org_id, repo, path, ...
+    def file(self, org: int, repo: str, path: str) -> dict | None: ...  # org_id, repo, path, language, content
     def close(self) -> None: ...
 
 
@@ -23,18 +23,21 @@ class SqliteCodeSnapshot:
     def close(self) -> None:
         self.conn.close()
 
-    def repos(self, user: int) -> list[dict]:
-        return [dict(r) for r in self.conn.execute("SELECT * FROM repos WHERE user_id = ? ORDER BY lower(project), "
-                                                   "lower(full_name)", (user,))]
+    def repos(self, orgs: list[int]) -> list[dict]:
+        if not orgs:
+            return []
+        return [dict(r) for r in self.conn.execute(
+            f"SELECT * FROM repos WHERE org_id IN ({','.join('?' * len(orgs))}) ORDER BY lower(project), "
+            "lower(full_name), org_id", tuple(orgs))]
 
-    def files_by_ids(self, user: int, ids: list[int]) -> dict[int, dict]:
-        if not ids:
+    def files_by_ids(self, orgs: list[int], ids: list[int]) -> dict[int, dict]:
+        if not ids or not orgs:
             return {}
         return {r["id"]: dict(r) for r in self.conn.execute(
-            f"SELECT id, repo, path, language, content FROM files WHERE user_id = ? AND id IN ({','.join('?' * len(ids))})",
-            (user, *ids))}
+            f"SELECT id, org_id, repo, path, language, content FROM files WHERE org_id IN ({','.join('?' * len(orgs))}) "
+            f"AND id IN ({','.join('?' * len(ids))})", (*orgs, *ids))}
 
-    def file(self, user: int, repo: str, path: str) -> dict | None:
-        r = self.conn.execute("SELECT repo, path, language, content FROM files WHERE user_id = ? AND repo = ? AND "
-                              "path = ?", (user, repo, path)).fetchone()
+    def file(self, org: int, repo: str, path: str) -> dict | None:
+        r = self.conn.execute("SELECT org_id, repo, path, language, content FROM files WHERE org_id = ? AND repo = ? "
+                              "AND path = ?", (org, repo, path)).fetchone()
         return dict(r) if r else None

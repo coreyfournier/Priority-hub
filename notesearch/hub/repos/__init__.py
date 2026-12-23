@@ -10,7 +10,9 @@ from .digests import DigestRepository, SqliteDigests  # noqa: F401
 from .documents import DocumentRepository, SqliteDocuments  # noqa: F401
 from .focus import FocusRepository, SqliteFocus  # noqa: F401
 from .items import ItemRepository, SqliteItems  # noqa: F401
+from .orgs import OrgRepository, SqliteOrgs  # noqa: F401
 from .reports import ReportRunRepository, SqliteReportRuns  # noqa: F401
+from .repositories import RepositoryList, SqliteRepositoryList  # noqa: F401
 from .reviews import ReviewRepository, SqliteReviews  # noqa: F401
 from .tokens import SqliteTokens, TokenRepository  # noqa: F401
 from .vault import SqliteVault, VaultRepository  # noqa: F401
@@ -23,6 +25,8 @@ SQLITE = {
     "documents": SqliteDocuments,
     "focus": SqliteFocus,
     "items": SqliteItems,
+    "orgs": SqliteOrgs,
+    "repositories": SqliteRepositoryList,
     "report_runs": SqliteReportRuns,
     "reviews": SqliteReviews,
     "tokens": SqliteTokens,

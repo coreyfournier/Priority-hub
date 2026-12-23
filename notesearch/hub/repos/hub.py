@@ -29,6 +29,7 @@ class HubRepository(Protocol):
     def users(self) -> list[dict]: ...
     def user(self, user: int) -> dict | None: ...
     def rename_user(self, user: int, name: str) -> dict: ...
+    def add_user(self, name: str) -> dict: ...  # a new person (not an admin); they join organizations separately
     def settings(self, user: int = OWNER) -> dict: ...
     def update_settings(self, changes: dict, user: int = OWNER) -> dict: ...
     def set_link(self, transcript_id: str, section_id: str, action: str, user: int = OWNER) -> None: ...
@@ -218,6 +219,15 @@ class SqliteHub:
 
     def user(self, user: int) -> dict | None:
         return next((u for u in self.users() if u["id"] == user), None)
+
+    def add_user(self, name: str) -> dict:
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
+            raise ValueError("a person's name must be 1-80 characters")
+        with self.lock:
+            user = self.conn.execute("INSERT INTO users (name, is_admin, created) VALUES (?, 0, ?)",
+                                     (name.strip(), time.time())).lastrowid
+            self.conn.commit()
+        return self.user(user)
 
     def rename_user(self, user: int, name: str) -> dict:
         if not isinstance(name, str) or len(name.strip()) > 80:

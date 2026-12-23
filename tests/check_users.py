@@ -117,7 +117,7 @@ ok(len(odb.recent_items(None, 10, user=1)) == 1, "a second start-up converts not
 db = HubDB(ROOT / "hub" / "hub.db")
 db.conn.execute("INSERT INTO users (id, name, is_admin, created) VALUES (2, 'Priya', 0, ?)", (time.time(),))
 db.conn.commit()
-repos = open_repositories(ROOT / "hub" / "code.db")
+repos = open_repositories(db)
 services = {}
 
 
@@ -207,12 +207,14 @@ ok(client.get(f"/notes/{n1['id']}", headers=as2).status_code == 404 and client.g
    "new notes are your own")
 
 # code: the same repository for two people
-repos.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}], 1)
-repos.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}], 2)
-repos.update(["github:acme/app"], {"searchable": True, "aliases": ["Mine"]}, 1)
-ok(repos.repo("github:acme/app", 2)["aliases"] == [] and not repos.repo("github:acme/app", 2)["searchable"],
+priyas = db.repo("orgs").create("Contoso")["id"]  # each person's own organization
+db.repo("orgs").set_member(priyas, 2, "admin")
+repos.discovered(1, "github", 1, [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}])
+repos.discovered(priyas, "github", 2, [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"}])
+repos.update(1, ["github:acme/app"], {"searchable": True, "aliases": ["Mine"]})
+ok(repos.find("github:acme/app", 2)["aliases"] == [] and not repos.find("github:acme/app", 2)["searchable"],
    "the same repository is separate per person")
-s1 = code.begin("github", "github:acme/app", "c1", 1)
+s1 = code.begin(1, "github", "github:acme/app", "c1", 1)
 code.add_files(s1, [{"path": "a.py", "content": "owner_secret = 1"}], 1)
 code.end(s1, "", 1)
 try:

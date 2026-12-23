@@ -76,12 +76,12 @@ def fake_llm(self, client, prompt, system, model, max_tokens, purpose, endpoint=
 host = FakeHost()
 Reviews._host = lambda self, ref: host
 Reviews._llm = fake_llm
-class FakeCode:  # the repository catalog: how repository-scoped rules know the PR's repository
-    def repo(self, key, user):
-        return {"key": key, "project": "", "label": "o/r", "full_name": "o/r", "version": "", "description": "", "status": ""}
+class FakeRepositories:  # the repository list: how repository-scoped rules know the PR's repository
+    def find(self, key, user):
+        return {"key": key, "org": 1, "project": "", "label": "o/r", "full_name": "o/r", "version": "", "description": "", "status": ""}
 
 
-rv = Reviews(db, FakeCode(), lambda: db.settings(OWNER), lambda: [], search_url="http://127.0.0.1:9", search_token="",
+rv = Reviews(db, FakeRepositories(), lambda: db.settings(OWNER), lambda: [], search_url="http://127.0.0.1:9", search_token="",
              enricher_url="http://127.0.0.1:9", admin_token="", user=OWNER)
 
 # ------------------------------------------------------------------ 1. settings

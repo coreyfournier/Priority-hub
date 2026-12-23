@@ -41,8 +41,16 @@ class CodeModule(Module):
 
     def collector_config(self, connector, user):
         if self.hub and connector.get("type") in ("github", "azure_devops"):
-            return {"code_repos": self.hub.store.code_repos(connector["name"], user)}
+            return {"code_repos": self.hub.code_repos(connector, user)}
         return {}
+
+    def repo_details(self, org, repos):
+        if self.hub:
+            state = self.hub.store.state(org)
+            for r in repos:
+                s = state.get(r["key"], {})
+                r.update({k: s.get(k, d) for k, d in (("indexed_commit", ""), ("indexed_branch", ""),
+                          ("indexed_at", None), ("files", 0), ("bytes", 0), ("code_message", ""))})
 
     # the search server
     def mcp_tools(self, mcp, tools):

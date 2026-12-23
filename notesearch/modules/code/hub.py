@@ -13,6 +13,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ...hub import snapshots
+from ...hub.repositories import connector_org, org_for_legacy_user
 from .. import HubContext
 
 log = logging.getLogger("notesearch.hub")
@@ -21,18 +22,19 @@ QUIET_SECONDS = 300  # a sync in progress: publish when it ends, or after this l
 KEEP_SNAPSHOTS = 2
 
 
-def open_store(repositories):
-    """The implementations in use: files in SQLite (code.db, beside the repository list), searched through a Tantivy
-    index in the folder beside it."""
+def open_store(path: Path, repositories, org_of_legacy_user=None):
+    """The implementations in use: files in SQLite (code.db), searched through a Tantivy index in the folder beside
+    it."""
     from .repos.index import TantivyCodeIndex
     from .repos.store import SqliteCodeStore
-    return SqliteCodeStore(repositories, TantivyCodeIndex(Path(repositories.path).parent / "code-index"))
+    return SqliteCodeStore(path, repositories, TantivyCodeIndex(path.parent / "code-index"), org_of_legacy_user)
 
 
 class CodeHub:
     def __init__(self, hub: HubContext, store=None):
         self.hub = hub
-        self.store = store or open_store(hub.repositories)
+        self.store = store or open_store(hub.data / "code.db", hub.repositories,
+                                         lambda user: org_for_legacy_user(hub.db, user))
         self.published = None
         self.changed_at = 0.0
 
@@ -44,8 +46,11 @@ class CodeHub:
         async def begin(request):
             try:
                 body = await hub.body_json(request)
-                sync = store.begin(body.get("connector") or "", body.get("key") or "", str(body.get("commit") or ""),
-                                   hub.user_of(request))
+                user, connector = hub.user_of(request), body.get("connector") or ""
+                org = connector_org(hub.db, connector, user)
+                if org is None:
+                    return hub.err("you aren't in an organization, so there is nowhere to keep code", 403)
+                sync = store.begin(org, connector, body.get("key") or "", str(body.get("commit") or ""), user)
             except ValueError as e:
                 return hub.err(str(e))
             self.changed_at = time.time()
@@ -78,7 +83,13 @@ class CodeHub:
                 body = await hub.body_json(request)
             except ValueError as e:
                 return hub.err(str(e))
-            store.code_problem(str(body.get("key") or ""), str(body.get("message") or ""), hub.user_of(request))
+            user, key = hub.user_of(request), str(body.get("key") or "")
+            if body.get("connector"):
+                org = connector_org(hub.db, str(body["connector"]), user)
+            else:  # a collector from before organizations: the repository's organization among the person's
+                org = (hub.repositories.find(key, user) or {}).get("org")
+            if org is not None:
+                store.code_problem(org, key, str(body.get("message") or ""))
             return JSONResponse({"ok": True})
 
         return [Route("/ingest/v1/code/begin", begin, methods=["POST"]),
@@ -87,6 +98,10 @@ class CodeHub:
                 Route("/ingest/v1/code/problem", problem, methods=["POST"])]
 
     # ------------------------------------------------------------ the code snapshot
+
+    def code_repos(self, connector: dict, user: int) -> list[dict]:
+        org = connector_org(self.hub.db, connector["name"], user)
+        return self.store.code_repos(org, connector["name"], user) if org is not None else []
 
     def publish(self, out: Path) -> None:
         """Publish code.db and the index when either (or the repository list) changed and has been quiet for a moment

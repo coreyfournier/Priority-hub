@@ -12,6 +12,7 @@ import threading
 import urllib.parse
 from pathlib import Path
 
+from ... import access
 from ...core import QueryError
 from .repos.index import TantivyCodeSearch
 from .repos.snapshot import SqliteCodeSnapshot
@@ -114,24 +115,26 @@ def _whole_words(row: dict, terms: list[str]) -> bool:
     return all(word_match(t, row["path"]) or word_match(t, row["content"]) for t in terms)
 
 
-def _matching_files(user: int, terms: list[str], repos: list[str], path: str | None, language: str | None,
+def _matching_files(user: int, terms: list[str], refs: list[str], path: str | None, language: str | None,
                     need: int, accept=None) -> list[dict]:
-    """Up to need files that really contain every term (in the path or the content), best first. The index finds
-    candidates by trigrams, which can come from different places in a file: each is confirmed here."""
+    """Up to need files that really contain every term (in the path or the content), best first; refs are the
+    repositories ("<org>:<key>"). The index finds candidates by trigrams, which can come from different places in a
+    file: each is confirmed here. Each file comes with its ref."""
     search, code = _search_index(), _db()
+    orgs = list(access.scope(user).orgs)
     lowered = [t.lower() for t in terms]
     in_path = _path_filter(path)
     out, offset, batch = [], 0, max(need * 3, 60)
     while len(out) < need and offset < 5000:
-        candidates = search.candidates(user, terms, repos, language, batch, offset)
-        files = code.files_by_ids(user, [i for i, _ in candidates])
+        candidates = search.candidates(refs, terms, language, batch, offset)
+        files = code.files_by_ids(orgs, [i for i, _ in candidates])
         for file_id, score in candidates:
             f = files.get(file_id)  # gone since the index was published
             if not f or not in_path(f["path"]):
                 continue
             text, where = f["content"].lower(), f["path"].lower()
             if all(t in text or t in where for t in lowered) and (accept is None or accept(f)):
-                out.append({**f, "score": score})
+                out.append({**f, "ref": f"{f['org_id']}:{f['repo']}", "score": score})
                 if len(out) >= need:
                     break
         if len(candidates) < batch:
@@ -149,36 +152,53 @@ def _repo_dict(r) -> dict:
     return d
 
 
-def repos(include_hidden: bool = False, *, user: int) -> list[dict]:
-    """The user's catalog: searchable repositories (all when include_hidden), with what they said about them."""
+def repos(include_hidden: bool = False, *, user: int, org: str | int | None = None) -> list[dict]:
+    """The repositories of the person's organizations (one organization's with org: its id or name): searchable ones
+    (all when include_hidden), with what their admins said about them. Each has its organization (org, org_name) and
+    its ref ("<org>:<key>"), which tells apart the same repository in two organizations."""
+    scope = access.scope(user)
+    orgs = list(scope.orgs)
+    if org not in (None, ""):
+        want = str(org).strip().lower()
+        orgs = [o for o in orgs if str(o) == want or scope.org_names.get(o, "").lower() == want]
+        if not orgs:
+            raise QueryError(f"You aren't in an organization {org!r}.", 404)
     with _lock:
-        rows = _db().repos(user)
+        rows = _db().repos(orgs)
     out = []
     for r in map(_repo_dict, rows):
         if not include_hidden and not r["searchable"]:
             continue
-        out.append({k: r[k] for k in ("key", "label", "full_name", "host", "aliases", "description", "project",
-                                      "version", "status", "same_as", "branch", "default_branch", "web_url",
-                                      "indexed_commit", "files", "searchable", "index_code", "source_description")})
+        d = {k: r[k] for k in ("key", "label", "full_name", "host", "aliases", "description", "project",
+                               "version", "status", "same_as", "branch", "default_branch", "web_url",
+                               "indexed_commit", "files", "searchable", "index_code", "source_description")}
+        d.update(org=r["org_id"], org_name=scope.org_names.get(r["org_id"], ""), ref=f"{r['org_id']}:{r['key']}")
+        out.append(d)
     return out
 
 
-def _resolve(repo: str | None, user: int) -> list[str] | None:
-    """Repository keys matching a name, alias, project or 'project version' (e.g. "transfer service v2")."""
+def _ident(r: dict, catalog: dict) -> str:
+    """What names a repository to the person: its key, or its ref when another organization has the same key."""
+    return r["ref"] if sum(1 for x in catalog.values() if x["key"] == r["key"]) > 1 else r["key"]
+
+
+def _resolve(repo: str | None, user: int, org=None) -> list[str] | None:
+    """Refs of the repositories matching a name, alias, project, 'project version' (e.g. "transfer service v2"),
+    key or ref; all of them (org: in one organization) when repo is empty and org isn't."""
     if not repo:
-        return None
+        return [r["ref"] for r in repos(user=user, org=org)] if org not in (None, "") else None
     want = repo.strip().lower()
-    keys = []
-    for r in repos(user=user):
-        names = [r["key"], r["full_name"], r["full_name"].rsplit("/", 1)[-1], r["label"], *r["aliases"]]
+    refs = []
+    for r in repos(user=user, org=org):
+        names = [r["ref"], r["key"], r["full_name"], r["full_name"].rsplit("/", 1)[-1], r["label"], *r["aliases"]]
         if r["project"]:
             names += [r["project"], f"{r['project']} {r['version']}".strip()]
         names = [n.lower() for n in names if n]
         if want in names or any(want in n for n in names):
-            keys.append(r["key"])
-    if not keys:
+            refs.append(r["ref"])
+    if not refs:
         raise QueryError(f"No searchable repository matches {repo!r}. list_repos shows the names and aliases.", 404)
-    return keys
+    return refs
 
 
 def _terms(query: str) -> list[str]:
@@ -278,7 +298,7 @@ FACET_FILES = 300  # facets count at most this many matching files ("300+")
 
 def _facets(user: int, groups: list[list[str]], catalog: dict, path: str | None, words_only: bool = False) -> dict:
     """Matching files counted per repository and per language, most first, over every searchable repository and
-    language (so another one can be picked): {"repo": [[key, label, files]], "language": [[name, files]],
+    language (so another one can be picked): {"repo": [[key or ref, label, files]], "language": [[name, files]],
     "capped": bool}. A file matching several alternatives counts once."""
     rows, seen = [], set()
     for terms in groups:
@@ -290,16 +310,18 @@ def _facets(user: int, groups: list[list[str]], catalog: dict, path: str | None,
                 seen.add(r["id"]); rows.append(r)
     by_repo, by_lang = {}, {}
     for r in rows[:FACET_FILES]:
-        by_repo[r["repo"]] = by_repo.get(r["repo"], 0) + 1
+        by_repo[r["ref"]] = by_repo.get(r["ref"], 0) + 1
         if r["language"]:
             by_lang[r["language"]] = by_lang.get(r["language"], 0) + 1
     most = lambda d: sorted(d.items(), key=lambda kv: (-kv[1], kv[0]))
-    return {"repo": [[k, catalog[k]["label"], n] for k, n in most(by_repo)],
+    label = lambda r: f"{r['label']} ({r['org_name']})" if _ident(r, catalog) == r["ref"] else r["label"]
+    return {"repo": [[_ident(catalog[k], catalog), label(catalog[k]), n] for k, n in most(by_repo)],
             "language": [[k, n] for k, n in most(by_lang)], "capped": len(rows) >= FACET_FILES}
 
 
 def search(query: str, repo: str | None = None, path: str | None = None, language: str | None = None,
-           limit: int = 20, context: int = 2, *, user: int, facets: bool = False, whole_words: bool = False) -> dict:
+           limit: int = 20, context: int = 2, *, user: int, facets: bool = False, whole_words: bool = False,
+           org: str | int | None = None) -> dict:
     """Files containing every term (case-insensitive; terms need 3+ characters), best first, with the matching
     lines. Files where each term is a whole word of an identifier (SSN in EmployeeSsn) come before files where it is
     only part of one (SSN in className), which are marked match: "partial"; whole_words leaves those out.
@@ -310,13 +332,14 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
         raise QueryError("Search for at least one word of 3 or more characters (e.g. a function or class name)"
                          + (" in each alternative." if len(groups) > 1 else "."))
     if len(groups) > 1:
-        return _search_any(groups, repo, path, language, limit, context, user=user, facets=facets, whole_words=whole_words)
+        return _search_any(groups, repo, path, language, limit, context, user=user, facets=facets,
+                           whole_words=whole_words, org=org)
     terms = groups[0]
     long_terms = [t for t in terms if len(t) >= 3]
     limit = max(1, min(int(limit), 50))
-    keys = _resolve(repo, user)
-    catalog = {r["key"]: r for r in repos(user=user)}
-    allowed = [k for k in (keys or catalog) if k in catalog]
+    refs = _resolve(repo, user, org)
+    catalog = {r["ref"]: r for r in repos(user=user)}
+    allowed = [k for k in (refs or catalog) if k in catalog]
     extra = {}
     if facets and catalog:
         with _lock:
@@ -360,9 +383,10 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
             last_end = end
             if len(windows) >= 4:
                 break
-        r = catalog[row["repo"]]
+        r = catalog[row["ref"]]
         results.append({
-            "repo": r["key"], "repo_label": r["label"], "project": r["project"], "version": r["version"],
+            "repo": _ident(r, catalog), "repo_label": r["label"], "org": r["org"], "org_name": r["org_name"],
+            "project": r["project"], "version": r["version"],
             "status": r["status"], "path": row["path"], "language": row["language"],
             "url": _file_url(r, row["path"], hits[0] + 1 if hits else None),
             "matches": len(hits), "match": "word" if row["whole"] else "partial", "in_path": in_path,
@@ -374,7 +398,7 @@ def search(query: str, repo: str | None = None, path: str | None = None, languag
 
 
 def _search_any(groups: list[list[str]], repo, path, language, limit, context, *, user: int, facets: bool,
-                whole_words: bool) -> dict:
+                whole_words: bool, org=None) -> dict:
     """search() for each alternative, merged: whole-word matches first, then the order the alternatives were written
     in; a file found by several shows the lines of all of them. Facets count each file once."""
     limit = max(1, min(int(limit), 50))
@@ -382,7 +406,7 @@ def _search_any(groups: list[list[str]], repo, path, language, limit, context, *
     for n, terms in enumerate(groups):
         quote = lambda t: '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'  # each term searched as written
         for r in search(" ".join(quote(t) for t in terms), repo, path, language, limit, context,
-                        user=user, whole_words=whole_words)["results"]:
+                        user=user, whole_words=whole_words, org=org)["results"]:
             key = (r["repo"], r["path"])
             if key not in found:
                 found[key] = {**r, "_rank": (r["match"] != "word", n, len(order))}
@@ -400,27 +424,36 @@ def _search_any(groups: list[list[str]], repo, path, language, limit, context, *
         del r["_rank"]
     out = {"results": results, "total": len(results)}
     if facets:
-        catalog = {r["key"]: r for r in repos(user=user)}
+        catalog = {r["ref"]: r for r in repos(user=user)}
         if catalog:
             with _lock:
                 out["facets"] = _facets(user, groups, catalog, path, whole_words)
     return out
 
 
-def read_file(repo: str, path: str, start: int | None = None, end: int | None = None, *, user: int) -> dict:
-    keys = _resolve(repo, user)
+def read_file(repo: str, path: str, start: int | None = None, end: int | None = None, *, user: int,
+              org: str | int | None = None) -> dict:
+    refs = _resolve(repo, user, org)
+    catalog = {r["ref"]: r for r in repos(user=user)}
     with _lock:
-        row = None
-        for k in keys:
-            row = _db().file(user, k, path.strip().lstrip("/"))
-            if row:
-                break
-    if not row:
+        found = []
+        for ref in refs:
+            o, key = ref.split(":", 1)
+            row = _db().file(int(o), key, path.strip().lstrip("/"))
+            if row and not any(f["org_id"] == row["org_id"] for f in found):
+                found.append(row)
+    if not found:
         raise QueryError(f"No file {path} in {repo}.", 404)
+    if len(found) > 1:
+        names = ", ".join(catalog[f"{f['org_id']}:{f['repo']}"]["org_name"] or str(f["org_id"]) for f in found)
+        raise QueryError(f"{path} is in {repo} in more than one of your organizations ({names}); say which with org.",
+                         409)
+    row = found[0]
     lines = row["content"].splitlines()
     s = max(1, int(start or 1))
     e = min(len(lines), int(end or len(lines)))
-    r = {x["key"]: x for x in repos(user=user)}[row["repo"]]
-    return {"repo": r["key"], "repo_label": r["label"], "path": row["path"], "language": row["language"],
+    r = catalog[f"{row['org_id']}:{row['repo']}"]
+    return {"repo": _ident(r, catalog), "repo_label": r["label"], "org": r["org"], "org_name": r["org_name"],
+            "path": row["path"], "language": row["language"],
             "lines": len(lines), "start": s, "end": e, "text": "\n".join(lines[s - 1:e]),
             "url": _file_url(r, row["path"], s)}

@@ -95,7 +95,7 @@ ok(topic_of("GET", "/notes") is None and topic_of("POST", "/notes") == "notes"
 db = HubDB(ROOT / "hub" / "hub.db")
 db.conn.execute("INSERT INTO users (id, name, is_admin, created) VALUES (2, 'Priya', 0, ?)", (time.time(),))
 db.conn.commit()
-repos = open_repositories(ROOT / "hub" / "code.db")
+repos = open_repositories(db)
 services = {}
 
 

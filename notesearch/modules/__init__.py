@@ -13,6 +13,7 @@ What a module can give, every part optional:
 | | hub_routes(hub) | Starlette routes: collectors under /ingest/v1/..., the UI under /admin/... or /<id>/... |
 | | hub_publish(out) | called by the publisher's loop; write a snapshot when something changed |
 | | collector_config(connector, user) | extra keys for a connector's settings sent to collectors |
+| | repo_details(org, repos) | adds its fields to the repository list's rows for the Settings page (code: files) |
 | search server | mcp_tools(mcp, tools) | register MCP tools (tools is a ServerContext) |
 | | mcp_instructions | a sentence about its tools, added to the MCP server's instructions |
 | | rest_routes(tools) | routes under /api/v1 |
@@ -91,6 +92,7 @@ class Module:
     def hub_routes(self, hub: HubContext) -> list: return []
     def hub_publish(self, out: Path) -> None: ...
     def collector_config(self, connector: dict, user: int) -> dict: return {}
+    def repo_details(self, org: int, repos: list[dict]) -> None: ...
 
     def mcp_tools(self, mcp, tools: ServerContext) -> None: ...
     def rest_routes(self, tools: ServerContext) -> list: return []

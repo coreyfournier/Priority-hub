@@ -2,6 +2,7 @@
 required, trigrams that only come together by chance left out, the path weighted above the content, the filters,
 each person's code their own, the index kept in step as files arrive and go, rebuilt after a restart in the middle of
 a sync, and code.db from before (with SQLite's full-text table) moved over."""
+import json
 import os
 import sqlite3
 import tempfile
@@ -13,7 +14,9 @@ os.environ.update(HUB_PUBLISHED_DIR=str(ROOT / "pub"), CODE_LOCAL_DIR=str(ROOT /
 
 from notesearch.modules.code import search as codesearch  # noqa: E402
 from notesearch.core import QueryError  # noqa: E402
+from notesearch import access  # noqa: E402
 from notesearch.hub.repositories import open_repositories  # noqa: E402
+from notesearch.hub.store import HubDB  # noqa: E402
 from notesearch.modules.code.hub import open_store  # noqa: E402
 
 checks = 0
@@ -37,19 +40,33 @@ def publish(code):
     (ROOT / "pub" / "code" / "CURRENT").write_text(snap)
 
 
+ORG = {1: 1, 2: 2}  # each person's organization
+
+
 def sync(code, key, files, user=1):
-    s = code.begin("github", key, "c1", user)
+    s = code.begin(ORG[user], "github", key, "c1", user)
     code.add_files(s, files, user)
     return code.end(s, "", user)
 
 
-repos = open_repositories(ROOT / "hub" / "code.db")
-code = open_store(repos)
+def publish_access(db):
+    (ROOT / "pub").mkdir(exist_ok=True)
+    (ROOT / "pub" / access.ACCESS_FILE).write_text(json.dumps(access.access_document(db)))
+
+
+db = HubDB(ROOT / "hub" / "hub.db")
+priya = db.add_user("Priya Shah")["id"]
+assert priya == 2
+db.repo("orgs").create("Contoso")  # organization 2: Priya's
+db.repo("orgs").set_member(2, 2, "admin")
+publish_access(db)
+repos = open_repositories(db)
+code = open_store(ROOT / "hub" / "code.db", repos)
 wait_ready(code)
 for user in (1, 2):
-    repos.discovered("github", [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"},
-                               {"key": "github:acme/lib", "full_name": "acme/lib", "name": "lib"}], user)
-    repos.update(["github:acme/app", "github:acme/lib"], {"searchable": True, "index_code": True}, user)
+    repos.discovered(ORG[user], "github", user, [{"key": "github:acme/app", "full_name": "acme/app", "name": "app"},
+                               {"key": "github:acme/lib", "full_name": "acme/lib", "name": "lib"}])
+    repos.update(ORG[user], ["github:acme/app", "github:acme/lib"], {"searchable": True, "index_code": True})
 sync(code, "github:acme/app", [
     {"path": "src/users.py", "language": "Python", "content": "def getUserById(user_id):\n    return db.get(user_id)\n"},
     {"path": "src/other.py", "language": "Python", "content": "user = 1\nherby = 2  # all the trigrams are here, but apart\n"},
@@ -89,30 +106,47 @@ ok(found("UserBy") == [("github:acme/lib", "lib/UserByIdCache.cs")], "changed an
 ok(found("AccountBy") == [("github:acme/app", "src/users.py")], "changed files are found by their new text")
 
 # a repository no longer searchable: its code goes, from the index too
-repos.update(["github:acme/lib"], {"searchable": False}, 1)
+repos.update(1, ["github:acme/lib"], {"searchable": False})
 publish(code)
 ok(found("UserBy") == [], "a repository taken out of search")
 
 # a restart in the middle of a sync: the index no longer matches code.db, so it is rebuilt
-s = code.begin("github", "github:acme/app", "c2", 1)
+s = code.begin(1, "github", "github:acme/app", "c2", 1)
 code.add_files(s, [{"path": "src/new.py", "content": "def freshFunction(): pass\n"}], 1)
 code.index.delete_repo(1, "github:acme/app")  # as if the index lost what it had been sent
 code.conn.close()
-repos.conn.close()
-repos = open_repositories(ROOT / "hub" / "code.db")
-code = open_store(repos)
+code = open_store(ROOT / "hub" / "code.db", repos)
 wait_ready(code)
 ok(code.index.count() == code.conn.execute("SELECT count(*) FROM files").fetchone()[0], "rebuilt from code.db")
 publish(code)
 ok(found("freshFunction") == [("github:acme/app", "src/new.py")], "and searchable again")
 
-# code.db from before: its SQLite full-text table and triggers go, and the index is built from the files
+# code.db from before organizations (and before the search index moved out): its SQLite full-text table and triggers
+# go, the repository list moves to hub.db (each person's to their organization, settings kept), files go to the
+# organization, the indexing state to code_state, and the index is built from the files
 old = ROOT / "old" / "code.db"
 old.parent.mkdir()
 conn = sqlite3.connect(old)
-from notesearch.hub.repos.repositories import SCHEMA as REPOS_SCHEMA  # noqa: E402
-from notesearch.modules.code.repos.store import SCHEMA  # noqa: E402
-conn.executescript(REPOS_SCHEMA + SCHEMA)
+conn.executescript("""
+CREATE TABLE repos (user_id INTEGER NOT NULL, key TEXT NOT NULL, connector TEXT NOT NULL, host TEXT NOT NULL,
+    full_name TEXT NOT NULL, name TEXT NOT NULL, web_url TEXT NOT NULL DEFAULT '', default_branch TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0, fork INTEGER NOT NULL DEFAULT 0, source_description TEXT NOT NULL DEFAULT '',
+    pushed_at TEXT NOT NULL DEFAULT '', external TEXT NOT NULL DEFAULT '{}', first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL, searchable INTEGER NOT NULL DEFAULT 0, index_code INTEGER NOT NULL DEFAULT 1,
+    aliases TEXT NOT NULL DEFAULT '[]', description TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', same_as TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '', indexed_commit TEXT NOT NULL DEFAULT '', indexed_branch TEXT NOT NULL DEFAULT '',
+    indexed_at REAL, files INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+    code_message TEXT NOT NULL DEFAULT '', PRIMARY KEY (user_id, key));
+CREATE TABLE files (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, repo TEXT NOT NULL, path TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL, content TEXT NOT NULL, sync TEXT NOT NULL DEFAULT '',
+    UNIQUE (user_id, repo, path));
+INSERT INTO repos (user_id, key, connector, host, full_name, name, first_seen, last_seen, searchable, aliases,
+    indexed_commit, indexed_branch, files) VALUES
+    (1, 'github:acme/app', 'gh', 'github', 'acme/app', 'app', 1, 1, 1, '["Shop"]', 'abc', 'main', 1),
+    (2, 'github:acme/app', 'gh', 'github', 'acme/app', 'app', 1, 1, 0, '[]', '', '', 0);
+INSERT INTO files (user_id, repo, path, language, size, content) VALUES (2, 'github:acme/app', 'y.py', 'Python', 5, 'x=1');
+""")
 conn.executescript("""
 CREATE VIRTUAL TABLE files_fts USING fts5(path, content, content='files', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
@@ -123,13 +157,29 @@ conn.execute("INSERT INTO files (user_id, repo, path, language, size, content) V
              "'Python', 10, 'legacyThing = 1')")
 conn.commit()
 conn.close()
-moved = open_store(open_repositories(old))
+olddb = HubDB(ROOT / "old" / "hub.db")
+olddb.conn.execute("INSERT INTO users (id, name, is_admin, created) VALUES (2, 'Sam Rivera', 0, 1)")
+olddb.conn.commit()
+oldrepos = open_repositories(olddb, legacy=old)
+moved = open_store(old, oldrepos, lambda u: {1: 1}.get(u) or olddb.repo("orgs").org_of_origin(u))
 wait_ready(moved)
 names = {r[0] for r in moved.conn.execute("SELECT name FROM sqlite_master")}
 ok("files_fts" not in names and "files_ai" not in names, "the old full-text table and triggers are gone", names)
-ok(moved.index.count() == 1, "the index is built from the files already there")
+ok("repos" not in names and "code_state" in names, "code.db's list is gone; its indexing state is in code_state", names)
+ok(moved.index.count() == 2, "the index is built from the files already there")
+sams = olddb.repo("orgs").org_of_origin(2)
+ok(sams and sams != 1 and [m["role"] for m in olddb.repo("orgs").members(sams)] == ["admin"],
+   "another person's data goes to an organization made for them, with them as its admin", sams)
+mine = oldrepos.repo("github:acme/app", 1)
+ok(mine and mine["aliases"] == ["Shop"] and mine["searchable"] and mine["connector_user"] == 1,
+   "the owner's list is the first organization's, settings kept", mine)
+ok(not oldrepos.repo("github:acme/app", sams)["searchable"], "theirs is their organization's")
+ok(moved.state(1)["github:acme/app"]["indexed_commit"] == "abc", "indexing state kept", moved.state(1))
+ok(moved.conn.execute("SELECT org_id FROM files WHERE path = 'y.py'").fetchone()[0] == sams,
+   "their files are their organization's")
+ok(open_repositories(olddb, legacy=old).repo("github:acme/app", 1)["aliases"] == ["Shop"], "moving happens once")
 # facets: confirmed matches per repository and language, over every repository and language
-repos.update(["github:acme/lib"], {"searchable": True, "index_code": True}, 1)
+repos.update(1, ["github:acme/lib"], {"searchable": True, "index_code": True})
 sync(code, "github:acme/lib", [{"path": "lib/UserByIdCache.cs", "language": "C#", "content": "class Cache {}\n"}])
 sync(code, "github:acme/app", [
     {"path": "src/users.py", "language": "Python", "content": "def getUserById(user_id): pass\n"},

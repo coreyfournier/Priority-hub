@@ -1193,7 +1193,7 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["homeassistant", "Home Assistant"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["orgs", "Organizations"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["homeassistant", "Home Assistant"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
 const ADMIN_ONLY = new Set(["ai", "spend", "storage", "system"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
@@ -1212,6 +1212,7 @@ async function viewAdmin() {
   if (section === "storage") return root.replaceChildren(nav, storageCard());
   if (section === "agents") return root.replaceChildren(nav, ...(await agentsCards()));
   if (section === "tokens") return root.replaceChildren(nav, ...(await tokensCards()));
+  if (section === "orgs") return root.replaceChildren(nav, ...(await orgsCards()));
   if (section === "system") return root.replaceChildren(nav, await systemCard(root, nav));
   if (section === "homeassistant") return root.replaceChildren(nav, await homeAssistantCard());
   let config, endpoints, cloud, status, models;
@@ -2974,7 +2975,8 @@ async function sourcesCard() {
   const rows = hub.connectors.map(c => connectorRow(c, hub, editor, s, repos));
   // repositories whose connector was deleted
   const names = new Set(hub.connectors.map(c => c.name));
-  const orphans = repos.filter(r => !names.has(r.connector));
+  const orphans = repos.filter(r => r.mine && !names.has(r.connector));
+  const others = repos.filter(r => !r.mine);  // found by someone else's connector in one of your organizations
   const collectors = hub.collectors.length
     ? hub.collectors.map(c => h("div", { class: "muted small" }, `${c.name}: last checked in ${ago(c.last_seen)} · ${c.platform || "unknown system"}`))
     : [h("div", { class: "muted small" }, "No collector has checked in yet.")];
@@ -2994,6 +2996,8 @@ async function sourcesCard() {
     rows.length ? h("div", { class: "conn-list" }, rows) : h("p", { class: "muted" }, "No connectors yet."),
     orphans.length ? h("details", { class: "conn-repos" }, h("summary", null, `Repositories from removed connectors (${num(orphans.length)})`),
       reposPanel(orphans, repos)) : null,
+    others.length ? h("details", { class: "conn-repos" }, h("summary", null, `Repositories others in your organizations found (${num(others.length)})`),
+      reposPanel(others, repos)) : null,
     h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => connectorForm(editor, hub, null) }, "Add a connector")),
     editor,
     h("h3", { class: "sub-h" }, "Recently received"), await recentItems());
@@ -3022,7 +3026,7 @@ function connectorRow(c, hub, editor, settings, repos = []) {
       : h("details", { class: "conn-repos", open: !!choose },
           h("summary", null, choose ? h("b", null, `Repositories: ${num(rc.found)} found, none chosen yet`) : `Repositories · ${num(rc.chosen)} of ${num(rc.found)} collected`),
           choose ? h("div", { class: "alert info" }, "Nothing is collected from them until you tick the ones you want.") : null,
-          reposPanel(repos.filter(r => r.connector === c.name), repos))) : null,
+          reposPanel(repos.filter(r => r.mine && r.connector === c.name), repos))) : null,
     h("div", { class: "row" },
       h("label", { class: "inline" }, h("input", { type: "checkbox", checked: searched, onchange: async e => {
         try { await send("PATCH", `${HUB}/admin/settings`, { index_connectors: { [c.name]: e.target.checked } }); flash(note, "Saved"); }
@@ -3144,7 +3148,9 @@ function connectorForm(editor, hub, existing) {
       ...Object.entries(t.settings).map(([k, def]) => {
         const v = current[k] ?? def;
         let input;
-        if (typeof def === "boolean") input = h("input", { type: "checkbox", checked: v });
+        if (k === "organization") input = h("select", null, h("option", { value: 0 }, "My first organization"),
+          (hub.orgs || []).map(o => h("option", { value: o.id, selected: o.id === v }, `${o.name}${o.role === "admin" ? "" : " (member)"}`)));
+        else if (typeof def === "boolean") input = h("input", { type: "checkbox", checked: v });
         else if (Array.isArray(def)) input = h("input", { value: v.join(", "), size: 40 });
         else if (typeof def === "number") input = h("input", { type: "number", value: v });
         else input = h("input", { value: v, size: 40 });
@@ -3209,6 +3215,42 @@ async function recentItems() {
   } catch (err) { return h("p", { class: "error" }, err.message); }
 }
 
+// ---------------------------------------------------------------- admin: organizations
+
+// Settings › Organizations: who is in each organization (code and other shared data are the organization's). A hub
+// admin makes organizations and adds people; an organization's admins manage its members.
+async function orgsCards() {
+  let d, users = [];
+  try { d = await api(`${HUB}/admin/orgs`); } catch (err) { return [h("div", { class: "error" }, err.message)]; }
+  try { users = (await api(`${HUB}/admin/users`)).users; } catch { /* only admins see everyone */ }
+  const redraw = () => viewAdmin();
+  const cards = d.orgs.map(o => {
+    const note = h("span", { class: "save-note" });
+    const call = async (method, path, body) => { try { await send(method, `${HUB}/admin/orgs/${o.id}${path}`, body); redraw(); } catch (err) { flash(note, err.message, false); } };
+    const name = h("input", { value: o.name, size: 30, disabled: !o.admin });
+    const inOrg = new Set(o.members.map(m => m.user));
+    const who = h("select", null, users.filter(u => !inOrg.has(u.id)).map(u => h("option", { value: u.id }, u.name || `Person ${u.id}`)));
+    const role = h("select", null, h("option", { value: "member" }, "member"), h("option", { value: "admin" }, "admin"));
+    return card(o.name, `${o.members.length} member${o.members.length === 1 ? "" : "s"}. Members see the organization's code and other shared data; its admins also manage its members and its repositories' settings.`,
+      o.admin ? h("div", { class: "row" }, h("label", null, "Name", name), h("button", { class: "btn small", onclick: () => call("PATCH", "", { name: name.value }) }, "Rename"), note) : null,
+      h("table", { class: "plain" }, h("tbody", null, o.members.map(m => h("tr", null,
+        h("td", null, m.name || `Person ${m.user}`),
+        h("td", null, o.admin ? h("select", { onchange: e => call("PUT", `/members/${m.user}`, { role: e.target.value }) },
+          ["member", "admin"].map(r => h("option", { value: r, selected: r === m.role }, r))) : m.role),
+        h("td", null, o.admin ? h("button", { class: "btn small", onclick: () => confirm(`Take ${m.name || "this person"} out of ${o.name}?`) && call("DELETE", `/members/${m.user}`) }, "Remove") : null))))),
+      o.admin && who.options.length ? h("div", { class: "row" }, h("label", null, "Add", who), h("label", null, "as", role),
+        h("button", { class: "btn small", onclick: () => call("PUT", `/members/${who.value}`, { role: role.value }) }, "Add")) : null);
+  });
+  if (!d.hub_admin) return cards.length ? cards : [h("p", { class: "muted" }, "You aren't in an organization yet. An admin adds you.")];
+  const note = h("span", { class: "save-note" });
+  const orgName = h("input", { placeholder: "e.g. Contoso", size: 24 });
+  const person = h("input", { placeholder: "e.g. Sam Rivera", size: 24 });
+  const act = fn => async () => { try { await fn(); redraw(); } catch (err) { flash(note, err.message, false); } };
+  return [...cards, card("Add", "New organizations, and new people (then add them to an organization above). People sign in once sign-in is set up.",
+    h("div", { class: "row" }, h("label", null, "Organization", orgName), h("button", { class: "btn small", onclick: act(() => send("POST", `${HUB}/admin/orgs`, { name: orgName.value })) }, "Make it")),
+    h("div", { class: "row" }, h("label", null, "Person", person), h("button", { class: "btn small", onclick: act(() => send("POST", `${HUB}/admin/users`, { name: person.value })) }, "Add them"), note))];
+}
+
 // ---------------------------------------------------------------- admin: repositories
 
 // mine: this connector's repositories; all: every repository (for "same as")
@@ -3230,7 +3272,11 @@ function reposPanel(mine, all) {
   const bulk = on => async () => {
     const shown = visible();
     if (!shown.length || !confirm(`${on ? "Collect" : "Stop collecting"} ${shown.length} repositor${shown.length === 1 ? "y" : "ies"}?`)) return;
-    try { await send("PATCH", `${HUB}/admin/repos`, { keys: shown.map(r => r.key), changes: { searchable: on } }); flash(note, "Saved"); viewAdmin(); }
+    try {
+      for (const org of new Set(shown.filter(r => r.can_edit).map(r => r.org)))
+        await send("PATCH", `${HUB}/admin/repos`, { org, keys: shown.filter(r => r.can_edit && r.org === org).map(r => r.key), changes: { searchable: on } });
+      flash(note, "Saved"); viewAdmin();
+    }
     catch (err) { flash(note, err.message, false); }
   };
   return h("div", { class: "repos-panel" },
@@ -3250,22 +3296,24 @@ function repoRow(r, keys, all) {
   const version = h("input", { value: r.version, placeholder: "v1, v2…", size: 5 });
   const branch = h("input", { value: r.branch, placeholder: r.default_branch || "default", size: 12 });
   const status = h("select", null, ["active", "legacy", "deprecated", "archived"].map(s => h("option", { value: s, selected: s === r.status }, s)));
-  const sameAs = h("select", null, h("option", { value: "" }, "—"), all.filter(o => o.key !== r.key).map(o => h("option", { value: o.key, selected: o.key === r.same_as }, `${o.label} (${o.full_name})`)));
+  const sameAs = h("select", null, h("option", { value: "" }, "—"), all.filter(o => o.key !== r.key && o.org === r.org).map(o => h("option", { value: o.key, selected: o.key === r.same_as }, `${o.label} (${o.full_name})`)));
   const desc = h("textarea", { rows: 2, placeholder: "What it is, what replaced it, how it relates to other repositories" });
   desc.value = r.description;
   const qnote = h("span", { class: "save-note" });
   const quick = h("input", { type: "checkbox", checked: r.searchable, title: "Collect this repository's pull requests, issues and code",
     onclick: e => e.stopPropagation(), onchange: async () => {
       try {
-        await send("PATCH", `${HUB}/admin/repos`, { keys: [r.key], changes: { searchable: quick.checked } });
+        await send("PATCH", `${HUB}/admin/repos`, { org: r.org, keys: [r.key], changes: { searchable: quick.checked } });
         r.searchable = searchable.checked = quick.checked;
         flash(qnote, quick.checked ? "Collected from the next run" : "No longer collected");
       } catch (err) { flash(qnote, err.message, false); quick.checked = !quick.checked; }
     } });
-  const code = r.files ? `${num(r.files)} files from ${r.indexed_commit.slice(0, 7)}${r.indexed_at ? ", " + ago(r.indexed_at) : ""}` : (r.searchable && r.index_code ? "waiting for the next connector run" : "not indexed");
+  if (!r.can_edit) for (const el of [quick, searchable, indexCode, aliases, project, version, branch, status, sameAs, desc]) el.disabled = true;
+  const code = r.files ? `${num(r.files)} files from ${(r.indexed_commit || "").slice(0, 7)}${r.indexed_at ? ", " + ago(r.indexed_at) : ""}` : (r.searchable && r.index_code ? "waiting for the next connector run" : "not indexed");
   return h("details", { class: "repo" + (r.searchable ? " on" : "") },
     h("summary", null,
-      h("span", { class: "repo-name" }, quick, " ", h("span", { class: "badge" }, r.host === "ado" ? "ADO" : "GitHub"), " ", h("b", null, r.label), h("span", { class: "muted" }, ` ${r.full_name}`)),
+      h("span", { class: "repo-name" }, quick, " ", h("span", { class: "badge" }, r.host === "ado" ? "ADO" : "GitHub"), " ", h("b", null, r.label), h("span", { class: "muted" }, ` ${r.full_name}`),
+        r.org_name ? h("span", { class: "badge", title: r.can_edit ? "Its organization" : "Its organization (only its admins change it)" }, r.org_name) : null),
       h("span", { class: "muted small" }, [r.project && `${r.project} ${r.version}`.trim(), r.status !== "active" && r.status, r.same_as && "duplicate", r.archived && "archived on host", r.searchable ? `collected · ${code}` : "not collected"].filter(Boolean).join(" · ")), qnote),
     h("div", { class: "repo-form" },
       h("label", { class: "inline" }, searchable, " Collect (pull requests, issues and code)"),
@@ -3278,7 +3326,7 @@ function repoRow(r, keys, all) {
       r.code_message ? h("div", { class: "muted small wide" }, `Last code sync: ${r.code_message}`) : null,
       h("div", { class: "row wide" }, h("button", { class: "btn primary small", onclick: async () => {
         try {
-          await send("PATCH", `${HUB}/admin/repos`, { keys: [r.key], changes: {
+          await send("PATCH", `${HUB}/admin/repos`, { org: r.org, keys: [r.key], changes: {
             searchable: searchable.checked, index_code: indexCode.checked, aliases: aliases.value.split(",").map(x => x.trim()).filter(Boolean),
             project: project.value, version: version.value, status: status.value, branch: branch.value.trim(), same_as: sameAs.value, description: desc.value } });
           flash(note, "Saved");

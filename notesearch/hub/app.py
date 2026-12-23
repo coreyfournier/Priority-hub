@@ -37,7 +37,8 @@ from ..users import OWNER, scoped_id
 from .documents import Documents
 from .documents import for_snapshot as documents_for_snapshot
 from .priority import notes_for_snapshot as action_notes_for_snapshot
-from .repositories import RepositoryList, open_repositories
+from .repositories import RepositoryList, connector_org, open_repositories
+from .. import access
 from . import snapshots
 from .. import modules as modules_mod
 from ..modules import HubContext
@@ -129,6 +130,21 @@ class Publisher:
             except OSError:
                 pass
 
+    def _publish_access(self):
+        """access.json: organizations and their members, which the search server reads to know who sees what."""
+        try:
+            text = json.dumps(access.access_document(self.db), sort_keys=True)
+            if text == getattr(self, "_access_text", None) and (self.out / access.ACCESS_FILE).exists():
+                return
+            self.out.mkdir(parents=True, exist_ok=True)
+            tmp = self.out / f".{access.ACCESS_FILE}"
+            tmp.write_text(text, encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            tmp.replace(self.out / access.ACCESS_FILE)
+            self._access_text = text
+        except Exception:
+            log.exception("publishing the access file failed")
+
     def notes_changed(self):
         self.notes_version += 1
         self.wake.set()
@@ -143,6 +159,7 @@ class Publisher:
                     log.info("published sources snapshot %s", snap)
                 except Exception:
                     log.exception("publishing the sources snapshot failed")
+            self._publish_access()
             for m in self.modules:
                 try:
                     m.hub_publish(self.out)
@@ -377,7 +394,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         connectors = db.config_for(collector, user)
         for c in connectors:
             if repositories and c["type"] in ("github", "azure_devops"):
-                c["selected_repos"] = repositories.selected_repos(c["name"], user)
+                org = connector_org(db, c["name"], user)
+                c["selected_repos"] = repositories.selected_repos(org, c["name"], user) if org is not None else []
             for m in modules:
                 c.update(m.collector_config(c, user))
         return JSONResponse({"collector": collector, "connectors": connectors})
@@ -403,23 +421,142 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err(str(e))
         if not repositories:
             return err("there is no repository list", 503)
-        n = await run_in_threadpool(repositories.discovered, connector, repos, U(request))
+        org = connector_org(db, connector, U(request))
+        if org is None:
+            return err("you aren't in an organization, so there is nowhere to keep repositories", 403)
+        n = await run_in_threadpool(repositories.discovered, org, connector, U(request), repos)
         return JSONResponse({"repos": n})
 
     async def admin_repos(request: Request):
-        return JSONResponse({"repos": await run_in_threadpool(repositories.repos, U(request)) if repositories else []})
+        user = U(request)
+        if not repositories:
+            return JSONResponse({"repos": []})
+        scope = access.hub_scope(db, user)
+        rows = await run_in_threadpool(repositories.repos_for, user)
+        for org in {r["org"] for r in rows}:
+            for m in modules:
+                m.repo_details(org, [r for r in rows if r["org"] == org])
+        for r in rows:
+            r["mine"] = r.pop("connector_user") == user  # found by one of this person's connectors
+            r["can_edit"] = scope.manages(r["org"])
+        return JSONResponse({"repos": rows, "orgs": [{"id": o, "name": scope.org_names.get(o, ""),
+                                                      "admin": scope.manages(o)} for o in scope.orgs]})
 
     async def admin_update_repos(request: Request):
         try:
             body = await body_json(request)
             if not repositories:
                 return err("there is no repository list", 503)
-            repos = await run_in_threadpool(repositories.update, body.get("keys") or [], body.get("changes") or {},
-                                            U(request))
+            scope = access.hub_scope(db, U(request))
+            org = body.get("org")
+            if org is None:  # one organization's repositories: the one the person manages that has them all
+                keys = body.get("keys") or []
+                have = [o for o in scope.admin_of
+                        if all(repositories.repo(k, o) for k in keys if isinstance(k, str))]
+                org = have[0] if len(have) == 1 else None
+            if not isinstance(org, int) or not scope.manages(org):
+                return err("only an admin of the repositories' organization can change them", 403)
+            repos = await run_in_threadpool(repositories.update, org, body.get("keys") or [], body.get("changes") or {})
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
         return JSONResponse({"repos": repos})
+
+    # ------------------------------------------------------------ organizations (Settings > Organizations)
+
+    orgs = db.repo("orgs")
+
+    def org_view(org: int, scope) -> dict:
+        o = orgs.org(org)
+        return {**o, "members": orgs.members(org), "admin": scope.manages(org)}
+
+    async def admin_orgs(request: Request):
+        """The person's organizations (a hub admin: every one), each with its members."""
+        scope = access.hub_scope(db, U(request))
+        shown = [o["id"] for o in orgs.orgs()] if is_admin(request) else list(scope.orgs)
+        return JSONResponse({"orgs": [org_view(o, scope) for o in shown], "hub_admin": is_admin(request)})
+
+    async def admin_org_create(request: Request):
+        if not is_admin(request):
+            return err("only an admin can make organizations", 403)
+        try:
+            body = await body_json(request)
+            o = orgs.create(body.get("name"))
+            orgs.set_member(o["id"], U(request), "admin")
+        except ValueError as e:
+            return err(str(e))
+        logged(request, "org.create", str(o["id"]), o["name"])
+        publisher.wake.set()
+        return JSONResponse(org_view(o["id"], access.hub_scope(db, U(request))), 201)
+
+    def managed(request) -> tuple[int, object] | JSONResponse:
+        org = int(request.path_params["org"])
+        scope = access.hub_scope(db, U(request))
+        if not orgs.org(org):
+            return err("no such organization", 404)
+        if not scope.manages(org):
+            return err("only an admin of this organization can change it", 403)
+        return org, scope
+
+    async def admin_org_rename(request: Request):
+        got = managed(request)
+        if isinstance(got, JSONResponse):
+            return got
+        org, scope = got
+        try:
+            orgs.rename(org, (await body_json(request)).get("name"))
+        except ValueError as e:
+            return err(str(e))
+        logged(request, "org.rename", str(org))
+        publisher.wake.set()
+        return JSONResponse(org_view(org, scope))
+
+    async def admin_org_member(request: Request):
+        got = managed(request)
+        if isinstance(got, JSONResponse):
+            return got
+        org, scope = got
+        user = int(request.path_params["user"])
+        if not db.user(user):
+            return err("no such person", 404)
+        try:
+            orgs.set_member(org, user, (await body_json(request)).get("role") or "member")
+        except ValueError as e:
+            return err(str(e))
+        logged(request, "org.member", f"{org}:{user}")
+        publisher.wake.set()
+        return JSONResponse(org_view(org, scope))
+
+    async def admin_org_member_remove(request: Request):
+        got = managed(request)
+        if isinstance(got, JSONResponse):
+            return got
+        org, scope = got
+        user = int(request.path_params["user"])
+        admins = [m["user"] for m in orgs.members(org) if m["role"] == "admin"]
+        if admins == [user] and not is_admin(request):
+            return err("an organization needs an admin: make someone else one first")
+        if not orgs.remove_member(org, user):
+            return err("not a member", 404)
+        logged(request, "org.member.remove", f"{org}:{user}")
+        publisher.wake.set()
+        return JSONResponse(org_view(org, scope))
+
+    async def admin_users(request: Request):
+        """Everyone's names, for adding people to an organization (a hub admin or an organization admin)."""
+        if not is_admin(request) and not access.hub_scope(db, U(request)).admin_of:
+            return err("only an admin can see everyone", 403)
+        return JSONResponse({"users": db.users()})
+
+    async def admin_user_create(request: Request):
+        if not is_admin(request):
+            return err("only an admin can add people", 403)
+        try:
+            u = db.add_user((await body_json(request)).get("name"))
+        except ValueError as e:
+            return err(str(e))
+        logged(request, "user.create", str(u["id"]), u["name"])
+        return JSONResponse(u, 201)
 
     async def ingest_items(request: Request):
         try:
@@ -542,6 +679,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             if c["type"] in ("github", "azure_devops"):
                 c["repos"] = counts.get(c["name"], {"found": 0, "chosen": 0})
         return JSONResponse({"settings": db.settings(user), "connectors": connectors, "collectors": db.collectors(user),
+                             "orgs": db.repo("orgs").orgs_of(user),
                              "types": {k: {"label": v["label"], "settings": v["settings"], "secrets": v["secrets"], "push": bool(v.get("push"))}
                                        for k, v in CONNECTOR_TYPES.items()},
                              "notes": len(S(request).notes.list()), "snapshot": publisher.published is not None,
@@ -1371,6 +1509,13 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/admin/connectors/{name}/purge", admin_purge, methods=["POST"]),
         Route("/admin/connectors/{name}/run", admin_run_connector, methods=["POST"]),
         Route("/admin/items", admin_items),
+        Route("/admin/orgs", admin_orgs, methods=["GET"]),
+        Route("/admin/orgs", admin_org_create, methods=["POST"]),
+        Route("/admin/orgs/{org:int}", admin_org_rename, methods=["PATCH"]),
+        Route("/admin/orgs/{org:int}/members/{user:int}", admin_org_member, methods=["PUT"]),
+        Route("/admin/orgs/{org:int}/members/{user:int}", admin_org_member_remove, methods=["DELETE"]),
+        Route("/admin/users", admin_users, methods=["GET"]),
+        Route("/admin/users", admin_user_create, methods=["POST"]),
         Route("/admin/ingest-token", admin_ingest_token),
         Route("/reviews", review_call(reviews_list), methods=["GET"]),
         Route("/reviews", review_call(reviews_start), methods=["POST"]),
@@ -1522,7 +1667,7 @@ def main() -> None:
     data = Path(os.environ.get("HUB_DATA_DIR", "/data"))
     out = Path(os.environ.get("HUB_OUT_DIR", "/hub-published"))
     db = HubDB(data / "hub.db")
-    repositories = open_repositories(data / "code.db")  # the table moves to hub.db with organizations
+    repositories = open_repositories(db, legacy=data / "code.db")  # code.db's list from before organizations
     events = Events()
     # model calls go to the enricher with LLM_TOKEN, which can do nothing else there
     llm_token = os.environ.get("LLM_TOKEN", "")
@@ -1536,7 +1681,8 @@ def main() -> None:
     publisher.notes = people.get(OWNER).notes
     threading.Thread(target=publisher.run, name="publisher", daemon=True).start()
     from .. import backup  # a nightly consistent copy of hub.db: <data>/backups/hub-nightly.db
-    # code.db is not copied: it is only the code-search index, rebuilt by the repositories' sync
+    # code.db is not copied: it holds only code (and its index), fetched again by the repositories' sync; the
+    # repository list and its settings are in hub.db
     backup.schedule([data / "hub.db"], data / "backups", retired=["code"])
     log.info("hub started for %d user(s); ingestion %s", len(db.users()),
              "on" if ingest_token else "off (no INGEST_TOKEN)")

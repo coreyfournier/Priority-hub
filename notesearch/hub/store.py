@@ -44,14 +44,15 @@ CONNECTOR_TYPES = {
     "azure_devops": {
         "label": "Azure DevOps work items and pull requests with a personal access token",
         "settings": {"org_url": "", "projects": [], "work_items": True, "pull_requests": True, "days_back": 90,
-                     "discover_repos": True, "index_code": True, "max_file_kb": 512, "max_archive_mb": 500},
+                     "discover_repos": True, "index_code": True, "max_file_kb": 512, "max_archive_mb": 500,
+                     "organization": 0},
         "secrets": ["pat"],
     },
     "github": {
         "label": "GitHub pull requests and issues you're involved in, with their latest comments",
         "settings": {"api_url": "https://api.github.com", "orgs": [], "pull_requests": True, "issues": True,
                      "max_comments": 20, "extra_query": "", "days_back": 90, "discover_repos": True,
-                     "index_code": True, "max_file_kb": 512, "max_archive_mb": 500},
+                     "index_code": True, "max_file_kb": 512, "max_archive_mb": 500, "organization": 0},
         "secrets": ["token"],
     },
     # Nothing runs on a collector: an agent or script sends items to /ingest/v1/items under this connector's name
