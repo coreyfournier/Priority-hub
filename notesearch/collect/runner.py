@@ -120,6 +120,10 @@ def _flush_quietly(ctx: Context) -> None:
 
 
 def main(argv=None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["catalog"]:  # upload the catalog crawler's output (see collect/catalog.py)
+        from .catalog import main as catalog_main
+        sys.exit(catalog_main(args[1:]))
     p = argparse.ArgumentParser(prog="python -m notesearch.collect",
                                 description="Pull work sources (Outlook, Teams, Zoom, Confluence, Azure DevOps, "
                                             "transcript folders) into NoteSearch.")

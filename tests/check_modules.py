@@ -57,7 +57,7 @@ ok(Fake("x").describe()["script"] is None and Fake("x").ask_tools() == {}, "ever
 # ------------------------------------------------------------------ 2. with the code module (the default)
 
 code = modules.get("code")
-ok(code is not None and [m.id for m in modules.enabled()] == ["code"], "the code module runs by default")
+ok(code is not None and [m.id for m in modules.enabled()] == ["catalog", "code"], "every installed module runs by default")
 ok(code.describe() == {"id": "code", "title": "Code", "version": "1", "script": "modules/code.js",
                        "nav": [{"view": "code", "label": "Code", "after": "people"}]}, "what the page gets",
    code.describe())
@@ -65,7 +65,7 @@ ok(code.describe() == {"id": "code", "title": "Code", "version": "1", "script": 
 from notesearch import server  # noqa: E402
 
 app = TestClient(server.Auth(server.build_http_app(), "m" * 40, web_open=True, admin_token="a" * 40))
-ok(app.get("/api/v1/modules").json()["modules"][0]["id"] == "code", "the page learns which modules run")
+ok([m["id"] for m in app.get("/api/v1/modules").json()["modules"]] == ["catalog", "code"], "the page learns which modules run")
 js = app.get("/modules/code.js")
 ok(js.status_code == 200 and "javascript" in js.headers["content-type"] and 'Hub.view("code"' in js.text,
    "the module's page script, from its package")
@@ -102,10 +102,10 @@ ok(gh["selected_repos"] == ["github:acme/app"], "the core sends the chosen repos
 ok([r["key"] for r in gh["code_repos"]] == ["github:acme/app"], "the code module adds which code to fetch", gh)
 s = client.post("/ingest/v1/code/begin", headers=I, json={"connector": "gh", "key": "github:acme/app", "commit": "c1"})
 ok(s.status_code == 200 and s.json()["sync"], "its collector routes", s.text)
-pub.modules[0].hub_publish(pub.out)
+code.hub_publish(pub.out)
 ok(not (pub.out / "code" / "CURRENT").exists(), "not while a sync is open")
 client.post("/ingest/v1/code/end", headers=I, json={"sync": s.json()["sync"]})
-pub.modules[0].hub_publish(pub.out)
+code.hub_publish(pub.out)
 ok((pub.out / "code" / "CURRENT").exists(), "it publishes its snapshot from the publisher's loop")
 
 # ------------------------------------------------------------------ 3. without it

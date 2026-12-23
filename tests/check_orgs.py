@@ -118,7 +118,7 @@ ok(store.index_ready.wait(60), "the index is ready")
 # ------------------------------------------------------------------ 3. the access file
 
 pub._publish_access()
-pub.modules[0].hub_publish(pub.out)
+modules.get("code").hub_publish(pub.out)
 doc = json.loads((ROOT / "pub" / access.ACCESS_FILE).read_text())
 ok(sorted(map(tuple, doc["members"])) == sorted([(1, 1, "admin"), (contoso, sam, "admin"), (contoso, priya, "member"),
                                                  (1, priya, "member")]), "access.json carries the members", doc)

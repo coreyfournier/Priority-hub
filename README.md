@@ -308,7 +308,7 @@ Docker images on every push and pull request.
 | `notesearch/indexer.py`, `searchindex.py`, `textproc.py`, `linker.py` | Reading Note Station, sections, people, search index |
 | `notesearch/persistence/`, `repos/`, `hub/repos/`, `enrich/repos/` | Data access: every database read and write goes through a repository |
 | `notesearch/server.py`, `core.py`, `web.py` | MCP tools, query layer, REST API |
-| `notesearch/modules/` | Modules that can be left out, each with its own store, tools, routes and page: `code/` (code search) |
+| `notesearch/modules/` | Modules that can be left out, each with its own store, tools, routes and page: `code/` (code search), `catalog/` (project metadata for impact analysis) |
 | `notesearch/ui/` | The web app (plain HTML, JS and CSS) |
 | `notesearch/enrich/`, `enricher.py` | Enrichment workers, AI endpoints, spending meter, admin API |
 | `notesearch/hub/` | Ingestion, Focus, Ask, PR reviews, reports, push agents, new note store |

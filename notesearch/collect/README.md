@@ -101,6 +101,21 @@ that look like secrets such as `.env` or private keys), and uploads them to the 
 matching (any 3+ characters, case-insensitive), which suits identifiers. Tokens need read access to code: GitHub
 "Contents: read" (fine-grained) or `repo`, Azure DevOps "Code (Read)".
 
+## The catalog (upload after a crawl)
+
+The catalog crawler (a separate tool, run on a computer with the repositories checked out) writes enriched project
+documents, a manifest and per-project deltas. Upload them after each successful crawl, in the same scheduled task,
+so a failed crawl uploads nothing:
+
+```
+python scripts\crawl_changed.py --config crawl-config.json && py -m notesearch.collect catalog --hub http://nas.local:8767 --token-file %USERPROFILE%\.notesearch\token --config crawl-config.json
+```
+
+`--config` is the crawler's own runner config: the uploader reads its `enrichedDir` and `deltaDir` (or give
+`--enriched` and `--deltas`). `--org` names the organization (default: the first one you're an admin of). Only what
+changed is sent: a project whose commit or enriched file changed, and deltas the hub hasn't stored. A folder holding
+a PR crawl (`base.json` or `head.json`) is refused.
+
 ## What gets stored, and where
 
 - Items are stored in the hub's database on the NAS (`hub-data` volume), and searched unless you switch that

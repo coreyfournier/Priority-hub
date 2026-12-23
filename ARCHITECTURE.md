@@ -378,6 +378,35 @@ holds) and never reads another module's tables. What modules share is the core's
 list. When the code module doesn't run, connectors still get their chosen repositories (`selected_repos`) for pull
 requests and issues, and PR reviews still read a repository's project and description.
 
+## Catalog (module)
+
+Detailed metadata about an organization's projects, from the catalog crawler (`notesearch/modules/catalog/`):
+services, tables and fields, endpoints, events, topics and queues with their Azure subscriptions, consumers, data
+access, dependencies, ownership, and the relationships between them. The crawler runs on a computer with the
+repositories checked out and is not changed; the collector's uploader (`notesearch/collect/catalog.py`) sends its
+output after a successful crawl.
+
+- **Upload:** begin (the manifest: projects with their commit and the SHA-256 of their enriched document, and the
+  deltas on hand), each project the hub asks for, each delta it asks for, end. The hub asks for a project whose commit
+  or hash changed and for a delta that holds changes, matches the manifest's commit and isn't stored. Uploading the
+  same output again writes nothing. Only `schemaVersion` "1" is read; a project with another keeps what it had. A
+  project missing from the manifest goes (its changes stay). PR crawls are refused, by the uploader and the hub.
+- **Store** (`catalog.db`, one writer, published as a SQLite backup in `hub-published/catalog/`): projects, nodes,
+  edges, ownership areas and changes, all keyed by organization. Node ids are the crawler's, except that a project's
+  service is `service:<project>`, transports are `topic:<name>` / `queue:<name>`, and consumers, entry points, Cosmos
+  containers and settings become nodes of their own, so every edge meets a node. Fields belong to their table
+  (`HAS_FIELD`). Edges keep how they are known (`resolution`: Exact, Inference with a confidence, Observed) and their
+  evidence, and are indexed both ways for traversal.
+- **Topics and queues** are declared and used by several projects: each project's declaration is kept with it, and a
+  shared view (project `''`) is rebuilt after each upload with the declared, observed and producing projects, the Azure
+  subscriptions (and those no consumer declares) and the events carried.
+- **Search:** each node has a summary filled from its attributes by templates (`summaries.py`, no model); inferred and
+  observed facts always say so. A full-text index (FTS5) covers summaries, names and identifiers; a per-project
+  rollup lists undocumented consumers, unresolved settings and stale transports. Notes search doesn't include the
+  catalog.
+- **Privacy:** no email address is stored (any in the output is removed); git author names are text only and never
+  matched to hub people.
+
 ## Data access (repositories)
 
 No feature code writes SQL. Every database read and write goes through a repository: an interface (a
