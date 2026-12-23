@@ -1,6 +1,6 @@
 # Plan: organizations, modules, and the catalog
 
-Status: phases 1-4 built 2026-12-22 (not deployed). Each phase ships on its own.
+Status: phases 1-4 built and deployed 2026-12-22; phase 5 built 2026-12-22 (not deployed). Each phase ships on its own.
 
 ## Decisions
 
@@ -85,6 +85,7 @@ A module is a package `notesearch/modules/<id>/` that gives the core:
 | `catalog_neighbors` | One or more hops by edge type and direction |
 | `catalog_impact` | What depends on a node, each hit with its path and the evidence for each hop; Inference and Observed hops marked; grouped by project and owner |
 | `catalog_changes` | Changes by project and date |
+| `catalog_projects` | The crawled projects with counts per kind and when each was crawled |
 
 Impact rules (examples): table → writers and readers → the endpoints and consumers behind them → their projects;
 event → topics it travels on → consumers → what they write; field → its table or the endpoints exposing it.
@@ -92,8 +93,9 @@ Maximum depth and maximum nodes are settings. The same tools go to Ask and to RE
 
 ## Phase 5: Catalog page
 
-Search with facets; a node view (attributes, owners, source link, edges by type); an Impact view as an indented tree
-with Exact, Inference and Observed badges, "inferred" said in words; a Changes view. A diagram can follow later.
+Search with facets; a node view (attributes, owners, source link, edges by type); an Impact view grouped by project,
+each hit with its hops, path, and an inference or observed badge (Exact has none); a Changes view. Built as a list
+rather than an indented tree, since a node can be reached along several paths. A diagram can follow later.
 
 ## Tests
 

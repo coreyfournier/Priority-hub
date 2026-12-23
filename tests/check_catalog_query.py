@@ -153,16 +153,25 @@ except ValueError:
 c = query.changes("orders-service", user=1)["changes"]
 ok(len(c) == 1 and c[0]["date"].startswith("2026-12-01"), "changes by project", c)
 ok(query.changes(user=outsider)["changes"] == [], "not someone else's")
+pr = query.projects(user=1)
+names_ = {p["name"]: p for p in pr["projects"]}
+ok(set(names_) >= {"orders-service", "billing-service"} and names_["orders-service"]["service"] == "service:orders-service"
+   and names_["orders-service"]["kinds"].get("table") == 1 and pr["shared"].get("topic", 0) >= 1, "projects with counts", pr)
+ok(query.projects(user=outsider)["projects"] == [], "projects: not someone else's")
 from notesearch import server  # noqa: E402
 import asyncio  # noqa: E402
 
 names = {t.name for t in asyncio.run(server.server.list_tools())}
-ok({"catalog_search", "catalog_node", "catalog_neighbors", "catalog_impact", "catalog_changes"} <= names, "MCP tools")
+ok({"catalog_projects", "catalog_search", "catalog_node", "catalog_neighbors", "catalog_impact", "catalog_changes"} <= names, "MCP tools")
 from starlette.testclient import TestClient  # noqa: E402
 
 web = TestClient(server.Auth(server.build_http_app(), "m" * 40, web_open=True, admin_token="a" * 40))
 got = web.get("/api/v1/catalog/impact", params={"id": "orders-service.Orders.CustomerEmail"})
 ok(got.status_code == 200 and got.json()["total"] >= 2, "REST", got.text[:200])
+got = web.get("/api/v1/catalog/projects")
+ok(got.status_code == 200 and len(got.json()["projects"]) >= 2, "REST projects", got.text[:200])
+got = web.get("/modules/catalog.js")
+ok(got.status_code == 200 and "Hub.view(\"catalog\"" in got.text, "the Catalog page script is served", got.status_code)
 from notesearch.hub import ask  # noqa: E402
 
 ok({"catalog_search", "catalog_impact"} <= set(ask.module_tools()), "Ask tools")

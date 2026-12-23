@@ -1,4 +1,4 @@
-"""The catalog module in the search server: MCP tools (catalog_search, catalog_node, catalog_neighbors, catalog_impact,
+"""The catalog module in the search server: MCP tools (catalog_projects, catalog_search, catalog_node, catalog_neighbors, catalog_impact,
 catalog_changes) and REST routes under /api/v1/catalog/."""
 from mcp.server.mcpserver import Context
 from starlette.routing import Route
@@ -92,7 +92,30 @@ def fmt_changes(r: dict) -> str:
     return "\n".join(f"- {c['date'][:10]} {c['project']}: {c['summary'][:500]}" for c in r["changes"])
 
 
+def fmt_projects(r: dict) -> str:
+    if not r["projects"]:
+        return "No projects in the catalog yet."
+    lines = [f"{len(r['projects'])} project(s):"]
+    for p in r["projects"]:
+        k = ", ".join(f"{n} {kind}" for kind, n in sorted(p["kinds"].items()) if kind not in ("rollup", "change"))
+        lines.append(f"- {p['name']} ({p['service']}){' [' + p['org_name'] + ']' if p['org_name'] else ''}: {k}; "
+                     f"crawled {p['crawled_at'][:10]} at {p['commit'] or '?'}")
+    if r["shared"]:
+        lines.append("Shared topics and queues: " + ", ".join(f"{n} {k}" for k, n in sorted(r["shared"].items())))
+    return "\n".join(lines)
+
+
 def register(mcp, tools: ServerContext) -> None:
+    @mcp.tool()
+    def catalog_projects(org: str | None = None, ctx: Context = None) -> str:
+        """The projects in the catalog: each one's service id (for catalog_node or catalog_impact), what it holds
+        (tables, endpoints, events, consumers, ...) and when it was last crawled.
+
+        Args:
+            org: Optional organization (name or id).
+        """
+        return fmt_projects(tools.call(query.projects, user=tools.user(ctx), org=org))
+
     @mcp.tool()
     def catalog_search(query: str = "", kind: str | None = None, project: str | None = None, pii: bool | None = None,
                        documented: bool | None = None, stale: bool | None = None, observed: bool | None = None,
@@ -220,6 +243,9 @@ def routes(tools: ServerContext) -> list:
                             org=p.get("org") or None, include_inferred=p.get("inferred") != "0",
                             include_observed=p.get("observed") != "0")
 
+    def projects(request):
+        return query.projects(user=tools.request_user(request), org=request.query_params.get("org") or None)
+
     def changes(request):
         p = request.query_params
         return query.changes(p.get("project") or None, p.get("since") or None, tools.int(p.get("limit"), "limit", 20),
@@ -227,4 +253,4 @@ def routes(tools: ServerContext) -> list:
 
     return [Route("/catalog/search", tools.json(search)), Route("/catalog/node", tools.json(node)),
             Route("/catalog/neighbors", tools.json(neighbors)), Route("/catalog/impact", tools.json(impact)),
-            Route("/catalog/changes", tools.json(changes))]
+            Route("/catalog/changes", tools.json(changes)), Route("/catalog/projects", tools.json(projects))]

@@ -6,6 +6,7 @@ from . import tools
 
 def _source(label, r: dict) -> str:
     return label({"type": "catalog", "title": f"{r.get('kind', 'catalog')}: {r.get('id', '')}", "url": r.get("url") or "",
+                  "catalog_id": r.get("id", ""), "project": r.get("project") or "",
                   "note_id": "", "section_id": "", "date": ""})
 
 

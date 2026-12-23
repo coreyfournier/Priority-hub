@@ -407,7 +407,7 @@ output after a successful crawl.
 - **Privacy:** no email address is stored (any in the output is removed); git author names are text only and never
   matched to hub people.
 - **Tools** (`query.py`, in the search server, over the snapshot; every query is scoped to the person's
-  organizations): `catalog_search` (words plus kind, project and attribute filters: PII, documented, stale, observed,
+  organizations): `catalog_projects` (the crawled projects with counts per kind), `catalog_search` (words plus kind, project and attribute filters: PII, documented, stale, observed,
   HTTP method, entry kind, environment; counts per kind and project), `catalog_node` (a node, its relationships in
   and out with how each is known, owners from the most specific ownership area of its source, link),
   `catalog_neighbors` (hops along chosen relationship types), `catalog_impact` and `catalog_changes`. The same are
@@ -418,6 +418,12 @@ output after a successful crawl.
   method), what an entry point or endpoint writes, what a service produces to. Each hit has its path and the
   certainty of its weakest hop (Exact, Inference, Observed); inferred and observed hops can be left out. Results are
   grouped by project with owners.
+- **The Catalog page** (`ui/catalog.js`, loaded only when the module runs): the projects with their counts and the
+  latest changes; search with kind, project and attribute filters and counts per kind and project; a node page
+  (summary, owners, source, attributes, relationships by type with how each is known; each related node opens the
+  same way); "What depends on this?" (impact by project, with hops, certainty badges and the path to each hit, depth
+  and inferred/observed switches); and a Changes list. Ask's catalog sources open the node page, and the quick
+  search shows matching nodes.
 - **Limits:** `catalog_max_depth` (1-8, default 4) and `catalog_max_nodes` (10-2000, default 200), in Settings >
   System. A module declares its settings (`Module.settings`); the hub validates them by range, and the catalog
   snapshot carries their values for the search server.

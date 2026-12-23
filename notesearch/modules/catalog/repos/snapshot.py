@@ -15,6 +15,7 @@ class CatalogSnapshotRepository(Protocol):
     def project_nodes(self, orgs: list[int], project: str, kinds: list[str]) -> list[dict]: ...
     def areas(self, orgs: list[int], project: str) -> list[dict]: ...
     def projects(self, orgs: list[int]) -> list[dict]: ...
+    def kind_counts(self, orgs: list[int]) -> list[dict]: ...  # (org, project, kind, n)
     def changes(self, orgs: list[int], projects: list[str], since: str, limit: int) -> list[dict]: ...
     def settings(self) -> dict: ...
     def close(self) -> None: ...
@@ -109,6 +110,13 @@ class SqliteCatalogSnapshot:
             return []
         return [dict(r) for r in self.conn.execute(
             f"SELECT * FROM projects WHERE org_id IN ({_marks(len(orgs))}) ORDER BY name", tuple(orgs))]
+
+    def kind_counts(self, orgs) -> list[dict]:
+        if not orgs:
+            return []
+        return [dict(r) for r in self.conn.execute(
+            f"SELECT org_id AS org, project, kind, count(*) AS n FROM nodes WHERE org_id IN ({_marks(len(orgs))}) "
+            "GROUP BY org_id, project, kind", tuple(orgs))]
 
     def changes(self, orgs, projects, since, limit) -> list[dict]:
         if not orgs:

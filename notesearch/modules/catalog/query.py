@@ -389,6 +389,30 @@ def impact(node_id: str, depth: int | None = None, *, user: int, org=None, inclu
             "max_depth": cap["catalog_max_depth"], "max_nodes": cap["catalog_max_nodes"]}
 
 
+# ------------------------------------------------------------------ projects
+
+def projects(*, user: int, org=None) -> dict:
+    """The crawled projects with their node counts per kind, and the shared topics and queues (project "")."""
+    scope, orgs = _orgs(user, org)
+    db = _db()
+    with _lock:
+        rows = db.projects(orgs)
+        counts = db.kind_counts(orgs)
+    by: dict[tuple, dict] = {}
+    for c in counts:
+        by.setdefault((c["org"], c["project"]), {})[c["kind"]] = c["n"]
+    out = [{"name": r["name"], "org": r["org_id"], "org_name": scope.org_names.get(r["org_id"], ""),
+            "service": f"service:{r['name']}", "branch": r["branch"], "commit": r["commit_id"][:12],
+            "commit_date": r["commit_date"], "crawled_at": r["crawled_at"], "remote_url": r["remote_url"],
+            "errors": r["errors"], "kinds": by.get((r["org_id"], r["name"]), {})} for r in rows]
+    shared = {}
+    for (o, p), k in by.items():
+        if not p:
+            for kind, n in k.items():
+                shared[kind] = shared.get(kind, 0) + n
+    return {"projects": out, "shared": shared}
+
+
 # ------------------------------------------------------------------ changes
 
 def changes(project: str | None = None, since: str | None = None, limit: int = 20, *, user: int, org=None) -> dict:

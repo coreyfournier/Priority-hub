@@ -7,21 +7,25 @@ uploader (notesearch/collect/catalog.py) sends its output after a successful cra
 
 - ingest.py: the crawler's documents as nodes, edges, ownership areas and changes; summaries.py: their summaries
 - hub.py: uploads and the catalog snapshot; repos/store.py: catalog.db
-- query.py: search, nodes, neighbours, impact analysis, changes (in the search server); tools.py: MCP tools and REST
+- query.py: projects, search, nodes, neighbours, impact analysis, changes (in the search server); tools.py: MCP tools and REST
   routes; ask.py: Ask's tools
+- ui/catalog.js: the Catalog page (search, a node and its links, impact, changes), catalog sources in Ask, the
+  quick search
 """
-from .. import Module, Setting
+from .. import Module, NavEntry, Setting
 
 
 class CatalogModule(Module):
     id = "catalog"
     title = "Catalog"
     uses = ("code",)  # a source link opens in the Code page when the code module runs
+    ui_script = "catalog.js"
+    nav = (NavEntry("catalog", "Catalog", after="people"),)
     settings = (Setting("catalog_max_depth", 4, 1, 8, "Catalog: hops impact analysis and neighbours follow at most"),
                 Setting("catalog_max_nodes", 200, 10, 2000, "Catalog: nodes one traversal returns at most"))
     mcp_instructions = (
         "Catalog (the organization's projects: services, tables, fields, endpoints, events, topics and queues, "
-        "consumers, data access, ownership): catalog_search finds nodes by words and attributes; catalog_node shows "
+        "consumers, data access, ownership): catalog_projects lists the projects; catalog_search finds nodes by words and attributes; catalog_node shows "
         "one with its relationships and owners; catalog_neighbors follows relationships; catalog_impact answers "
         "\"what breaks if this changes\" (downstream, with paths and certainty); catalog_changes lists what changed. "
         "Inference and Observed relationships are derived or seen in telemetry: say so, never present them as fact.")
