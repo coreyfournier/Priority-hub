@@ -59,7 +59,12 @@ def upload(hub: str, token: str, enriched: Path, deltas: Path | None, org: int) 
                                                 json_body=body, timeout=timeout)
     manifest = json.loads((enriched / "catalog-manifest.json").read_text(encoding="utf-8"))
     projects = []
-    for p in manifest.get("projects") or []:
+    listed = manifest.get("projects") or []
+    if isinstance(listed, dict):  # the crawler's contract: a map keyed by project name
+        listed = [{"name": k, **v} for k, v in listed.items() if isinstance(v, dict)]
+    for p in listed:
+        if not isinstance(p, dict):
+            continue
         f = enriched / str(p.get("file") or f"{p.get('name')}.json")
         if not f.is_file() or f.resolve().parent != enriched.resolve():
             log.warning("catalog: %s has no enriched document (%s): skipped", p.get("name"), f.name)

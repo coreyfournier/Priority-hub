@@ -55,8 +55,8 @@ enriched.mkdir(parents=True)
 deltas.mkdir()
 
 
-def write_all(projects: dict, manifest_extra: dict | None = None):
-    entries = []
+def write_all(projects: dict, manifest_extra: dict | None = None, as_list: bool = False):
+    entries = []  # the crawler's contract keys projects by name; an older shape listed them
     for name, (doc, commit, version) in projects.items():
         (enriched / f"{name}.json").write_text(json.dumps(doc))
         entries.append({"name": name, "provider": "GitHub" if doc.get("repository") else "Unknown",
@@ -64,7 +64,8 @@ def write_all(projects: dict, manifest_extra: dict | None = None):
                         "commit": commit, "commitDate": "2026-12-01T12:00:00Z" if commit else None,
                         "crawledAt": "2026-12-02T08:00:00Z", "schemaVersion": version, "file": f"{name}.json",
                         **(manifest_extra or {}).get(name, {})})
-    (enriched / "catalog-manifest.json").write_text(json.dumps({"schemaVersion": "1", "projects": entries}))
+    listed = entries if as_list else {x["name"]: x for x in entries}
+    (enriched / "catalog-manifest.json").write_text(json.dumps({"schemaVersion": "1", "projects": listed}))
 
 
 write_all({"orders-service": (orders, "a" * 40, "1"), "billing-service": (billing, None, "1"),
@@ -169,6 +170,10 @@ ok(len(rows) == 1 and rows[0][0] == f"orders-service:{'a' * 40}" and rows[0][1] 
 v = store.version
 got = uploader.upload(HUB, TOKEN, e, d, 1)
 ok(got["projects"] == 0 and got["deltas"] == 0 and store.version == v, "uploading again changes nothing", got)
+write_all({"orders-service": (orders, "a" * 40, "1"), "billing-service": (billing, None, "1"),
+           "legacy-service": (legacy, "c" * 40, "1")}, as_list=True)
+got = uploader.upload(HUB, TOKEN, e, d, 1)
+ok(got["projects"] == 0 and store.version == v, "a manifest listing its projects (the older shape) reads the same", got)
 billing["topics"][0]["environments"] = ["qa", "dev"]  # re-enriched: same commit, new content
 write_all({"orders-service": (orders, "a" * 40, "1"), "billing-service": (billing, None, "1"),
            "legacy-service": (legacy, "c" * 40, "1")})
