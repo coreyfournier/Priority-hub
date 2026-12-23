@@ -2930,7 +2930,7 @@ async function systemCard(root, nav) {
     body.replaceChildren(
       card("Pipeline", "Where your notes go: collectors send them to the hub, the search index picks them up, and enrichment adds summaries, meaning search and the sensitive check. Refreshes every 5 seconds.",
         systemPipeline(hub, idx, enr)),
-      systemGpu(enr, draw));
+      systemGpu(enr, draw), moduleSettingsCard(hub));
     if (openWake !== undefined) { const d = body.querySelector(".sys-wake"); if (d) d.open = openWake; }
   };
   body.addEventListener("focusin", () => { editing = true; });
@@ -2938,6 +2938,20 @@ async function systemCard(root, nav) {
   await draw();
   timer = setInterval(draw, 5000);
   return body;
+}
+
+// Settings › System: the modules' limits (catalog traversal depth and size, ...), shared by everyone
+function moduleSettingsCard(hub) {
+  const rows = (hub && hub.module_settings) || [];
+  if (!rows.length) return "";
+  const note = h("span", { class: "save-note" });
+  const inputs = rows.map(r => [r, h("input", { type: "number", min: r.min, max: r.max, value: hub.settings[r.key], style: "width:6em" })]);
+  return card("Modules", "Limits of the modules that run. Shared by everyone.",
+    ...inputs.map(([r, input]) => h("div", { class: "row" }, h("label", null, `${r.label} (${r.min}-${r.max})`, input))),
+    h("div", { class: "row" }, h("button", { class: "btn primary small", onclick: async () => {
+      try { await send("PATCH", `${HUB}/admin/settings`, Object.fromEntries(inputs.map(([r, i]) => [r.key, Number(i.value)]))); flash(note, "Saved"); }
+      catch (err) { flash(note, err.message, false); }
+    } }, "Save"), note));
 }
 
 // ---------------------------------------------------------------- admin: sources and connectors (hub)

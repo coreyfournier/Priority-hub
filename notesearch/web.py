@@ -16,6 +16,7 @@ GET /api/v1/modules                           the modules that run (code, ...): 
 GET /api/v1/repos                             code module: searchable repositories with aliases, project, version
 GET /api/v1/code/search?q=&repo=&path=&language=&words=1&facets=1&limit=      code module
 GET /api/v1/code/file?repo=&path=&start=&end=                                code module
+GET /api/v1/catalog/{search|node|neighbors|impact|changes}?q=&id=&kind=&project=&depth=&...   catalog module
 GET /api/v1/admin/{status|config|config/ollama|cloud|cloud/models}   enricher admin (forwarded; see ADMIN_ALLOWED)
 GET /api/v1/hub/{admin|notes|...}               hub: connectors, sources, new notes (forwarded; see HUB_ALLOWED)
 GET /api/v1/events                            live updates (Server-Sent Events): which part changed, never the data

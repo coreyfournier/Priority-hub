@@ -19,6 +19,7 @@ What a module can give, every part optional:
 | | rest_routes(tools) | routes under /api/v1 |
 | hub (Ask) | ask_tools() | tools for the Ask agent: {name: AskTool} |
 | web UI | ui_script, nav | ui/<file> in the module's package, served at /modules/<id>.js; menu entries |
+| Settings | settings | its limits and switches: shared settings (an admin's), shown and changed in Settings > System |
 
 A module keeps its data in its own store, through its own repositories (a repos/ package, like the core), and never
 reads another module's tables. Modules talk through the core (the repository list, users) or through `uses`: another
@@ -71,6 +72,18 @@ class AskTool:
 
 
 @dataclass
+class Setting:
+    """A whole-number setting a module reads (a limit, say). Shared by everyone, so only an admin changes it; shown in
+    Settings > System with its range. The hub validates it; a module that runs in the search server gets the value
+    through its snapshot."""
+    key: str
+    default: int
+    minimum: int
+    maximum: int
+    label: str
+
+
+@dataclass
 class NavEntry:
     view: str
     label: str
@@ -86,6 +99,7 @@ class Module:
     ui_script: str | None = None     # file in the package's ui/ folder
     mcp_instructions: str = ""
     nav: tuple[NavEntry, ...] = ()
+    settings: tuple[Setting, ...] = ()
     package_dir: Path | None = None  # set when found
 
     def hub_start(self, hub: HubContext) -> None: ...

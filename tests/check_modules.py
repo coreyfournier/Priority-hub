@@ -75,7 +75,7 @@ ok("Code: list_repos" in server.server.instructions, "its sentence in the MCP in
 
 from notesearch.hub import ask as ask_mod  # noqa: E402
 
-ok(set(ask_mod.module_tools()) == {"search_code", "read_code_file", "list_repos"}, "its Ask tools")
+ok({"search_code", "read_code_file", "list_repos"} <= set(ask_mod.module_tools()), "its Ask tools")
 
 from notesearch.hub.app import Publisher, build_app, start_modules  # noqa: E402
 from notesearch.hub.repositories import open_repositories  # noqa: E402

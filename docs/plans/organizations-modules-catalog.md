@@ -1,6 +1,6 @@
 # Plan: organizations, modules, and the catalog
 
-Status: phases 1-3 built 2026-12-22 (not deployed). Each phase ships on its own.
+Status: phases 1-4 built 2026-12-22 (not deployed). Each phase ships on its own.
 
 ## Decisions
 

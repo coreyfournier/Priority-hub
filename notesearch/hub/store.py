@@ -115,6 +115,7 @@ HUB_DEFAULTS = {
 }
 # settings shared by everyone (stored under user 0): which models and endpoints run, and how the hub is reached.
 # Only an admin changes them. Every other setting is each person's own.
+INT_RANGES: dict[str, tuple[int, int]] = {}  # whole-number settings modules add: key -> (minimum, maximum)
 SYSTEM_SETTINGS = {"review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps", "watch_minutes",
                    "agent_hub_url", "coding_endpoint", "coding_model", "index_note_station"}
 

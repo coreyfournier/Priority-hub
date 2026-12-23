@@ -29,7 +29,7 @@ class CatalogRepository(Protocol):
     def transport_inputs(self, org: int) -> tuple[list[dict], list[dict], dict]: ...
     def replace_transports(self, org: int, nodes: list[dict]) -> None: ...
     def counts(self, org: int) -> dict: ...
-    def publish(self, dest: Path) -> None: ...
+    def publish(self, dest: Path, settings: dict) -> None: ...  # with the settings the search server needs
 
 
 SCHEMA = """
@@ -213,10 +213,14 @@ class SqliteCatalogStore:
                     "edges": q("SELECT count(*) FROM edges WHERE org_id = ?"),
                     "changes": q("SELECT count(*) FROM changes WHERE org_id = ?")}
 
-    def publish(self, dest: Path) -> None:
+    def publish(self, dest: Path, settings: dict) -> None:
         with self.lock:
             self.conn.commit()
             out = sqlite3.connect(dest / "catalog.db")
             self.conn.backup(out)
+            out.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            out.executemany("INSERT INTO settings (key, value) VALUES (?, ?)",
+                            [(k, json.dumps(v)) for k, v in settings.items()])
+            out.commit()
             out.execute("PRAGMA journal_mode = DELETE")
             out.close()

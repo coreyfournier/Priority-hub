@@ -16,7 +16,7 @@ from typing import Protocol
 
 from ...persistence import sqlite_migrate as migrate
 from ...users import OWNER, SYSTEM, scoped_id  # noqa: F401
-from ..store import CONNECTOR_TYPES, HUB_DEFAULTS, SYSTEM_SETTINGS, item_id  # noqa: F401
+from ..store import CONNECTOR_TYPES, HUB_DEFAULTS, INT_RANGES, SYSTEM_SETTINGS, item_id  # noqa: F401
 
 log = logging.getLogger(__name__)
 
@@ -266,6 +266,9 @@ class SqliteHub:
             if key == "mcp_writes_per_hour" and (
                     not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 1000):
                 raise ValueError("Claude's changes an hour must be a whole number from 0 to 1000")
+            if key in INT_RANGES and (not isinstance(value, int) or isinstance(value, bool)
+                                      or not INT_RANGES[key][0] <= value <= INT_RANGES[key][1]):
+                raise ValueError(f"{key} must be a whole number from {INT_RANGES[key][0]} to {INT_RANGES[key][1]}")
             if key == "ask_max_steps" and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 20):
                 raise ValueError("ask_max_steps must be 1-20")
             if key in ("review_endpoint", "review_model", "planner_model", "ask_model") and (

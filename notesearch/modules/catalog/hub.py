@@ -158,11 +158,16 @@ class CatalogHub:
     def publish(self, out: Path) -> None:
         if self.syncs and any(s["sent"] for s in self.syncs.values()):
             return  # an upload is under way: publish when it ends
-        if self.published == self.store.version and (out / "catalog" / "CURRENT").exists():
+        key = (self.store.version, self.hub.db.settings_version)
+        if self.published == key and (out / "catalog" / "CURRENT").exists():
             return
+        from . import MODULE
+        values = self.hub.db.settings()
+        settings = {s.key: values.get(s.key, s.default) for s in MODULE.settings}  # the limits, for the search server
         try:
-            snap = snapshots.publish(out / "catalog", self.store.publish, keep=KEEP_SNAPSHOTS)
-            self.published = self.store.version
+            snap = snapshots.publish(out / "catalog", lambda dest: self.store.publish(dest, settings),
+                                     keep=KEEP_SNAPSHOTS)
+            self.published = key
             log.info("published catalog snapshot %s", snap)
         except Exception:
             log.exception("publishing the catalog snapshot failed")

@@ -406,6 +406,23 @@ output after a successful crawl.
   catalog.
 - **Privacy:** no email address is stored (any in the output is removed); git author names are text only and never
   matched to hub people.
+- **Tools** (`query.py`, in the search server, over the snapshot; every query is scoped to the person's
+  organizations): `catalog_search` (words plus kind, project and attribute filters: PII, documented, stale, observed,
+  HTTP method, entry kind, environment; counts per kind and project), `catalog_node` (a node, its relationships in
+  and out with how each is known, owners from the most specific ownership area of its source, link),
+  `catalog_neighbors` (hops along chosen relationship types), `catalog_impact` and `catalog_changes`. The same are
+  REST routes under `/api/v1/catalog/` and Ask tools.
+- **Impact analysis** follows what depends on a node, downstream: a table's readers and writers (writers are
+  affected but not followed further), a field's table and the endpoints exposing it, an event's topics and contract
+  consumers, a topic's consumers (the named consumer, not only its service), a consumer's entry point (same file and
+  method), what an entry point or endpoint writes, what a service produces to. Each hit has its path and the
+  certainty of its weakest hop (Exact, Inference, Observed); inferred and observed hops can be left out. Results are
+  grouped by project with owners.
+- **Limits:** `catalog_max_depth` (1-8, default 4) and `catalog_max_nodes` (10-2000, default 200), in Settings >
+  System. A module declares its settings (`Module.settings`); the hub validates them by range, and the catalog
+  snapshot carries their values for the search server.
+- **Scopes:** attribute kinds a scope hides (PII flags, runtime facts such as observed edges and subscriptions,
+  ownership) are left out of what a query returns; none are hidden today.
 
 ## Data access (repositories)
 

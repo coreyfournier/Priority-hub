@@ -680,6 +680,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                 c["repos"] = counts.get(c["name"], {"found": 0, "chosen": 0})
         return JSONResponse({"settings": db.settings(user), "connectors": connectors, "collectors": db.collectors(user),
                              "orgs": db.repo("orgs").orgs_of(user),
+                             "module_settings": [{"module": m.title, "key": s.key, "label": s.label, "min": s.minimum,
+                                                  "max": s.maximum} for m in modules for s in m.settings],
                              "types": {k: {"label": v["label"], "settings": v["settings"], "secrets": v["secrets"], "push": bool(v.get("push"))}
                                        for k, v in CONNECTOR_TYPES.items()},
                              "notes": len(S(request).notes.list()), "snapshot": publisher.published is not None,
@@ -1701,9 +1703,20 @@ def main() -> None:
                 timeout_graceful_shutdown=3)  # open live-update streams never end by themselves
 
 
+def register_settings(modules) -> None:
+    """The modules' settings join the hub's: shared (an admin's), validated by their range."""
+    from .store import HUB_DEFAULTS, INT_RANGES
+    for m in modules:
+        for s in m.settings:
+            HUB_DEFAULTS.setdefault(s.key, s.default)
+            SYSTEM_SETTINGS.add(s.key)
+            INT_RANGES[s.key] = (s.minimum, s.maximum)
+
+
 def start_modules(modules, data: Path, db: HubDB, repositories, publisher: Publisher) -> HubContext:
     """Start each module in the hub (its store, its background work). Returns the context they were given."""
     hub = HubContext(data=data, db=db, repositories=repositories, wake=publisher.wake.set)
+    register_settings(modules)
     for m in modules:
         m.hub_start(hub)
         log.info("module %s started", m.id)
