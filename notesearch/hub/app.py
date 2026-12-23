@@ -423,7 +423,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err("there is no repository list", 503)
         org = connector_org(db, connector, U(request))
         if org is None:
-            return err("this connector has no organization: choose the one its code belongs to in Settings, Connectors", 403)
+            return err("this connector has no organization you are in: choose one in Settings, Connectors", 403)
         n = await run_in_threadpool(repositories.discovered, org, connector, U(request), repos)
         return JSONResponse({"repos": n})
 
