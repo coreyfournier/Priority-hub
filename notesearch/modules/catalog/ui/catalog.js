@@ -35,7 +35,7 @@
                    ["observed", "Telemetry", "seen in telemetry", "not seen in telemetry"]];
   const day = iso => fmtDate((iso || "").slice(0, 10));
   const SHOWN_KINDS = ["service", "endpoint", "table", "field", "event", "topic", "queue", "consumer", "entry", "cosmos",
-                       "setting", "dependency", "datastore", "azure", "change"];
+                       "setting", "label", "dependency", "datastore", "azure", "change"];
   const plural = (n, word) => `${num(n)} ${word}${n === 1 ? "" : "s"}`;
   const link = (id, label, project, extra = {}) => h("a", { href: `#/catalog?${new URLSearchParams({ id, ...(project ? { project } : {}), ...extra })}` }, label);
   const sure = c => c && c !== "Exact" ? h("span", { class: `badge cat-sure-${c}`, title: c === "Inference" ? "Derived from names or patterns, not declared: check before relying on it" : "Seen only in telemetry, not in the code" }, c.toLowerCase()) : null;
@@ -143,7 +143,7 @@
     if (v === false) return "no";
     if (Array.isArray(v)) {
       if (v.length && typeof v[0] === "object") return h("div", null, v.slice(0, 60).map(x => h("div", null,
-        Object.entries(x).filter(([, y]) => y !== null && y !== "" && y !== false).map(([k, y]) => k === "name" ? String(y) : `${k}: ${y === true ? "yes" : typeof y === "object" ? JSON.stringify(y) : y}`).join(" · "))),
+        Object.entries(x).filter(([k, y]) => y !== null && y !== "" && y !== false && !(k === "rules" && x.filter)).map(([k, y]) => k === "name" ? String(y) : `${k}: ${y === true ? "yes" : typeof y === "object" ? JSON.stringify(y) : y}`).join(" · "))),
         v.length > 60 ? h("div", { class: "small" }, `… and ${v.length - 60} more`) : null);
       return v.join(", ");
     }
@@ -158,7 +158,7 @@
     loading(out);
     try {
       const n = await api("/catalog/node", { id, project });
-      const attrs = Object.entries(n.attrs || {});
+      const attrs = Object.entries(n.attrs || {}).filter(([k]) => k !== "labelGaps");  // the summary says it in words
       const groups = Object.entries(n.edges);
       const codeLink = n.source_file && moduleViews.code
         ? h("a", { href: `#/code?${new URLSearchParams({ q: n.source_file.split("/").pop(), path: n.source_file })}`, title: "Look for this file in the Code page" }, "In Code") : null;
@@ -183,7 +183,7 @@
           h("ul", { class: "cat-edges" }, edges.map(e => h("li", null, link(e.node, e.name || e.node, e.project), " ", sure(e.resolution),
             h("div", { class: "meta" }, e.project && e.project !== n.project ? h("span", null, e.project) : null,
               e.how ? h("span", null, e.how) : null, e.environment ? h("span", null, e.environment) : null,
-              ["consumer", "subscription", "operation", "purpose", "reason", "setting"].filter(k => e[k]).map(k => h("span", null, `${k}: ${e[k]}`))))))]));
+              ["consumer", "subscription", "operation", "purpose", "reason", "setting", "mechanism", "messageType"].filter(k => e[k]).map(k => h("span", null, `${k}: ${e[k]}`))))))]));
     } catch (err) { if (!emptyCatalog(out, err)) failed(out, err); }
   }
 

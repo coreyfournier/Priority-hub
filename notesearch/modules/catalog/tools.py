@@ -49,7 +49,8 @@ def fmt_node(n: dict) -> str:
         total = n["edge_counts"][group]
         lines.append(f"{group} ({total}{', first ' + str(len(edges)) if total > len(edges) else ''}):")
         for e in edges:
-            extra = ", ".join(f"{k} {e[k]}" for k in ("consumer", "subscription", "operation", "reason") if e.get(k))
+            extra = ", ".join(f"{k} {e[k]}" for k in ("consumer", "subscription", "operation", "reason", "mechanism", "messageType")
+                              if e.get(k))
             lines.append(f"  - {e['node']}" + (f" [{e['project']}]" if e.get("project") else "") + f" ({e['how']})"
                          + (f"; {extra}" if extra else ""))
     return "\n".join(lines)

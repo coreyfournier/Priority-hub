@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 
-from . import summaries
+from . import labels, summaries
 
 SCHEMA_VERSIONS = ("1",)
 TRANSPORT_EDGES = {"CONSUMES_FROM", "PRODUCES_TO", "CARRIED_ON", "REFERENCES"}
@@ -90,7 +90,9 @@ def build(manifest: dict, doc: dict) -> dict:
             if t.get("name"):
                 node(f"{kind}:{t['name']}", kind, t["name"], namespace=t.get("namespace"), observed=t.get("observed"),
                      stale=t.get("stale"), testOnly=t.get("testOnly"), evidence=t.get("evidence"),
-                     environments=t.get("environments"), subscriptions=t.get("subscriptions"))
+                     environments=t.get("environments"),
+                     subscriptions=[labels.subscription(s) for s in t.get("subscriptions") or [] if isinstance(s, dict)]
+                     if t.get("subscriptions") is not None else None)
 
     tables = {}
     for t in doc.get("tables") or []:
@@ -142,7 +144,7 @@ def build(manifest: dict, doc: dict) -> dict:
     def end(id_, props):
         if id_ == project:
             return service_id
-        if id_.startswith(("entry:", "cosmos:", "setting:", "topic:", "queue:", "service:")) or id_ in nodes:
+        if id_.startswith(("entry:", "cosmos:", "setting:", "topic:", "queue:", "service:", "label:")) or id_ in nodes:
             return id_
         return None
 
@@ -161,6 +163,14 @@ def build(manifest: dict, doc: dict) -> dict:
                 node(to_id, kind, to)  # a transport named only by an edge (CARRIED_ON can be the only mention)
             else:
                 to_id = to
+        if t == "SETS_LABEL" and to_id.startswith("label:"):  # a label this project sets on the messages it sends
+            lab = node(to_id, "label", to_id.split(":", 1)[1], "", props.get("file") or props.get("sourceFile"),
+                       props.get("line") or props.get("sourceLine"))
+            ms = lab["attrs"].setdefault("mechanisms", [])
+            if props.get("mechanism") and props["mechanism"] not in ms:
+                ms.append(props["mechanism"])
+            if props.get("perMessageType"):
+                lab["attrs"]["perMessageType"] = True
         if t == "REFERENCES" and to.startswith("setting:"):
             node(to_id, "setting", to.split(":", 1)[1], reason=props.get("reason"))
         for id_ in (frm_id, to_id):
@@ -239,6 +249,8 @@ def transports(declared: list[dict], edges: list[dict], events: dict[str, str]) 
     """The shared view of each topic and queue across projects: declared[] are each project's declarations (nodes),
     edges[] every edge that touches one, events {event id: name}. One node each, project ""."""
     out: dict[str, dict] = {}
+    label_edges = [e for e in edges if e["type"] == "SETS_LABEL"]
+    edges = [e for e in edges if e["type"] != "SETS_LABEL"]
     for n in declared:
         t = out.setdefault(n["id"], {"id": n["id"], "kind": n["kind"], "project": "", "name": n["name"],
                                      "description": "", "attrs": {"projects": []}, "source_file": None,
@@ -256,5 +268,11 @@ def transports(declared: list[dict], edges: list[dict], events: dict[str, str]) 
             else:
                 t["attrs"].setdefault(k, v)
     for t in out.values():
-        t["summary"] = summaries.transport(t, [e for e in edges if t["id"] in (e["from_id"], e["to_id"])], events)
+        mine = [e for e in edges if t["id"] in (e["from_id"], e["to_id"])]
+        if t["kind"] == "topic":
+            producers = {e["project"] for e in mine if e["type"] == "PRODUCES_TO" and e["to_id"] == t["id"]}
+            carried = [events.get(e["from_id"], e["from_id"]) for e in mine if e["type"] == "CARRIED_ON"]
+            t["attrs"]["labels"] = labels.produced(label_edges, producers, carried)
+            t["attrs"]["labelGaps"] = labels.gaps(t["attrs"].get("subscriptions") or [], t["attrs"]["labels"])
+        t["summary"] = summaries.transport(t, mine, events)
     return list(out.values())

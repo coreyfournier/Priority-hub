@@ -172,13 +172,14 @@ class SqliteCatalogStore:
         return len(names)
 
     def transport_inputs(self, org: int) -> tuple[list[dict], list[dict], dict]:
-        """Every project's transport declarations, every edge touching a transport, and event names."""
+        """Every project's transport declarations, every edge touching a transport or setting a label, and event
+        names."""
         with self.lock:
             declared = [self._node(r) for r in self.conn.execute(
                 "SELECT * FROM nodes WHERE org_id = ? AND kind IN ('topic', 'queue') AND project != ''", (org,))]
             edges = [self._edge(r) for r in self.conn.execute(
                 "SELECT * FROM edges WHERE org_id = ? AND (to_id LIKE 'topic:%' OR to_id LIKE 'queue:%' "
-                "OR from_id LIKE 'topic:%' OR from_id LIKE 'queue:%')", (org,))]
+                "OR from_id LIKE 'topic:%' OR from_id LIKE 'queue:%' OR type = 'SETS_LABEL')", (org,))]
             events = {r["id"]: r["name"] for r in self.conn.execute(
                 "SELECT id, name FROM nodes WHERE org_id = ? AND kind = 'event'", (org,))}
         return declared, edges, events

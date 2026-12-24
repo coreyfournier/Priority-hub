@@ -174,6 +174,13 @@ def _transport_decl(n, c):
     return f"{n['kind'].capitalize()} {n['name']} as {c.project} declares it."
 
 
+def _label(n, c):
+    a = n["attrs"]
+    how_set = ", ".join(a.get("mechanisms") or []) or "mechanism unknown"
+    what = "the message type's name" if a.get("perMessageType") else n["name"]
+    return f"Message label {what}, set in {c.project} ({how_set})."
+
+
 def _plain(label):
     return lambda n, c: f"{label} {n['name']} in {c.project}. {n['description']}"
 
@@ -181,7 +188,7 @@ def _plain(label):
 KINDS = {"service": _service, "table": _table, "field": _field, "endpoint": _endpoint, "event": _event,
          "consumer": _consumer, "entry": _entry, "cosmos": _cosmos, "topic": _transport_decl, "queue": _transport_decl,
          "azure": _plain("Azure resource"), "dependency": _plain("Dependency on"), "setting": _plain("Setting"),
-         "datastore": _plain("Data store")}
+         "datastore": _plain("Data store"), "label": _label}
 
 
 def rollup(c: Context) -> dict:
@@ -200,7 +207,30 @@ def rollup(c: Context) -> dict:
 
 
 def _subscription(s: dict) -> str:
-    return f"{s.get('environment') or '?'}/{s.get('name') or '?'} ({s.get('status') or '?'})"
+    f = f"; filter {s['filter']}" if s.get("filter") and not s["filter"].startswith("unknown") else ""
+    return f"{s.get('environment') or '?'}/{s.get('name') or '?'} ({s.get('status') or '?'}{f})"
+
+
+def _labels(a: dict) -> str:
+    """What the topic's producers label their messages with, and where no subscription takes them."""
+    got, g = a.get("labels") or [], a.get("labelGaps") or {}
+    if not got:
+        return ""
+    def one(x):
+        what = "a header named Subject or Label only" if x["mechanism"] == "header-only" else (
+            "the message type's name" if x["label"] == "*" else x["label"])
+        return f"{what} ({x['project']}{', ' + x['mechanism'] if x['mechanism'] and x['mechanism'] != 'header-only' else ''})"
+    text = (f"Labels set by the projects that produce to it (the crawler records labels per project, not per topic): "
+            f"{_names(dict.fromkeys(map(one, got)))}. ")
+    if g.get("unaccepted"):
+        text += "Labels no subscription accepts: " + "; ".join(f"{env}: {', '.join(v)}" for env, v in g["unaccepted"].items()) + ". "
+    if g.get("unreadable"):
+        text += ("Label check not possible in " + "; ".join(f"{env} (filters it can't read: {', '.join(v)})"
+                                                         for env, v in g["unreadable"].items()) + ". ")
+    if h := g.get("headerOnly"):
+        text += (f"Header-only label from {', '.join(h['projects'])}: subscriptions filtering on sys.Label never see it "
+                 f"({', '.join(h['subscriptions'])}). ")
+    return text
 
 
 def transport(t: dict, edges: list[dict], events: dict) -> str:
@@ -225,6 +255,7 @@ def transport(t: dict, edges: list[dict], events: dict) -> str:
             + (f"Producers: {_names(short(e['from_id']) + ' (' + how(e) + ')' for e in producers)}. " if producers else "")
             + (f"Azure subscriptions: {_names(map(_subscription, subs))}. " if subs else "")
             + (f"Subscriptions with no declared consumer: {_names(lonely)}. " if lonely else "")
+            + _labels(a)
             + (f"Events carried: {_names(events.get(e['from_id'], e['from_id']) + ' (' + how(e) + ')' for e in carried)}." if carried else ""))
     return " ".join(text.split())
 

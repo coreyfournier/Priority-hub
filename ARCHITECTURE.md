@@ -403,6 +403,12 @@ output after a successful crawl.
 - **Topics and queues** are declared and used by several projects: each project's declaration is kept with it, and a
   shared view (project `''`) is rebuilt after each upload with the declared, observed and producing projects, the Azure
   subscriptions (and those no consumer declares) and the events carried.
+- **Labels** (`labels.py`): each subscription's filter rules are read into what it accepts (any label, some labels,
+  nothing, or unknown for SQL it can't read; rules absent are unknown, `[]` receives nothing). `SETS_LABEL` (project to
+  `label:<value>`) makes label nodes; a topic's shared view lists the labels set by the projects that produce to it (a
+  per-message-type label becomes the events the topic carries), labels no subscription accepts per environment, where
+  unreadable filters stop that check, and header-only labels where a subscription filters on `sys.Label`. The crawler
+  records labels per project, not per topic, so a project producing to several topics counts on each.
 - **Search:** each node has a summary filled from its attributes by templates (`summaries.py`, no model); inferred and
   observed facts always say so. A full-text index (FTS5) covers summaries, names and identifiers; a per-project
   rollup lists undocumented consumers, unresolved settings and stale transports. Notes search doesn't include the

@@ -24,7 +24,7 @@ from .summaries import how, owner_text, owners_for
 CATALOG_DIR = Path(os.environ.get("HUB_PUBLISHED_DIR", "/hub-published")) / "catalog"
 DEFAULTS = {"catalog_max_depth": 4, "catalog_max_nodes": 200}
 KINDS = ("service", "table", "field", "endpoint", "event", "topic", "queue", "consumer", "entry", "cosmos", "azure",
-         "dependency", "datastore", "setting", "rollup", "change")
+         "dependency", "datastore", "setting", "label", "rollup", "change")
 RESOLUTIONS = ("Exact", "Inference", "Observed")
 _lock = threading.RLock()
 _open = {"id": None, "db": None}
@@ -210,8 +210,8 @@ def _edge_view(e: dict, other: str, names: dict) -> dict:
     return {"type": e["type"], "node": other, "name": names.get(other, other), "project": e["project"],
             "how": how(e), "resolution": e["resolution"], "confidence": e["confidence"], "evidence": e["evidence"],
             "environment": e["environment"],
-            **{k: e["props"][k] for k in ("consumer", "subscription", "operation", "purpose", "reason", "setting")
-               if e["props"].get(k)}}
+            **{k: e["props"][k] for k in ("consumer", "subscription", "operation", "purpose", "reason", "setting",
+                                          "mechanism", "messageType") if e["props"].get(k)}}
 
 
 def node(node_id: str, project: str | None = None, *, user: int, org=None, edges_per_type: int = 25) -> dict:
