@@ -203,6 +203,7 @@ SSO_COOKIE_SECRET=...      # openssl rand -base64 32 | tr -- '+/' '-_'
 SSO_GATE_SECRET=...        # openssl rand -hex 32
 SSO_ADMIN_EMAIL=you@example.com   # the e-mail you (person 1) sign in with
 SSO_ALLOWED_GROUPS=               # optional: only members of these provider groups may sign in
+SSO_ISSUER_HOST=sso.example.com   # optional: the SSO server's name, when it runs on this same machine
 WEB_OPEN=0
 ```
 

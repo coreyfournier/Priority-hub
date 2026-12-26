@@ -188,6 +188,9 @@ services:
     container_name: notesearch-signin
     profiles: [signin]
     ports: ["127.0.0.1:4180:4180"]  # only the reverse proxy on this machine reaches it
+    # When the SSO server runs on this machine (Synology SSO Server), reach it directly: DNS that sometimes answers
+    # with the public address sends the gate out through the router and back (slow, failed sign-ins).
+    extra_hosts: ["${SSO_ISSUER_HOST:-sso.invalid}:host-gateway"]
     environment:
       OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
       OAUTH2_PROXY_UPSTREAMS: http://notesearch-mcp:8765/
@@ -196,6 +199,7 @@ services:
       OAUTH2_PROXY_CLIENT_ID: ${SSO_CLIENT_ID:-}
       OAUTH2_PROXY_CLIENT_SECRET: ${SSO_CLIENT_SECRET:-}
       OAUTH2_PROXY_SCOPE: "openid email groups"   # what Synology SSO Server offers (no "profile")
+      OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256    # PKCE: a stolen sign-in code is useless without the gate's secret half
       OAUTH2_PROXY_ALLOWED_GROUPS: ${SSO_ALLOWED_GROUPS:-}   # only members of these groups, comma-separated; empty: anyone the SSO app allows
       OAUTH2_PROXY_REDIRECT_URL: ${SSO_REDIRECT_URL:-}   # https://<site>/oauth2/callback
       OAUTH2_PROXY_COOKIE_SECRET: ${SSO_COOKIE_SECRET:-}
