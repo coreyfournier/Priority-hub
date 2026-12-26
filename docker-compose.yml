@@ -205,6 +205,7 @@ services:
       OAUTH2_PROXY_EMAIL_DOMAINS: "*"        # who may sign in: the SSO server's app settings, then the hub's
       OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL: "true"   # Synology doesn't mark e-mails verified
       OAUTH2_PROXY_REVERSE_PROXY: "true"     # trust the reverse proxy's X-Forwarded-* (real visitor address)
+      OAUTH2_PROXY_TRUSTED_PROXY_IPS: "127.0.0.1/32,172.16.0.0/12"   # only from the reverse proxy on this machine
       OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
       OAUTH2_PROXY_PASS_BASIC_AUTH: "true"
       OAUTH2_PROXY_PASS_USER_HEADERS: "true"   # X-Forwarded-Preferred-Username: a new person's name, when the provider sends one

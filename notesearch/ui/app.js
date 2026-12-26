@@ -60,9 +60,20 @@ function h(tag, attrs, ...children) {
   return el;
 }
 
+// Behind the sign-in gate, a 401 means the sign-in ran out: load the page again, which goes through sign-in and comes
+// back. At most once a minute, so a server that refuses for another reason doesn't reload in a loop.
+function signedOut(res) {
+  if (res.status !== 401) return;
+  const last = Number(sessionStorage.getItem("signin-reload") || 0);
+  if (Date.now() - last < 60000) return;
+  sessionStorage.setItem("signin-reload", String(Date.now()));
+  location.reload();
+}
+
 async function api(path, params) {
   const qs = params ? "?" + new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null)) : "";
   const res = await fetch(`${API}${path}${qs}`, { headers: { Accept: "application/json" } });
+  signedOut(res);
   let body;
   try { body = await res.json(); } catch { body = {}; }
   if (!res.ok) throw Object.assign(new Error(body.error || `Request failed (${res.status})`), { status: res.status });
@@ -1161,6 +1172,7 @@ async function viewPeople() {
 async function send(method, path, body) {
   const res = await fetch(`${API}${path}`, { method, headers: { "Content-Type": "application/json", Accept: "application/json", "X-Client-Id": CLIENT_ID },
     body: body === undefined ? undefined : JSON.stringify(body) });
+  signedOut(res);
   let data;
   try { data = await res.json(); } catch { data = {}; }
   if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status, data });
