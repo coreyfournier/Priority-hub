@@ -184,7 +184,7 @@ services:
   # Turn WEB_OPEN off with it.
   signin:
     <<: *hardened
-    image: quay.io/oauth2-proxy/oauth2-proxy:${OAUTH2_PROXY_VERSION:-v7.15.6}
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6   # a plain tag: Dependabot updates it
     container_name: notesearch-signin
     profiles: [signin]
     ports: ["127.0.0.1:4180:4180"]  # only the reverse proxy on this machine reaches it

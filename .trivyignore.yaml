@@ -1,0 +1,18 @@
+# Known findings the weekly image scan (.github/workflows/image-scan.yml) lets pass until a date. Each needs a reason
+# and an end date: when it passes, the finding fails the scan again, so nothing is waved through for good.
+vulnerabilities:
+  # oauth2-proxy v7.15.6 (the newest release) is built with Go 1.26.10 / x/net 0.62.0; the fixes are in Go 1.26.12
+  # and x/net 0.64.0, and upstream has an open request and pull request for a rebuilt image. The gate listens only on
+  # 127.0.0.1 behind DSM's reverse proxy (LAN only); the worst of these is a denial of service.
+  - id: CVE-2026-97044
+    statement: "oauth2-proxy has no release with Go 1.26.12 / x/net 0.64.0 yet"
+    expired_at: 2027-01-31
+  - id: CVE-2026-97048
+    statement: "oauth2-proxy has no release with Go 1.26.12 yet"
+    expired_at: 2027-01-31
+  - id: CVE-2026-97049
+    statement: "oauth2-proxy has no release with Go 1.26.12 yet"
+    expired_at: 2027-01-31
+  - id: CVE-2026-97053
+    statement: "oauth2-proxy has no release with Go 1.26.12 yet"
+    expired_at: 2027-01-31
