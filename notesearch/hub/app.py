@@ -48,6 +48,7 @@ from .ask import Ask
 from .priority import Priorities
 from .review import ReviewError, Reviews
 from .store import CONNECTOR_TYPES, SYSTEM_SETTINGS, HubDB, clean_item
+from .repos.hub import clean_sign_in
 from .tokens import PERMISSIONS, Tokens
 
 log = logging.getLogger("notesearch.hub")
@@ -543,20 +544,74 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse(org_view(org, scope))
 
     async def admin_users(request: Request):
-        """Everyone's names, for adding people to an organization (a hub admin or an organization admin)."""
-        if not is_admin(request) and not access.hub_scope(db, U(request)).admin_of:
+        """Everyone's names, for adding people to an organization (a hub admin or an organization admin). Sign-in
+        e-mails only for a hub admin."""
+        if is_admin(request):
+            return JSONResponse({"users": db.users()})
+        if not access.hub_scope(db, U(request)).admin_of:
             return err("only an admin can see everyone", 403)
-        return JSONResponse({"users": db.users()})
+        return JSONResponse({"users": [{k: v for k, v in u.items() if k != "sign_in"} for u in db.users()]})
 
     async def admin_user_create(request: Request):
         if not is_admin(request):
             return err("only an admin can add people", 403)
         try:
-            u = db.add_user((await body_json(request)).get("name"))
+            body = await body_json(request)
+            u = db.add_user(body.get("name"), body.get("sign_in") or "")
         except ValueError as e:
             return err(str(e))
         logged(request, "user.create", str(u["id"]), u["name"])
         return JSONResponse(u, 201)
+
+    async def admin_user_update(request: Request):
+        """A hub admin sets a person's name or sign-in e-mail ('' takes it away)."""
+        if not is_admin(request):
+            return err("only an admin can change people", 403)
+        user = int(request.path_params["user"])
+        if db.user(user) is None:
+            return err("no such person", 404)
+        try:
+            body = await body_json(request)
+            if "name" in body:
+                db.rename_user(user, body["name"])
+            if "sign_in" in body:
+                db.set_sign_in(user, body["sign_in"])
+                logged(request, "user.sign_in", str(user), "set" if body["sign_in"] else "removed")
+        except ValueError as e:
+            return err(str(e))
+        return JSONResponse(db.user(user))
+
+    async def sign_in(request: Request):
+        """For the search server, when someone comes through the sign-in gate: the person whose sign-in e-mail it
+        is. Someone new becomes a new person when the "signin_create_people" setting is on; else 404."""
+        if request.scope.get(VIA_KEY) != "service":
+            return err("not available here", 404)
+        body = await body_json(request)
+        try:
+            email = clean_sign_in(body.get("email"))
+        except ValueError as e:
+            return err(str(e))
+        if not email:
+            return err("email is required")
+        u = db.user_by_sign_in(email)
+        if u:
+            return JSONResponse({**u, "created": False})
+        if not db.settings()["signin_create_people"]:
+            return err("nobody signs in with that e-mail, and new people aren't added on sign-in", 404)
+        name = str(body.get("name") or "").strip()[:80] or email.split("@")[0]
+        try:
+            u = db.add_user(name, email)
+        except ValueError:  # signed in twice at once: the other request made them
+            u = db.user_by_sign_in(email)
+            if not u:
+                raise
+            return JSONResponse({**u, "created": False})
+        try:
+            tokens.log(u["id"], "", "signin", "user.create", str(u["id"]), "first sign-in")
+        except Exception:
+            log.exception("could not record the new person in the change log")
+        log.info("person %d was added on their first sign-in", u["id"])
+        return JSONResponse({**u, "created": True})
 
     async def ingest_items(request: Request):
         try:
@@ -1520,6 +1575,8 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/admin/orgs/{org:int}/members/{user:int}", admin_org_member_remove, methods=["DELETE"]),
         Route("/admin/users", admin_users, methods=["GET"]),
         Route("/admin/users", admin_user_create, methods=["POST"]),
+        Route("/admin/users/{user:int}", admin_user_update, methods=["PATCH"]),
+        Route("/sign-in", sign_in, methods=["POST"]),
         Route("/admin/ingest-token", admin_ingest_token),
         Route("/reviews", review_call(reviews_list), methods=["GET"]),
         Route("/reviews", review_call(reviews_start), methods=["POST"]),
@@ -1656,6 +1713,24 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     return auth
 
 
+def link_owner_sign_in(db, email: str) -> str:
+    """SSO_ADMIN_EMAIL (.env): the e-mail the owner (person 1) signs in with, so the first sign-in can't make
+    someone else the owner. Only fills it in while the owner has none: after that, Settings decides. Returns what was
+    done, for the log ('' for nothing)."""
+    try:
+        email = clean_sign_in(email)
+    except ValueError:
+        return "SSO_ADMIN_EMAIL is not an e-mail address; left alone"
+    owner = db.user(OWNER)
+    if not email or not owner or owner.get("sign_in"):
+        return ""
+    other = db.user_by_sign_in(email)
+    if other:
+        return f"SSO_ADMIN_EMAIL already belongs to person {other['id']}; the owner's sign-in was left empty"
+    db.set_sign_in(OWNER, email)
+    return "the owner signs in with SSO_ADMIN_EMAIL"
+
+
 def main() -> None:
     import uvicorn
 
@@ -1674,6 +1749,8 @@ def main() -> None:
     repositories = open_repositories(db, legacy=data / "code.db")  # code.db's list from before organizations
     if pinned := pin_connector_orgs(db):
         log.info("set the organization on %d source-control connectors from before it had to be chosen", pinned)
+    if msg := link_owner_sign_in(db, os.environ.get("SSO_ADMIN_EMAIL", "")):
+        log.info("%s", msg)
     events = Events()
     # model calls go to the enricher with LLM_TOKEN, which can do nothing else there
     llm_token = os.environ.get("LLM_TOKEN", "")

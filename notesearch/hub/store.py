@@ -112,12 +112,14 @@ HUB_DEFAULTS = {
     "agent_hub_url": "",           # the hub's address as the push agents' computer reaches it (filled into their prompts)
     "teams_channels": [],          # Teams channels the Teams agent copies (alert channels: only alerts count in Focus)
     "my_names": [],                # names meetings use for you (next steps owned by these are yours); empty: OWNER_NAMES
+    "signin_create_people": True,  # someone signing in (through the sign-in gate) with an unknown e-mail becomes a new person
 }
 # settings shared by everyone (stored under user 0): which models and endpoints run, and how the hub is reached.
 # Only an admin changes them. Every other setting is each person's own.
 INT_RANGES: dict[str, tuple[int, int]] = {}  # whole-number settings modules add: key -> (minimum, maximum)
 SYSTEM_SETTINGS = {"review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps", "watch_minutes",
-                   "agent_hub_url", "coding_endpoint", "coding_model", "index_note_station"}
+                   "agent_hub_url", "coding_endpoint", "coding_model", "index_note_station",
+                   "signin_create_people"}
 
 
 

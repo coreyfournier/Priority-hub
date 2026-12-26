@@ -190,6 +190,27 @@ claude mcp add --transport http notes http://<nas>:8765/mcp --header "Authorizat
 The web app and REST API are open on the network (`WEB_OPEN=1`) for use at home or over a VPN. Don't expose port 8765
 to the internet; set `WEB_OPEN` to `0` to require the token everywhere.
 
+**Signing in (optional).** To reach the web app through a reverse proxy, with each person signing in, use the
+`signin` gate ([oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/)) with an OpenID Connect provider such as
+Synology SSO Server. Register an app with the redirect URI `https://<site>/oauth2/callback`, then add to `.env`:
+
+```sh
+SSO_ISSUER_URL=https://sso.example.com/webman/sso    # the provider's issuer
+SSO_CLIENT_ID=...                                      # from the provider's app
+SSO_CLIENT_SECRET=...
+SSO_REDIRECT_URL=https://hub.example.com/oauth2/callback
+SSO_COOKIE_SECRET=...      # openssl rand -base64 32 | tr -- '+/' '-_'
+SSO_GATE_SECRET=...        # openssl rand -hex 32
+SSO_ADMIN_EMAIL=you@example.com   # the e-mail you (person 1) sign in with
+SSO_ALLOWED_GROUPS=               # optional: only members of these provider groups may sign in
+WEB_OPEN=0
+```
+
+Start it with `docker compose --profile signin up -d` and point the reverse proxy at `127.0.0.1:4180`. People are
+matched by the e-mail they sign in with. Someone new becomes a new person on their first sign-in, with nothing but
+their own data until an admin adds them to an organization. An admin sets sign-in e-mails, and can turn adding new
+people off, in Settings › Organizations. `/mcp` passes through the gate untouched and still needs a token.
+
 ### 7. Optional: GPU offload
 
 On a Windows PC with an NVIDIA GPU and Docker Desktop (WSL2), copy [offload/](offload/), create `offload/.env` with

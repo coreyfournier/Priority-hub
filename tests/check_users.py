@@ -93,7 +93,7 @@ c.close()
 odb = HubDB(old)
 Reviews(odb, None, lambda: odb.settings(1), lambda: [], "", "", "", "")
 Priorities(odb, lambda: odb.settings(1), "", "", "", "", [])
-ok(odb.users() == [{"id": 1, "name": "", "admin": True}], "the owner exists as user 1, an admin")
+ok(odb.users() == [{"id": 1, "name": "", "admin": True, "sign_in": ""}], "the owner exists as user 1, an admin")
 ok(odb.recent_items(None, 10, user=1)[0]["title"] == "Old mail" and odb.recent_items(None, 10, user=2) == [],
    "old items are the owner's")
 ok(odb.connectors(1)[0]["name"] == "gh" and odb.connectors_with_secrets(1)[0]["secrets"] == {"token": "t"},
@@ -173,7 +173,7 @@ ok(db.settings(2)["review_model"] == "shared-model", "the admin's change to a sh
 ok(client.get("/admin/storage", headers=as2).status_code == 403, "storage is the admin's")
 ok(client.get("/admin/ingest-token", headers=as2).status_code == 403, "the collectors' token is the owner's")
 ok(client.patch("/me", headers=as2, json={"name": "Priya Shah"}).json()["user"]["name"] == "Priya Shah"
-   and client.get("/me", headers=as2).json()["user"] == {"id": 2, "name": "Priya Shah", "admin": False},
+   and client.get("/me", headers=as2).json()["user"] == {"id": 2, "name": "Priya Shah", "admin": False, "sign_in": ""},
    "each person has a name of their own")
 
 # reviews, questions, Focus
@@ -326,4 +326,90 @@ closed = TestClient(server.Auth(server.build_http_app(), "m" * 40, web_open=Fals
 ok(closed.get("/api/v1/search?q=pelican").status_code == 401, "without WEB_OPEN, a request with no token is refused")
 ok(web.get("/api/v1/admin/status", headers={"Authorization": f"Bearer {ADMIN}", "X-User-Id": "2"}).status_code == 403,
    "the enricher's settings are the admin's")
+
+# signed in through the gate (oauth2-proxy sends Basic <e-mail>:<SSO_GATE_SECRET>); the hub says who that is
+import asyncio
+import base64
+GATE = "g" * 40
+asked = []
+
+
+async def fake_sign_in(email, name=""):
+    asked.append((email, name))
+    return {"owner@example.com": 1, "second@example.com": 2}.get(email.lower())
+
+gated = TestClient(server.Auth(server.build_http_app(), "m" * 40, web_open=False, admin_token=ADMIN,
+                               sso_secret=GATE, sign_in=fake_sign_in))
+basic = lambda name, secret=GATE: {"Authorization": "Basic " + base64.b64encode(f"{name}:{secret}".encode()).decode()}
+gsearch = lambda h: gated.get("/api/v1/search?q=pelican", headers=h)
+ok([r["title"] for r in gsearch(basic("Owner@Example.com")).json()["results"]] == ["Owner daily"],
+   "signed in with the owner's e-mail (any case): the owner")
+ok([r["title"] for r in gsearch({**basic("second@example.com"), "X-User-Id": "1"}).json()["results"]] == ["Second daily"],
+   "signed in as the second person: them, whatever X-User-Id says")
+gsearch({**basic("second@example.com"), "X-Forwarded-Preferred-Username": "priya"})
+ok(asked[-1] == ("second@example.com", "priya"), "the gate's user name goes to the hub, for a new person's name")
+r = gsearch(basic("stranger@example.com"))
+ok(r.status_code == 403 and "stranger@example.com" in r.json()["error"] and "Settings" in r.json()["error"],
+   "signed in but the hub doesn't know them (and adds nobody): refused, and told what to do")
+n = len(asked)
+ok(gsearch(basic("owner@example.com", "x" * 40)).status_code == 401 and len(asked) == n,
+   "the gate's header with the wrong secret is refused, without asking the hub")
+ok(gsearch({}).status_code == 401, "no sign-in and no token: refused")
+ok(gsearch({"Authorization": "Basic !!notbase64"}).status_code == 401, "a broken Basic header is refused")
+ok(gsearch(basic("")).status_code == 401, "an empty user name is refused")
+ok(gated.post("/mcp", headers=basic("owner@example.com"), json={}).status_code == 401,
+   "the gate's sign-in never opens /mcp: that needs a token")
+ok(gsearch({"Authorization": "Bearer " + "m" * 40}).status_code == 200, "the MCP token still works for the API")
+nogate = TestClient(server.Auth(server.build_http_app(), "m" * 40, web_open=False, admin_token=ADMIN, sign_in=fake_sign_in))
+ok(nogate.get("/api/v1/search?q=pelican", headers=basic("owner@example.com")).status_code == 401,
+   "without SSO_GATE_SECRET, a Basic header means nothing")
+
+# the hub: sign-in e-mails, and new people on their first sign-in
+from notesearch.hub.app import link_owner_sign_in  # noqa: E402
+svc_h = {"Authorization": f"Bearer {ADMIN}", "X-User-Id": "1"}
+web_h = {**svc_h, "X-Via": "web"}
+ok(client.post("/sign-in", headers=web_h, json={"email": "x@example.com"}).status_code == 404,
+   "the sign-in lookup is the search server's alone, not a page's")
+ok(link_owner_sign_in(db, "Owner@Example.com") and db.user(1)["sign_in"] == "owner@example.com",
+   "SSO_ADMIN_EMAIL links the owner (lower case)")
+ok(link_owner_sign_in(db, "other@example.com") == "" and db.user(1)["sign_in"] == "owner@example.com",
+   "once the owner has a sign-in, SSO_ADMIN_EMAIL changes nothing (Settings decides)")
+r = client.post("/sign-in", headers=svc_h, json={"email": "OWNER@example.com"})
+ok(r.status_code == 200 and r.json()["id"] == 1 and not r.json()["created"], "the owner's e-mail is the owner")
+before = len(db.users())
+r = client.post("/sign-in", headers=svc_h, json={"email": "robin@example.com", "name": "robin.park"})
+ok(r.status_code == 200 and r.json()["created"] and r.json()["name"] == "robin.park" and len(db.users()) == before + 1,
+   "a new e-mail becomes a new person, named from the gate")
+robin = r.json()["id"]
+ok(not db.user(robin)["admin"] and db.repo("orgs").orgs_of(robin) == [], "a new person is no admin and in no organization")
+r = client.post("/sign-in", headers=svc_h, json={"email": "robin@example.com"})
+ok(r.json()["id"] == robin and not r.json()["created"] and len(db.users()) == before + 1, "signing in again: the same person")
+r = client.post("/sign-in", headers=svc_h, json={"email": "jordan@example.com"})
+ok(r.json()["name"] == "jordan", "with no name from the gate, the e-mail's first part")
+ok(client.post("/sign-in", headers=svc_h, json={"email": "not an email"}).status_code == 400, "a bad e-mail is refused")
+ok(client.patch("/admin/settings", headers=as2, json={"signin_create_people": False}).status_code == 400,
+   "only an admin turns new people on sign-in off")
+client.patch("/admin/settings", headers=as1, json={"signin_create_people": False})
+n = len(db.users())
+ok(client.post("/sign-in", headers=svc_h, json={"email": "nobody@example.com"}).status_code == 404 and len(db.users()) == n,
+   "with the switch off, someone unknown is refused and nobody is added")
+ok(client.post("/sign-in", headers=svc_h, json={"email": "robin@example.com"}).status_code == 200,
+   "people already known still sign in with it off")
+client.patch("/admin/settings", headers=as1, json={"signin_create_people": True})
+ok(client.patch("/admin/users/2", headers=as2, json={"sign_in": "x@example.com"}).status_code == 403,
+   "only a hub admin sets sign-in e-mails")
+r = client.patch("/admin/users/2", headers=as1, json={"sign_in": "Priya@Example.com"})
+ok(r.status_code == 200 and r.json()["sign_in"] == "priya@example.com", "the admin sets someone's sign-in e-mail")
+ok(client.post("/sign-in", headers=svc_h, json={"email": "priya@example.com"}).json()["id"] == 2,
+   "and then they sign in as themselves")
+r = client.patch("/admin/users/2", headers=as1, json={"sign_in": "robin@example.com"})
+ok(r.status_code == 400 and db.user(2)["sign_in"] == "priya@example.com", "two people can't share a sign-in e-mail")
+ok(client.patch("/admin/users/99", headers=as1, json={"sign_in": ""}).status_code == 404, "an unknown person: 404")
+ok(client.patch("/admin/users/2", headers=as1, json={"sign_in": ""}).json()["sign_in"] == "", "a sign-in can be taken away")
+ok(all("sign_in" not in u for u in client.get("/admin/users", headers=as2).json()["users"]),
+   "an organization admin sees names, not sign-in e-mails")
+ok(any(u.get("sign_in") == "robin@example.com" for u in client.get("/admin/users", headers=as1).json()["users"]),
+   "the hub admin sees sign-in e-mails")
+r = client.post("/admin/users", headers=as1, json={"name": "Sam Rivera", "sign_in": "ROBIN@example.com"})
+ok(r.status_code == 400, "adding someone with an e-mail already in use is refused")
 print("all good")

@@ -1595,7 +1595,7 @@ async function youCard() {
         try { await send("PATCH", `${HUB}/me`, { name: name.value.trim() }); mePromise = null; flash(note, "Saved"); }
         catch (err) { flash(note, err.message, false); }
       } }, "Save"), note),
-    h("p", { class: "muted small" }, `User ${u.id}${u.admin ? " · admin" : ""}. Signing in, for more than one person, comes later; for now everyone who opens this page is you.`));
+    h("p", { class: "muted small" }, `User ${u.id}${u.admin ? " · admin" : ""}${u.sign_in ? ` · signs in as ${u.sign_in}` : ""}.`));
 }
 
 function card(title, sub, ...body) {
@@ -3262,10 +3262,37 @@ async function orgsCards() {
   const note = h("span", { class: "save-note" });
   const orgName = h("input", { placeholder: "e.g. Contoso", size: 24 });
   const person = h("input", { placeholder: "e.g. Sam Rivera", size: 24 });
+  const personEmail = h("input", { type: "email", placeholder: "sam@example.com (optional)", size: 26 });
   const act = fn => async () => { try { await fn(); redraw(); } catch (err) { flash(note, err.message, false); } };
-  return [...cards, card("Add", "New organizations, and new people (then add them to an organization above). People sign in once sign-in is set up.",
+  return [...cards, await peopleCard(users), card("Add", "New organizations, and new people (then add them to an organization above).",
     h("div", { class: "row" }, h("label", null, "Organization", orgName), h("button", { class: "btn small", onclick: act(() => send("POST", `${HUB}/admin/orgs`, { name: orgName.value })) }, "Make it")),
-    h("div", { class: "row" }, h("label", null, "Person", person), h("button", { class: "btn small", onclick: act(() => send("POST", `${HUB}/admin/users`, { name: person.value })) }, "Add them"), note))];
+    h("div", { class: "row" }, h("label", null, "Person", person), h("label", null, "Signs in as", personEmail),
+      h("button", { class: "btn small", onclick: act(() => send("POST", `${HUB}/admin/users`, { name: person.value, sign_in: personEmail.value.trim() })) }, "Add them"), note))];
+}
+
+// Settings › Organizations › People (a hub admin): the e-mail each person signs in with through the sign-in gate, and
+// whether someone signing in with an e-mail nobody has becomes a new person.
+async function peopleCard(users) {
+  let s = {};
+  try { s = (await api(`${HUB}/admin`)).settings; } catch { /* the switch shows as off */ }
+  const note = h("span", { class: "save-note" });
+  const create = h("input", { type: "checkbox", checked: !!s.signin_create_people, onchange: async e => {
+    try { await send("PATCH", `${HUB}/admin/settings`, { signin_create_people: e.target.checked }); flash(note, "Saved"); }
+    catch (err) { flash(note, err.message, false); e.target.checked = !e.target.checked; }
+  } });
+  const row = u => {
+    const email = h("input", { type: "email", value: u.sign_in || "", size: 28, placeholder: "No sign-in" });
+    const rowNote = h("span", { class: "save-note" });
+    return h("tr", null, h("td", null, u.name || `Person ${u.id}`), h("td", { class: "muted small" }, `${u.id}${u.admin ? " · admin" : ""}`),
+      h("td", null, email),
+      h("td", null, h("button", { class: "btn small", onclick: async () => {
+        try { await send("PATCH", `${HUB}/admin/users/${u.id}`, { sign_in: email.value.trim() }); flash(rowNote, "Saved"); }
+        catch (err) { flash(rowNote, err.message, false); }
+      } }, "Save"), rowNote));
+  };
+  return card("People", "Who signs in with which e-mail (the e-mail of their Synology account). Someone who signs in with an e-mail nobody has here becomes a new person when the switch is on; they see nothing but their own until you add them to an organization.",
+    h("div", { class: "row" }, h("label", null, create, " Add people on their first sign-in"), note),
+    h("table", { class: "plain" }, h("tbody", null, users.map(row))));
 }
 
 // ---------------------------------------------------------------- admin: repositories

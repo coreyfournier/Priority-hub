@@ -64,7 +64,11 @@ Every person's data is kept apart, so more people can use one hub later without 
 is one person, the owner (user 1, an admin), and every request is theirs. Signing in comes later.
 
 - **Where a request's user comes from:** the server's auth (`notesearch/server.py`) decides and puts it in the
-  request (`notesearch/users.py`). The MCP token and the open web UI (`WEB_OPEN`) are the owner's. Internal services
+  request (`notesearch/users.py`). The MCP token and the open web UI (`WEB_OPEN`) are the owner's. Behind the
+  optional sign-in gate (oauth2-proxy, the `signin` profile), the gate sends `Basic <e-mail>:SSO_GATE_SECRET` and
+  the server asks the hub (`POST /sign-in`, internal only) whose sign-in e-mail that is; an unknown e-mail becomes a
+  new person unless the shared setting `signin_create_people` is off. `SSO_ADMIN_EMAIL` links the owner once, so the
+  first sign-in can't take over person 1. The gate never opens `/mcp`. Internal services
   call each other with `ADMIN_TOKEN` and `X-User-Id`; the header counts only with an internal token, never from a
   browser. The enricher has tokens of its own: `ENRICHER_ADMIN_TOKEN` for its settings (held by the enricher and the
   server, which forwards the Settings pages) and `LLM_TOKEN` for model calls only (held by the hub). So the hub, which

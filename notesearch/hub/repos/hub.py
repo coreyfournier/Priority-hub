@@ -29,7 +29,9 @@ class HubRepository(Protocol):
     def users(self) -> list[dict]: ...
     def user(self, user: int) -> dict | None: ...
     def rename_user(self, user: int, name: str) -> dict: ...
-    def add_user(self, name: str) -> dict: ...  # a new person (not an admin); they join organizations separately
+    def add_user(self, name: str, sign_in: str = "") -> dict: ...  # a new person (not an admin); they join organizations separately
+    def set_sign_in(self, user: int, email: str) -> dict: ...  # the e-mail they sign in with ('' for none)
+    def user_by_sign_in(self, email: str) -> dict | None: ...
     def settings(self, user: int = OWNER) -> dict: ...
     def update_settings(self, changes: dict, user: int = OWNER) -> dict: ...
     def set_link(self, transcript_id: str, section_id: str, action: str, user: int = OWNER) -> None: ...
@@ -58,7 +60,8 @@ CREATE TABLE IF NOT EXISTS users (
     id       INTEGER PRIMARY KEY,
     name     TEXT NOT NULL DEFAULT '',
     is_admin INTEGER NOT NULL DEFAULT 0,
-    created  REAL NOT NULL
+    created  REAL NOT NULL,
+    sign_in  TEXT NOT NULL DEFAULT ''   -- the e-mail they sign in with (the sign-in gate), lower case; '' for none
 );
 CREATE TABLE IF NOT EXISTS items (
     item_id     TEXT PRIMARY KEY,          -- unique across people (see users.scoped_id)
@@ -146,6 +149,15 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+def clean_sign_in(email) -> str:
+    """A sign-in e-mail as stored: trimmed and lower case; '' for none."""
+    if email is None or email == "":
+        return ""
+    if not isinstance(email, str) or len(email.strip()) > 200 or not re.fullmatch(r"[^@\s]+@[^@\s]+", email.strip()):
+        raise ValueError("a sign-in e-mail looks like name@example.com")
+    return email.strip().lower()
+
+
 USER_TABLES = ("items", "connectors", "connector_status", "run_requests", "collectors", "link_overrides", "settings")
 
 
@@ -156,7 +168,9 @@ class SqliteHub:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
         converted = migrate.add_users(self.conn, SCHEMA, USER_TABLES)
-        migrate.add_columns(self.conn, {"items": {"token_id": "TEXT NOT NULL DEFAULT ''"}})
+        migrate.add_columns(self.conn, {"items": {"token_id": "TEXT NOT NULL DEFAULT ''"},
+                                        "users": {"sign_in": "TEXT NOT NULL DEFAULT ''"}})
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_sign_in ON users (sign_in) WHERE sign_in != ''")
         if "settings" in converted:  # shared settings move to user 0
             keys = sorted(SYSTEM_SETTINGS)
             self.conn.execute(f"UPDATE settings SET user_id = ? WHERE key IN ({','.join('?' * len(keys))})",
@@ -214,20 +228,42 @@ class SqliteHub:
 
     def users(self) -> list[dict]:
         with self.lock:
-            return [{"id": r["id"], "name": r["name"], "admin": bool(r["is_admin"])}
+            return [{"id": r["id"], "name": r["name"], "admin": bool(r["is_admin"]), "sign_in": r["sign_in"]}
                     for r in self.conn.execute("SELECT * FROM users ORDER BY id")]
 
     def user(self, user: int) -> dict | None:
         return next((u for u in self.users() if u["id"] == user), None)
 
-    def add_user(self, name: str) -> dict:
+    def add_user(self, name: str, sign_in: str = "") -> dict:
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
             raise ValueError("a person's name must be 1-80 characters")
+        email = clean_sign_in(sign_in)
         with self.lock:
-            user = self.conn.execute("INSERT INTO users (name, is_admin, created) VALUES (?, 0, ?)",
-                                     (name.strip(), time.time())).lastrowid
+            if email and self.user_by_sign_in(email):
+                raise ValueError("someone already signs in with that e-mail")
+            user = self.conn.execute("INSERT INTO users (name, is_admin, created, sign_in) VALUES (?, 0, ?, ?)",
+                                     (name.strip(), time.time(), email)).lastrowid
             self.conn.commit()
         return self.user(user)
+
+    def set_sign_in(self, user: int, email: str) -> dict:
+        email = clean_sign_in(email)
+        with self.lock:
+            other = self.user_by_sign_in(email) if email else None
+            if other and other["id"] != user:
+                raise ValueError("someone else already signs in with that e-mail")
+            if not self.conn.execute("UPDATE users SET sign_in = ? WHERE id = ?", (email, user)).rowcount:
+                raise KeyError(user)
+            self.conn.commit()
+        return self.user(user)
+
+    def user_by_sign_in(self, email: str) -> dict | None:
+        email = (email or "").strip().lower()
+        if not email:
+            return None
+        with self.lock:
+            r = self.conn.execute("SELECT id FROM users WHERE sign_in = ?", (email,)).fetchone()
+        return self.user(r["id"]) if r else None
 
     def rename_user(self, user: int, name: str) -> dict:
         if not isinstance(name, str) or len(name.strip()) > 80:
@@ -294,7 +330,8 @@ class SqliteHub:
             if key in ("vip_people", "urgent_words", "my_names", "report_watch") and (
                     not isinstance(value, list) or not all(isinstance(v, str) and len(v) <= 80 for v in value)):
                 raise ValueError(f"{key} must be a list of short texts")
-            if key in ("priority_ai", "priority_summary", "ask_web_search", "focus_notify_details") and not isinstance(value, bool):
+            if key in ("priority_ai", "priority_summary", "ask_web_search", "focus_notify_details",
+                       "signin_create_people") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
             if key == "review_sources":
                 if not isinstance(value, dict) or not set(value) <= set(HUB_DEFAULTS["review_sources"]) or \

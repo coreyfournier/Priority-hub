@@ -264,6 +264,7 @@ HUB_ALLOWED = [
     ("DELETE", re.compile(r"admin/orgs/[0-9]{1,9}/members/[0-9]{1,9}")),
     ("GET", re.compile(r"admin/users")),
     ("POST", re.compile(r"admin/users")),
+    ("PATCH", re.compile(r"admin/users/\d+")),
     ("GET", re.compile(r"notes")),
     ("POST", re.compile(r"notes")),
     ("GET", re.compile(r"notes/n_\w+")),

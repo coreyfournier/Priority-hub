@@ -6,6 +6,7 @@ Run: python -m notesearch.server  (stdio MCP by default; MCP_TRANSPORT=http serv
   /         the search web UI
   /health   liveness)
 """
+import base64
 import hashlib
 import hmac
 import json
@@ -1178,6 +1179,46 @@ class TokenCheck:
         return found
 
 
+class SignIn:
+    """Who someone the sign-in gate let through is: asked of the hub (POST /sign-in) by their e-mail, which adds them
+    as a new person on their first sign-in when the hub's settings allow it. Remembered for a minute; someone the hub
+    doesn't know is asked about again after ten seconds (an admin may have just added them)."""
+
+    TTL, MISS_TTL, STALE, MAX = 60, 10, 600, 2000
+
+    def __init__(self, hub_url: str, admin_token: str):
+        self.url, self.admin_token = hub_url.rstrip("/"), admin_token
+        self.cache: dict[str, tuple[int | None, float]] = {}
+
+    async def __call__(self, email: str, name: str = "") -> int | None:
+        import time
+
+        import httpx
+        key = email.strip().lower()
+        hit = self.cache.get(key)
+        now = time.monotonic()
+        if hit and now - hit[1] < (self.TTL if hit[0] else self.MISS_TTL):
+            return hit[0]
+        if not self.url or len(self.admin_token) < 32:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+                r = await client.post(f"{self.url}/sign-in", json={"email": key, "name": name},
+                                      headers=users.headers(users.OWNER, self.admin_token))
+            if r.status_code not in (200, 404):
+                raise httpx.HTTPError(f"hub answered {r.status_code}")
+            user = users.parse(r.json().get("id")) if r.status_code == 200 else None
+        except (httpx.HTTPError, ValueError) as e:
+            if hit and hit[0] and now - hit[1] < self.STALE:
+                return hit[0]
+            log.warning("could not ask the hub who signed in: %s", e)
+            return None
+        if len(self.cache) > self.MAX:
+            self.cache.clear()
+        self.cache[key] = (user, now)
+        return user
+
+
 class Auth:
     """ASGI middleware: who is asking, and may they. /health is open.
 
@@ -1192,16 +1233,37 @@ class Auth:
     - Internal services (the hub) call /api/v1 with ADMIN_TOKEN and X-User-Id, on behalf of that person. The header
       counts only with that token.
 
+    - Signed in through the sign-in gate (oauth2-proxy in front of the web UI, with Synology SSO): the gate sends
+      'Authorization: Basic <e-mail>:<SSO_GATE_SECRET>' on every request it lets through, and the hub says which
+      person signs in with that e-mail (SignIn), adding someone new when its settings allow. Only for the web UI and
+      /api/v1, never /mcp. A browser can't fake it without the secret, and the gate replaces whatever Authorization
+      a browser sends.
+
     The user goes into the request's scope (users.SCOPE_KEY) for the routes and MCP tools.
     """
 
-    def __init__(self, app, token: str, web_open: bool, admin_token: str = "", check=None):
+    def __init__(self, app, token: str, web_open: bool, admin_token: str = "", check=None, sso_secret: str = "",
+                 sign_in=None):
         self.app = app
         self.expected = f"Bearer {token}".encode() if token else None
         self.env_imported = False  # set once the hub has MCP_TOKEN: then it is checked there like any token
         self.admin_expected = f"Bearer {admin_token}".encode() if len(admin_token) >= 32 else None
         self.web_open = web_open
         self.check = check
+        self.sso_secret = sso_secret.encode() if len(sso_secret) >= 32 else None
+        self.sign_in = sign_in
+
+    def _signed_in(self, auth: bytes) -> str | None:
+        """The e-mail of someone the sign-in gate let through; None when the request didn't come through it."""
+        if not self.sso_secret or not self.sign_in or not auth[:6].lower() == b"basic ":
+            return None
+        try:
+            name, sep, secret = base64.b64decode(auth[6:].strip(), validate=True).decode("utf-8").rpartition(":")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not sep or not name.strip() or not hmac.compare_digest(secret.encode(), self.sso_secret):
+            return None
+        return name.strip()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
@@ -1227,6 +1289,15 @@ class Auth:
                     return await self._respond(send, 403, {"error": f"the token '{t['name']}' may not read; give it "
                                                                     "the Read permission in Settings > Tokens"})
                 user, token = t["user"], t
+            elif not is_mcp and (email := self._signed_in(auth)) is not None:
+                # the gate's own header (X-Forwarded-Preferred-Username) names a new person; trusted only with the secret
+                user = await self.sign_in(email, headers.get(b"x-forwarded-preferred-username", b"").decode("utf-8", "replace"))
+                if user is None:
+                    log.warning("someone signed in whom the hub doesn't know, and new people aren't added")
+                    return await self._respond(send, 403, {
+                        "error": f"You're signed in as {email}, who isn't set up for Priority Hub yet. An admin adds "
+                                 "your sign-in e-mail in Settings › Organizations. To use another account, sign out "
+                                 "at /oauth2/sign_out."})
             elif not is_mcp and self.web_open:
                 user = users.OWNER
             else:
@@ -1309,9 +1380,19 @@ def run_http():
     if not cfg.mcp_token and not (hub_url and len(admin_token) >= 32):
         raise SystemExit("with no MCP_TOKEN, HUB_URL and ADMIN_TOKEN are needed: the hub keeps people's tokens")
     web_open = os.environ.get("WEB_OPEN", "").lower() in ("1", "true", "yes")
+    sso_secret = os.environ.get("SSO_GATE_SECRET", "")
+    if sso_secret:
+        if len(sso_secret) < 32:
+            raise SystemExit("SSO_GATE_SECRET must be at least 32 characters (or empty to turn signing in off)")
+        if not (hub_url and len(admin_token) >= 32):
+            raise SystemExit("SSO_GATE_SECRET needs HUB_URL and ADMIN_TOKEN: the hub knows who signs in")
+        if web_open:
+            raise SystemExit("WEB_OPEN and SSO_GATE_SECRET are both set: with signing in on, turn WEB_OPEN off")
+        log.info("signing in through the gate is on")
     if web_open:
         log.info("web UI and REST API are open without a token (WEB_OPEN); /mcp still needs a token")
-    auth = Auth(Compress(build_http_app()), cfg.mcp_token, web_open, admin_token, TokenCheck(hub_url, admin_token))
+    auth = Auth(Compress(build_http_app()), cfg.mcp_token, web_open, admin_token, TokenCheck(hub_url, admin_token),
+                sso_secret, SignIn(hub_url, admin_token) if sso_secret else None)
     if cfg.mcp_token and hub_url and len(admin_token) >= 32:
         threading.Thread(target=auth.import_env_token, args=(hub_url, admin_token, cfg.mcp_token),
                          name="import-mcp-token", daemon=True).start()
