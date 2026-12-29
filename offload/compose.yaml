@@ -12,6 +12,10 @@
 # Sleeping and waking: run install-windows.ps1 (as administrator) or install-linux.sh (with sudo) once. The PC then
 # sleeps after 20 minutes without AI jobs, and the NAS wakes it (wake-on-LAN) when work is waiting. The agent marks
 # each job in ./state, which the sleep helper reads.
+#
+# Fast storage (optional, in .env): FAST_DIR names a folder on an SSD, e.g. FAST_DIR=/mnt/pool/fast on Unraid (use
+# the pool path, not /mnt/user). Each service keeps its data in its own subfolder there: Ollama's models in
+# $FAST_DIR/ollama. Left out, the models stay in the Docker volume "models".
 name: notesearch-offload
 
 services:
@@ -24,7 +28,7 @@ services:
       OLLAMA_MAX_LOADED_MODELS: "3"   # 16 GB holds the small text, vision and summary models at once
       OLLAMA_KEEP_ALIVE: 10m
     volumes:
-      - models:/root/.ollama
+      - ${FAST_DIR:-models}${FAST_DIR:+/ollama}:/root/.ollama   # $FAST_DIR/ollama, or the volume "models"
     # no ports: only the agent talks to Ollama
     deploy:
       resources:
