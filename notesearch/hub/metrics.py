@@ -206,7 +206,7 @@ class Metrics:
                 continue
             own = any(isinstance(e, dict) and e.get("me") and e.get("what") == "opened" for e in activity)
             kind = "pr_own" if own else "pr_review"
-            mine = sorted((t, e) for t, e in events if e.get("me"))
+            mine = sorted(((t, e) for t, e in events if e.get("me")), key=lambda te: te[0])  # same-second actions: never compare dicts
             sittings = []
             for t, e in mine:
                 if not sittings or t - sittings[-1][-1][0] > gap:

@@ -8,7 +8,7 @@ from typing import Protocol
 
 from ...persistence.sqlite import SqliteDatabase
 
-TIMELINE_COLUMNS = "item_id, connector, kind, title, body, format, url, container, people, occurred, metadata"
+TIMELINE_COLUMNS = "item_id, connector, kind, title, body, format, url, container, people, occurred, metadata, received"
 
 
 class ItemRepository(Protocol):

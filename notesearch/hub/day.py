@@ -68,6 +68,19 @@ def _iso(value, tz) -> datetime | None:
     return dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=tz)
 
 
+def _one_per_meeting(events: list[dict], kept: set) -> list[dict]:
+    """The same calendar event sent more than once under different ids (a push agent whose event ids aren't stable)
+    shows once: the copy your notes or links point at, else the one that arrived last."""
+    best = {}
+    for ev in events:
+        k = (re.sub(r"\s+", " ", ev["title"]).strip().lower(), ev["start"], ev["end"])
+        cur = best.get(k)
+        if cur is None or ((ev["key"] in kept, ev.get("received", 0)) > (cur["key"] in kept, cur.get("received", 0))):
+            best[k] = ev
+    keep = {id(ev) for ev in best.values()}
+    return [ev for ev in events if id(ev) in keep]
+
+
 class Day:
     def __init__(self, db, notes, priorities, tz, search_url: str = "", search_token: str = "", user: int = OWNER):
         self.db, self.notes, self.priorities, self.tz, self.user = db, notes, priorities, tz, user
@@ -116,6 +129,7 @@ class Day:
                 m = WHEN.search(it["body"] or "")
                 e = _iso(meta.get("end"), self.tz) or (_iso(m.group(2), self.tz) if m else None) or s + timedelta(minutes=30)
                 events.append({"type": "event", "key": it["item_id"], "item_id": it["item_id"], "title": it["title"],
+                               "received": it.get("received") or 0,
                                "start": s.isoformat(), "end": e.isoformat(), "time": s.strftime("%H:%M"),
                                "all_day": bool(meta.get("all_day")), "location": meta.get("location") or "",
                                "join_url": meta.get("join_url") or "", "url": it["url"],
@@ -150,6 +164,7 @@ class Day:
         sections = self._sections(daily["body"]) if daily else {}
         keymap = (daily or {}).get("sections") or {}
         tied = set(keymap.values())
+        events = _one_per_meeting(events, set(keymap) | set(links.values()))
         own = [{"type": "section", "key": f"section:{h}", "heading": h, "notes": text, "recordings": [], "linked": [],
                 "time": (re.match(r"(\d\d:\d\d)", h) or [None, ""])[1], "title": re.sub(r"^\d\d:\d\d\s*·\s*", "", h)}
                for h, text in sections.items() if h not in tied and h != DAY_NOTES]

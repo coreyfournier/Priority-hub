@@ -77,7 +77,7 @@ ev = lambda h, m, who, what, me: {"at": at(h, m).isoformat(), "who": who, "what"
 put("github", id="pr-7", kind="pull_request", title="PR 7: faster ledger export", container="org/ledger",
     occurred=at(14, 30).isoformat(), metadata={"activity": [
         ev(8, 0, "Sam Rivera", "opened", False), ev(14, 0, "Jordan Lee", "comment", True),
-        ev(14, 5, "Jordan Lee", "comment", True), ev(14, 10, "Jordan Lee", "vote", True),
+        ev(14, 5, "Jordan Lee", "comment", True), ev(14, 5, "Jordan Lee", "vote", True),  # same minute: sorting never compares the events
         ev(14, 30, "Sam Rivera", "push", False)]})
 put("github", id="pr-9", kind="pull_request", title="PR 9: retry transfers", container="org/ledger",
     occurred=at(16, 50).isoformat(), metadata={"activity": [

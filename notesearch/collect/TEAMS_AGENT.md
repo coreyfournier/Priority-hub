@@ -189,7 +189,7 @@ Part C: calendar (one item per event, for the Day page)
     renamed or cancelled meeting is corrected.
 5b. Write one JSON file to the outbox with all of them (several items in one file is fine):
    {"connector": "teams-agent", "items": [{
-      "id": "<event id>|<start, ISO 8601>",
+      "id": "calendar|<start, ISO 8601>|<subject>",
       "kind": "meeting",
       "format": "text",
       "container": "Calendar",
@@ -205,7 +205,9 @@ Part C: calendar (one item per event, for the Day page)
                    "cancelled": <true if the event is cancelled, else false>, "series_id": "<recurring series id, if any>",
                    "via": "claude-m365-connector"}
    }]}
-   Use the event's real start and end times; never round them. For an all-day event, start and end are midnight
+   Build the id exactly as shown, from the start time and subject (not the event's long id, which comes out
+   differently between runs), so an event sent again replaces its earlier copy. Use the event's real start and end
+   times; never round them. For an all-day event, start and end are midnight
    {TIME_ZONE} of its first day and of the day after its last.
    If the connector can't reach the calendar, skip Part C and say so in your report.
 

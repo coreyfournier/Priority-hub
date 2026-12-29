@@ -38,6 +38,10 @@ cal = lambda h, m, h2, m2, title, **meta: put("teams-agent", id=f"ev-{title}", k
 cal(9, 0, 9, 30, "Risk standup")
 cal(14, 0, 15, 0, "Access issues review")
 cal(16, 0, 16, 30, "Cancelled sync", cancelled=True)
+for n in (1, 2):  # the same event sent again under another id (an agent whose event ids aren't stable): shown once
+    put("teams-agent", id=f"ev-risk-copy{n}", kind="meeting", title="Risk standup", container="Calendar",
+        body=f"When: {at(9, 0).isoformat()} to {at(9, 30).isoformat()}", occurred=at(9, 0).isoformat(),
+        metadata={"start": at(9, 0).isoformat(), "end": at(9, 30).isoformat(), "join_url": "https://zoom.us/j/1"})
 put("zoom-agent", id="z1|summary", kind="meeting", title="Summary: Access Issues", container="Zoom AI summary",
     body="Sam explained the PIM groups. Next steps: Jordan to file a ticket.", occurred=at(14, 2).isoformat())
 put("zoom-agent", id="z1|transcript", kind="transcript", title="Access Issues", container="Zoom", format="vtt",
@@ -77,6 +81,7 @@ print("\n".join(f"  {t}" for t in types))
 titles = [e["title"] for e in r["timeline"]]
 assert "Cancelled sync" not in titles and "Yesterday's email" not in titles, titles
 ev = {e["title"]: e for e in r["timeline"] if e["type"] == "event"}
+assert sum(1 for e in r["timeline"] if e["type"] == "event" and e["title"] == "Risk standup") == 1, "a calendar event sent three times shows once"
 acc = ev["Access issues review"]
 assert len(acc["recordings"]) == 1, acc["recordings"]
 rec = acc["recordings"][0]
