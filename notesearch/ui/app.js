@@ -1189,7 +1189,7 @@ const num = v => (v || 0).toLocaleString();
 const OPS = [
   ["summaries", "Section summaries", true],
   ["links", "Linked page summaries", true],
-  ["image_descriptions", "Image descriptions", true],
+  ["image_descriptions", "Image descriptions", "cloud"],
   ["sensitivity", "Sensitive content check (blurs HR, layoffs, pay, health, legal)", true],
   ["embeddings", "Meaning search (embeddings)", false],
   ["entities", "Names and organizations", false],
@@ -1712,7 +1712,7 @@ function modelsCard(config, status, cloudEp, cloudList) {
       h("td", null, h("button", { class: "btn small", onclick: async () => {
         const changes = { enabled: enabled.checked };
         if (local && local.value.trim() !== s.model) {
-          if (!confirm(`Changing the local model redoes every ${label.toLowerCase()} result. Continue?`)) return;
+          if (!confirm(`Changing the ${usesAI === "cloud" ? "" : "local "}model redoes every ${label.toLowerCase()} result. Continue?`)) return;
           changes.model = local.value.trim();
         }
         if (cloudSel) changes.cloud_model = cloudSel.value;
@@ -1721,7 +1721,7 @@ function modelsCard(config, status, cloudEp, cloudList) {
       } }, "Save"), note));
   });
   return card("Models by operation",
-    "Local model: an Ollama model name, run on your PC's GPU agent or on the NAS. Cloud model: used when a request falls through to the cloud endpoint. Changing the cloud model doesn't redo existing results.",
+    "Local model: an Ollama model name, run on the GPU agent or on the NAS (an agent running Basalt uses its own model whatever is named here). Cloud model: used when a request falls through to the cloud endpoint. Changing the cloud model doesn't redo existing results. Cloud-only steps (next steps, image descriptions) always run on the cloud endpoint.",
     h("table", { class: "grid" },
       h("thead", null, h("tr", null, ["Operation", "On", "Local model", "Cloud model", ""].map(t => h("th", null, t)))),
       h("tbody", null, rows)));
@@ -2857,7 +2857,7 @@ function systemGpu(enr, redraw) {
     const models = (a.models || []).map(m => m.name + (m.vram_mb ? ` (${(m.vram_mb / 1024).toFixed(1)} GB)` : "")).join(", ");
     const run = (a.running || [])[0];
     return h("div", { class: "sys-agent" },
-      h("div", null, h("b", null, name), h("span", { class: "muted small" }, ` · last check-in ${secs(a.seen_seconds_ago)} ago${a.gpu ? " · " + a.gpu : ""}${a.ollama ? " · Ollama " + a.ollama : ""}${a.version ? "" : " · old agent: update agent.py for more detail"}`)),
+      h("div", null, h("b", null, name), h("span", { class: "muted small" }, ` · last check-in ${secs(a.seen_seconds_ago)} ago${a.gpu ? " · " + a.gpu : ""}${a.engine ? " · " + a.engine : a.ollama ? " · Ollama " + a.ollama : ""}${a.version ? "" : " · old agent: update agent.py for more detail"}`)),
       h("div", { class: "small" }, run ? `Running a ${run.model} job (${secs(run.seconds)})` : "Not running a job",
         models ? ` · loaded: ${models}` : a.version ? " · no model loaded" : ""),
       h("div", { class: "muted small" }, `Today: ${num(t.jobs)} jobs${t.failed ? `, ${num(t.failed)} failed` : ""}, ${secs(t.seconds || 0)} of work`,
@@ -2868,7 +2868,7 @@ function systemGpu(enr, redraw) {
   const wakeBtn = h("button", { class: "btn small", onclick: async () => {
     try { await send("POST", "/admin/wake", {}); flash(note, "Wake packet sent"); redraw(); } catch (err) { flash(note, err.message, false); }
   } }, "Wake now");
-  return card("GPU PC", "The PC that runs AI work (summaries, the sensitive check, image descriptions). It sleeps when idle; the NAS wakes it when work is waiting.",
+  return card("GPU PC", "The machine that runs local AI work (summaries, link summaries, the sensitive check; image descriptions run in the cloud). A PC can sleep when idle; the NAS wakes it when work is waiting.",
     h("div", { class: "sys-pc" }, h("span", { class: "badge " + cls }, label), " ", h("span", { class: "muted" }, explain + extra), " ", w.settings.mac ? wakeBtn : null, note),
     g.has_agent_endpoint ? null : h("p", { class: "error" }, "There's no agent endpoint in AI models › AI endpoints, so no work is sent to a PC."),
     agents.length ? agents : h("p", { class: "muted small" }, "No agent has checked in since the enricher started."),

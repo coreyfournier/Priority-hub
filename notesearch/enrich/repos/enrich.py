@@ -120,6 +120,29 @@ class SqliteEnrichDB:
                                                     "endpoint_id": "INTEGER REFERENCES endpoints (id)"}})
         self.conn.commit()
         self._prices_to_tables()
+        self._images_to_cloud()
+
+    def _images_to_cloud(self) -> None:
+        """One-time: image descriptions ran on a local vision model ("model", with "cloud_model" for the fallback) and
+        now run on the cloud endpoint only, where "model" is the cloud model. A stored local model name is dropped; a
+        stored cloud model becomes the model. Marked done in the config row "_migrated"."""
+        with self.lock:
+            row = self.conn.execute("SELECT settings FROM config WHERE name = '_migrated'").fetchone()
+            done = json.loads(row[0]) if row else []
+            if "images_to_cloud" in done:
+                return
+            row = self.conn.execute("SELECT settings FROM config WHERE name = 'image_descriptions'").fetchone()
+            if row:
+                stored = json.loads(row[0])
+                cloud = stored.pop("cloud_model", "")
+                stored.pop("model", None)
+                if cloud:
+                    stored["model"] = cloud
+                self.conn.execute("UPDATE config SET settings = ? WHERE name = 'image_descriptions'",
+                                  (json.dumps(stored),))
+            self.conn.execute("INSERT INTO config VALUES ('_migrated', ?) ON CONFLICT (name) DO UPDATE SET settings = "
+                              "excluded.settings", (json.dumps(done + ["images_to_cloud"]),))
+            self.conn.commit()
 
     def _usage_to_ids(self) -> None:
         """One-time: usage named its endpoint and model as text; rebuild it with ids into endpoints and models."""

@@ -1,13 +1,21 @@
-# NoteSearch offload: run the enricher's AI work (Ollama) on a PC's NVIDIA GPU.
+# NoteSearch offload: run the enricher's local AI work on a machine's NVIDIA GPU.
 #
-# The agent takes jobs from the NAS enricher over an outgoing connection and runs them on the local Ollama, so this
-# PC opens no port and needs no firewall change. While the agent is checking in, the NAS sends AI work here first;
-# when the PC is off or asleep, the NAS falls back to its own Ollama.
+# The agent takes jobs from the NAS enricher over an outgoing connection and runs them on the local engine, so this
+# machine opens no port and needs no firewall change. While the agent is checking in, the NAS sends AI work here first;
+# when the machine is off or asleep, the NAS falls back to its own Ollama or the cloud.
 #
 # .env next to this file must hold AGENT_TOKEN (the same value as AGENT_TOKEN in the NAS project's .env) and
 # ENRICHER_URL (e.g. http://nas.local:8766). Start with: docker compose up -d
 # Requires Docker with NVIDIA GPU support: Docker Desktop with the WSL2 backend on Windows, or Docker Engine and the
 # NVIDIA Container Toolkit on Linux.
+#
+# Engine (in .env): left out, Ollama runs the model each job names. COMPOSE_PROFILES=basalt runs Basalt instead: one
+# larger model (Qwen4-35B-A3B by default) that answers every job, whatever model it names. Basalt needs a Blackwell GPU
+# (RTX 50 series) with driver R580 or later, about 35 GB of disk for the model and about 12 GB of RAM for the experts
+# that don't fit on a 16 GB card. The two can't share the GPU, so only one runs. Basalt starts with images off, which
+# keeps its speed (the NAS sends image work to the cloud); its first start downloads the model (35 GB) and builds the
+# image from source (about 40 minutes), and every start loads the model before the agent takes jobs (about 1.5 minutes
+# from an NVMe SSD, several from a hard drive; the NAS sends work elsewhere meanwhile).
 #
 # Sleeping and waking: run install-windows.ps1 (as administrator) or install-linux.sh (with sudo) once. The PC then
 # sleeps after 20 minutes without AI jobs, and the NAS wakes it (wake-on-LAN) when work is waiting. The agent marks
@@ -15,7 +23,8 @@
 #
 # Fast storage (optional, in .env): FAST_DIR names a folder on an SSD, e.g. FAST_DIR=/mnt/pool/fast on Unraid (use
 # the pool path, not /mnt/user). Each service keeps its data in its own subfolder there: Ollama's models in
-# $FAST_DIR/ollama. Left out, the models stay in the Docker volume "models".
+# $FAST_DIR/ollama, Basalt's in $FAST_DIR/basalt. Left out, Ollama's models stay in the Docker volume "models" and
+# Basalt's in ./basalt next to this file.
 name: notesearch-offload
 
 services:
@@ -23,9 +32,11 @@ services:
     image: ollama/ollama:latest
     container_name: notesearch-offload-ollama
     restart: unless-stopped
+    # no profile (always on) unless COMPOSE_PROFILES is set; then only when it lists "ollama"
+    profiles: ["${COMPOSE_PROFILES:+ollama}"]
     environment:
       OLLAMA_NUM_PARALLEL: "1"
-      OLLAMA_MAX_LOADED_MODELS: "3"   # 16 GB holds the small text, vision and summary models at once
+      OLLAMA_MAX_LOADED_MODELS: "3"   # 16 GB holds the small text and summary models at once
       OLLAMA_KEEP_ALIVE: 10m
     volumes:
       - ${FAST_DIR:-models}${FAST_DIR:+/ollama}:/root/.ollama   # $FAST_DIR/ollama, or the volume "models"
@@ -38,11 +49,69 @@ services:
               count: all
               capabilities: [gpu]
 
+  # writes Basalt's config and API key, and downloads the model the first time; then exits
+  basalt-setup:
+    image: python:3.12-slim
+    profiles: [basalt]
+    restart: "no"
+    environment:
+      BASALT_REPO: ${BASALT_REPO:-jesdga/Qwen4-35B-A3B-Basalt}
+      BASALT_FILE: ${BASALT_FILE:-Qwen4-35B-A3B-NVFP4.basalt}
+      BASALT_CONTEXT: ${BASALT_CONTEXT:-16384}
+      PIP_ROOT_USER_ACTION: ignore
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        mkdir -p /data /models
+        [ -s /data/api_key ] || python -c "import secrets; print(secrets.token_urlsafe(32))" > /data/api_key
+        python -c "import json, os; json.dump({'version': 2, 'server': {'port': 8080}, 'models': [{'model': '/models/' + os.environ['BASALT_FILE'], 'alias': 'qwen4', 'gpu': 0, 'kv': 'int8', 'max-context': int(os.environ['BASALT_CONTEXT'])}]}, open('/data/basalt_config.json', 'w'), indent=1)"
+        # Basalt runs as 1000; the agent (65534) reads the key through its group
+        chown -R 1000:65534 /data && chmod 640 /data/api_key
+        if [ ! -s "/models/$$BASALT_FILE" ]; then
+          echo "downloading $$BASALT_FILE from $$BASALT_REPO (about 35 GB)"
+          pip install -q huggingface_hub
+          python -c "import os; from huggingface_hub import hf_hub_download as d; d(os.environ['BASALT_REPO'], os.environ['BASALT_FILE'], local_dir='/models')"
+        fi
+        ls -la /models
+    volumes:
+      - ${FAST_DIR:-.}/basalt/appdata:/data
+      - ${FAST_DIR:-.}/basalt/models:/models
+
+  basalt:
+    build:
+      context: https://github.com/jesdga95/basalt.git#v${BASALT_VERSION:-0.12.0}
+    image: basalt-local:${BASALT_VERSION:-0.12.0}
+    pull_policy: never   # built here from the tag above (no published image)
+    container_name: notesearch-offload-basalt
+    profiles: [basalt]
+    restart: unless-stopped
+    depends_on:
+      basalt-setup: {condition: service_completed_successfully}
+    command: ["--api-key-file", "/data/api_key"]   # images off; "--vision", "dynamic" reads them, much more slowly
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+    volumes:
+      - ${FAST_DIR:-.}/basalt/appdata:/data
+      - ${FAST_DIR:-.}/basalt/models:/models:ro
+    # no ports: only the agent talks to Basalt
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
   agent:
     image: python:3.12-slim
     container_name: notesearch-offload-agent
     restart: unless-stopped
-    depends_on: [ollama]
     command: ["python", "-u", "/agent/agent.py"]
     read_only: true
     cap_drop: [ALL]
@@ -52,11 +121,15 @@ services:
       ENRICHER_URL: ${ENRICHER_URL:?set ENRICHER_URL in .env}
       AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN in .env}
       AGENT_NAME: ${AGENT_NAME:-pc-gpu}
+      ENGINE: ${COMPOSE_PROFILES:-ollama}   # "basalt" in the list: jobs run on Basalt
       OLLAMA_URL: http://ollama:11434
+      BASALT_URL: http://basalt:8080
+      BASALT_KEY_FILE: /basalt/api_key
       STATE_DIR: /state
     volumes:
       - ./agent.py:/agent/agent.py:ro
       - ./state:/state   # last-job: when the agent last worked (the sleep helper reads it)
+      - ${FAST_DIR:-.}/basalt/appdata:/basalt:ro   # Basalt's API key (unused with Ollama)
 
 volumes:
   models: {}

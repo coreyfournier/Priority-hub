@@ -131,7 +131,7 @@ def _agent_info(info: dict | None) -> dict | None:
     if not info:
         return None
     out = {}
-    for key in ("version", "gpu", "ollama"):
+    for key in ("version", "gpu", "ollama", "engine"):
         if isinstance(info.get(key), str):
             out[key] = info[key][:120]
     if isinstance(info.get("woke"), bool):
@@ -369,7 +369,8 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
     async def agent_result(request: Request):
         body = await request.json()
         agent = str(body.get("name") or request.client.host)[:64]
-        ok = worker.ollama.queue.complete(agent, str(body.get("id")), body.get("response"), body.get("error"))
+        model = body.get("model") if isinstance(body.get("model"), str) else ""
+        ok = worker.ollama.queue.complete(agent, str(body.get("id")), body.get("response"), body.get("error"), model)
         return JSONResponse({"accepted": ok}, 200 if ok else 404)
 
     async def get_wake(request: Request):

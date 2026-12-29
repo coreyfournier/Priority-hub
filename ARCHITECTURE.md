@@ -663,7 +663,7 @@ snapshots and image blobs, never from raw notes.
 | `embeddings` | sections and summaries | small embedding model (fastembed / ONNX) | on |
 | `summaries` | sections longer than `min_chars` | 3B text model via Ollama | on |
 | `links` | every URL in notes | fetch, extract main text, summarize via Ollama | on |
-| `image_descriptions` | image attachments | small vision model via Ollama | off |
+| `image_descriptions` | image attachments | the cloud endpoint only (like next steps): small local vision models got digits, dates and colours wrong, and a large one fills the GPU | off |
 | `sensitivity` | documents with sensitive words: the passages around them | 3B text model via Ollama | on |
 
 ### Work tracking
@@ -696,14 +696,16 @@ NAS, 8 threads collapsed to 0.1 tokens/s next to a busy media server, while 4 an
 
 Measured speeds (qwen2.5:3b, one ~780-token section summary): NAS CPU about 100 s; GTX 1650 GPU about 4-8 s.
 
-### AI endpoints (summaries, link summaries, image descriptions)
+### AI endpoints (summaries, link summaries, the sensitive check)
 
 The enricher sends each language-model request to the first available endpoint in a configurable priority list
 (`GET`/`PUT /config/ollama`), moving on when one is unavailable or fails to connect mid-request:
 
-1. `agent` (default name `gpu-agent`): remote machines running `offload/` (Ollama plus a small agent). The agent
-   long-polls `POST /agent/claim`, runs the job on its own Ollama and posts `POST /agent/result`, so the remote
-   machine opens no port and needs no firewall change. It authenticates with `AGENT_TOKEN`, which can only take jobs
+1. `agent` (default name `gpu-agent`): remote machines running `offload/` (Ollama or Basalt, plus a small agent).
+   The agent long-polls `POST /agent/claim`, runs the job on its engine and posts `POST /agent/result`, so the remote
+   machine opens no port and needs no firewall change. With Ollama it runs the model the job names; with Basalt
+   (`COMPOSE_PROFILES=basalt`) it runs Basalt's one model (Qwen4-35B-A3B, images off) for every job, takes no jobs
+   until Basalt has loaded it, and reports the model that ran, which is the model results are stamped with. It authenticates with `AGENT_TOKEN`, which can only take jobs
    and return results. The endpoint counts as available while an agent checked in within the last minute or is busy
    with a job it claimed; a claimed job times out after 15 minutes.
 2. `ollama` (default name `nas`): the NAS's own Ollama, with `num_thread` 4.

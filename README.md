@@ -218,6 +218,11 @@ On a Windows PC with an NVIDIA GPU and Docker Desktop (WSL2), copy [offload/](of
 `AGENT_TOKEN` (same as the NAS) and `ENRICHER_URL=http://<nas>:8766`, and run `docker compose up -d` there. The PC
 shows up under **Settings › AI models** and takes AI work first while it's on.
 
+On an RTX 50-series card, `COMPOSE_PROFILES=basalt` in `offload/.env` runs [Basalt](https://github.com/jesdga95/basalt)
+with Qwen4-35B-A3B instead of Ollama: one much larger model for every local job, at about 150 tokens a second on a
+16 GB card. It needs about 35 GB of disk (put `FAST_DIR` on an SSD) and 12 GB of free RAM; the first start downloads
+the model and builds Basalt. Image descriptions always run on the cloud endpoint.
+
 ### 8. Optional: work sources
 
 - **Connectors:** add them under **Settings › Sources and repositories**. Each runs on a collector: the `nas`

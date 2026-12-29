@@ -255,22 +255,29 @@ class Links(Enricher):
                                        "fetched": time.time()})
 
 
-# ---------------------------------------------------------------- image descriptions (Ollama vision)
+# ---------------------------------------------------------------- image descriptions (cloud model)
 
 class ImageDescriptions(Enricher):
+    """What each image shows, on the named cloud endpoint only (like next steps): small local vision models got digits,
+    dates and colours wrong, and a large one fills a 16 GB GPU, leaving the local text work no room."""
     name = "image_descriptions"
-    uses_ollama = True
-    # 2: a short prompt. Small vision models (moondream) answer a long, multi-part instruction with nothing at all
-    # (one end-of-text token), and invent details when asked for specifics; "Describe this image." works. The text
-    # in an image is already captured by OCR.
-    version = "2"
-    PROMPT = "Describe this image."
+    # 3: the cloud model; asked for what the image shows and what it is for, not its text (OCR captures that)
+    version = "3"
 
     def __init__(self, ollama: Ollama):
         self.ollama = ollama
 
+    def model(self, settings):
+        return None  # runs on the named cloud endpoint, not on local Ollama
+
     def inputs(self, db, settings, blobs):
         return _images(db, blobs)
+
+    @staticmethod
+    def prompt(max_words: int) -> str:
+        return (f"Describe this image in at most {max_words} words: what it shows and, if it's a screenshot, diagram "
+                f"or document, what it is for. Its text is captured separately, so don't copy the text out. Plain "
+                f"text only.")
 
     @staticmethod
     def _trim(text: str, max_words: int) -> str:
@@ -285,9 +292,9 @@ class ImageDescriptions(Enricher):
     def process(self, item, settings):
         try:
             data = Path(item.payload["path"]).read_bytes()
-            text = self.ollama.generate(settings["model"], self.PROMPT, images=[data],
-                                        max_tokens=settings["max_words"] * 3, purpose="image_descriptions",
-                                        cloud_model=settings.get("cloud_model", ""))
+            text = self.ollama.generate_on(settings["endpoint"], self.prompt(settings["max_words"]), images=[data],
+                                           max_tokens=settings["max_words"] * 3, purpose="image_descriptions",
+                                           model=settings["model"])
         except Exception as e:
             return Result("failed", type(e).__name__, data={"error": str(e)[:300]})
         text = self._trim(text or "", settings["max_words"])

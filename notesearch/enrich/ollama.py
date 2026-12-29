@@ -204,6 +204,7 @@ class Job:
     response: str | None = None
     error: str | None = None
     lost: int = 0                 # times its agent asked for new work without having answered it
+    served: str = ""              # the model that answered, as the agent reports it (an agent on Basalt runs its own)
     done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -242,7 +243,8 @@ class AgentQueue:
                                                       if last is None else ""))
         self.agents[agent] = now
         if info:
-            self.info[agent] = {k: info[k] for k in ("version", "models", "gpu", "ollama", "woke") if k in info}
+            self.info[agent] = {k: info[k] for k in ("version", "models", "gpu", "ollama", "engine", "woke")
+                                if k in info}
 
     def _count(self, agent: str, job: Job) -> None:
         today = time.strftime("%Y-%m-%d")
@@ -253,7 +255,7 @@ class AgentQueue:
         w["failed"] += bool(job.error)
         took = time.monotonic() - (job.claimed_at or time.monotonic())
         w["seconds"] += took
-        w["last"] = {"model": job.payload.get("model"), "seconds": round(took, 1), "at": time.time(),
+        w["last"] = {"model": job.served or job.payload.get("model"), "seconds": round(took, 1), "at": time.time(),
                      "failed": bool(job.error), "submitter": job.submitter}
 
     def last_seen(self) -> float | None:
@@ -304,7 +306,8 @@ class AgentQueue:
             self.pending.appendleft(job)
             self._event(f"agent {agent} lost a {job.payload.get('model')} job; it is queued again")
 
-    def complete(self, agent: str, job_id: str, response: str | None, error: str | None) -> bool:
+    def complete(self, agent: str, job_id: str, response: str | None, error: str | None, model: str = "") -> bool:
+        """An agent's answer. model: the model that answered, when the agent says (older agents don't)."""
         with self.cond:
             self.agents[agent] = time.monotonic()
             job = self.jobs.get(job_id)
@@ -313,6 +316,7 @@ class AgentQueue:
             if job in self.pending:  # taken back, but the answer made it after all
                 self.pending.remove(job)
             job.response, job.error = response, error
+            job.served = model[:80] if isinstance(model, str) else ""
             self.completed += 1
             self._count(agent, job)
         job.done.set()
@@ -354,9 +358,10 @@ class AgentQueue:
     # ------------------------------------------------------------ submitting
 
     def run(self, payload: dict, timeout: float, submitter: str = "enricher", purpose: str = "",
-            hold=None) -> str:
+            hold=None, meta: dict | None = None) -> str:
         """Queues a job and waits for its answer. hold (the broker's jobs): called while no agent is there; True
-        means the PC is being woken, so keep waiting instead of giving up."""
+        means the PC is being woken, so keep waiting instead of giving up. meta, when given, gets "model": the model
+        the agent says answered ("" if it didn't say)."""
         job = Job(uuid.uuid4().hex, payload, submitter=submitter[:40], purpose=purpose[:40])
         with self.cond:
             self.jobs[job.id] = job
@@ -373,6 +378,8 @@ class AgentQueue:
                 if job.claimed_by is None or job.error.startswith(("cancelled", "cleared")):
                     raise Unreachable(f"job {job.error}")
                 raise OllamaError(f"agent {job.claimed_by}: {job.error}")
+            if meta is not None:
+                meta["model"] = job.served
             return job.response or ""
         finally:
             with self.cond:
@@ -440,6 +447,11 @@ class AgentEndpoint(BaseEndpoint):
         super().__init__(name)
         self.queue = queue
         self.context = context or LOCAL_CONTEXT
+        self._served = threading.local()  # per thread: the model the agent says ran the last request
+
+    def served_model(self, model: str, cloud_model: str = "") -> str:
+        """The model the agent reported (an agent on Basalt runs its one model whatever was asked), else the request's."""
+        return getattr(self._served, "value", "") or model
 
     def check(self) -> bool:
         if self.queue.paused:
@@ -450,7 +462,10 @@ class AgentEndpoint(BaseEndpoint):
         prompt = fit(prompt, system, max_tokens, self.context, len(images or []))
         payload = {"model": model, "prompt": prompt, "system": system, "max_tokens": max_tokens, "context": self.context,
                    "think": False, "images": [base64.b64encode(i).decode() for i in images or []]}
-        out = self.queue.run(payload, AGENT_JOB_TIMEOUT, purpose=purpose)
+        self._served.value = ""
+        meta: dict = {}
+        out = self.queue.run(payload, AGENT_JOB_TIMEOUT, purpose=purpose, meta=meta)
+        self._served.value = meta.get("model", "")
         self.requests += 1
         return out.strip()
 
@@ -877,9 +892,9 @@ class Ollama:
         raise OllamaError("no AI endpoint could run the request" + (f": {'; '.join(errors)}" if errors else ""))
 
     def generate_on(self, endpoint: str, prompt: str, system: str = "", max_tokens: int = 4000, purpose: str = "",
-                    model: str = "", json_mode: bool = False) -> str:
-        """Run on one named endpoint (e.g. the cloud one for PR reviews, which small local models can't do well).
-        Respects the spending limits like any other cloud request."""
+                    model: str = "", json_mode: bool = False, images: list[bytes] | None = None) -> str:
+        """Run on one named endpoint (e.g. the cloud one for PR reviews, which small local models can't do well, and
+        image descriptions). Respects the spending limits like any other cloud request."""
         e = next((x for x in self.endpoints if x.name == endpoint), None)
         if e is None:
             raise OllamaError(f"no AI endpoint named {endpoint}")
@@ -888,7 +903,7 @@ class Ollama:
         kwargs = {"purpose": purpose, "cloud_model": model}
         if e.kind == "openai":
             kwargs["json_mode"] = json_mode
-        out = e.generate(model, prompt, system, None, max_tokens, 32768, **kwargs)
+        out = e.generate(model, prompt, system, images, max_tokens, 32768, **kwargs)
         self._note_used(e, model, model)
         return out
 
