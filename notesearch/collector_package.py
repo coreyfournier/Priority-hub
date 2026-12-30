@@ -22,6 +22,8 @@ PKG = Path(__file__).parent
 INSTALL_DIR = r"%USERPROFILE%\.notesearch\collector"
 LINK_MINUTES = 10
 ZIP_DATE = (2020, 1, 1, 0, 0, 0)  # every entry's date: the same files make the same zip
+STAMP = "PACKAGE_VERSION"  # the package's version, in the install folder
+FINGERPRINT = re.compile(r"[0-9a-f]{12}")
 
 
 def files(hub: str, tz: str) -> dict[str, bytes]:
@@ -61,6 +63,7 @@ def files(hub: str, tz: str) -> dict[str, bytes]:
         "3. Add connectors in Admin with \"runs on\" = work-pc.\r\n"
         "To run it and the push agents by themselves (Windows Task Scheduler): double-click install-tasks.cmd.\r\n"
         "Already set up, and the agents' instructions changed: double-click update-prompts.cmd.\r\n").encode()
+    out[STAMP] = (version(out) + "\n").encode()  # the installed collector reports it, so the hub can tell it's behind
     return out
 
 
@@ -102,17 +105,71 @@ def sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def _counted(path: str) -> bool:
+    """The files that make the version: the code, the agents' instructions and the installer. Not the starter
+    scripts and README (they carry the hub address and time zone), so every download of the same code has one version."""
+    return not (path.endswith(".cmd") or path in ("README.txt", STAMP))
+
+
 def version(package: dict[str, bytes]) -> str:
-    """One fingerprint for the whole package: it changes when any file does."""
+    """One fingerprint for the package: it changes when its code, an agent's instructions or the installer does."""
     h = hashlib.sha256()
-    for path in sorted(package):
+    for path in sorted(p for p in package if _counted(p)):
         h.update(path.encode() + b"\0" + package[path] + b"\0")
     return h.hexdigest()[:12]
 
 
+def current_version() -> str:
+    return version(files("", ""))
+
+
+def prompt_fingerprint(prompt: str) -> str:
+    """An agent's prompt as written in its *_AGENT.md (before the hub address and time zone are filled in).
+    install-tasks.ps1 works out the same value and saves it next to the prompt it installs."""
+    return hashlib.sha256(prompt.replace("\r\n", "\n").rstrip().encode("utf-8")).hexdigest()[:12]
+
+
+def installed(collector: dict, agents: list[dict], current: str) -> dict:
+    """What a collector that checked in has, against what the hub offers now: its package (current, outdated, or
+    not from a package: the hub's own collector) and each agent prompt it has installed (current, outdated, unknown)."""
+    have = collector.get("version") or ""
+    package = (("current" if have == current else "outdated") if FINGERPRINT.fullmatch(have)
+               else "outdated" if have == "1" else "not a package")  # "1": a package from before versions were kept
+    prompts = {}
+    for part in (collector.get("prompts") or "").split(","):
+        name, _, fp = part.partition("=")
+        if name:
+            prompts[name] = fp
+    want = {a["id"]: a.get("fingerprint") or "" for a in agents}
+    states = {name: ("unknown" if not FINGERPRINT.fullmatch(fp) else "current" if want.get(name) == fp else
+                     "outdated" if name in want else "no longer offered") for name, fp in sorted(prompts.items())}
+    behind = package == "outdated" or any(v in ("outdated", "unknown") for v in states.values())
+    return {"name": collector.get("name", ""), "package": package, "installed_version": have if package != "not a package" else "",
+            "current_version": current, "prompts": states, "update_needed": behind}
+
+
+def describe(st: dict) -> str:
+    """One line for a person or Claude: is this collector up to date, and what to do if not."""
+    parts = []
+    if st["package"] == "outdated":
+        parts.append(f"package {st['installed_version'] if st['installed_version'] != '1' else 'from before versions'} is behind "
+                     f"(current {st['current_version']}): download the new one and unpack it over the folder")
+    elif st["package"] == "current":
+        parts.append(f"package {st['installed_version']} is current")
+    else:
+        parts.append("runs the hub's own code (no package)")
+    old = [n for n, v in st["prompts"].items() if v in ("outdated", "unknown")]
+    if old:
+        parts.append(f"agent prompts to update: {', '.join(old)} (after unpacking, run update-prompts.cmd)")
+    elif st["prompts"]:
+        parts.append("agent prompts current: " + ", ".join(st["prompts"]))
+    return f"{st['name']}: " + "; ".join(parts) + ("" if st["update_needed"] else " (up to date)")
+
+
 INSTALL_STEPS = f"""How to install or update (Windows, PowerShell; no administrator rights needed):
-1. Use the folder the collector is already in; on a first install use {INSTALL_DIR}. Compare the file list with it:
-   when every sha256 matches, it is up to date and nothing needs doing.
+1. Use the folder the collector is already in; on a first install use {INSTALL_DIR}. "Installed collectors" above
+   says whether it is behind (its PACKAGE_VERSION file holds the version it has); when it's up to date, nothing needs
+   doing.
 2. Download and check the zip, then unpack it over the folder (the link works for {LINK_MINUTES} minutes; ask for a new
    one after that):
    $zip = "$env:TEMP\\priority-hub-collector.zip"; Invoke-WebRequest -UseBasicParsing '<link>' -OutFile $zip

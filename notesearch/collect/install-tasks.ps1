@@ -122,6 +122,10 @@ if (-not $NoAgents) {
     $m = [regex]::Match($text, "(?ms)^## The prompt\s*\r?\n.*?^``````[^\n]*\n(.*?)^``````")
     if (-not $m.Success) { Write-Warning "$($f.Name): no prompt block; skipped"; continue }
     $prompt = $m.Groups[1].Value.Replace("{HUB_URL}", $Hub.TrimEnd("/")).Replace("{TIME_ZONE}", $TimeZone)
+    # the prompt's fingerprint as the hub works it out (collector_package.prompt_fingerprint): the collector reports it
+    $raw = [Text.Encoding]::UTF8.GetBytes($m.Groups[1].Value.Replace("`r`n", "`n").TrimEnd())
+    $fingerprint = (-join ([Security.Cryptography.SHA256]::Create().ComputeHash($raw) | ForEach-Object { $_.ToString("x2") })).Substring(0, 12)
+    $versionFile = Join-Path $agentDir "$id.version"
     $minutes = $Every
     if (-not $minutes) {
       $loop = [regex]::Match($text, "(?m)^/loop (\d+)([mh]) ")
@@ -133,10 +137,12 @@ if (-not $NoAgents) {
     if ($PromptsOnly) {
       if (-not (Test-Path $promptFile)) { Write-Host "Agent $($id): not set up here; left out"; continue }
       [IO.File]::WriteAllText($promptFile, $prompt, (New-Object Text.UTF8Encoding $false))
-      Write-Host "Agent $($id): prompt updated; used from its next run"
+      [IO.File]::WriteAllText($versionFile, $fingerprint, (New-Object Text.UTF8Encoding $false))
+      Write-Host "Agent $($id): prompt updated ($fingerprint); used from its next run"
       continue
     }
     [IO.File]::WriteAllText($promptFile, $prompt, (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($versionFile, $fingerprint, (New-Object Text.UTF8Encoding $false))
     $allow = if ($AllowedTools.Count) { "--allowedTools " + (($AllowedTools | ForEach-Object { "'$_'" }) -join " ") } else { "" }
     $runner = Join-Path $agentDir "run-$id.ps1"
     $before = if (Test-Path $runner) { Get-Content -Raw -Encoding UTF8 $runner } else { "" }

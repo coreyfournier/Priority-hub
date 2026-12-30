@@ -3004,7 +3004,8 @@ async function sourcesCard() {
   const orphans = repos.filter(r => r.mine && !names.has(r.connector));
   const others = repos.filter(r => !r.mine);  // found by someone else's connector in one of your organizations
   const collectors = hub.collectors.length
-    ? hub.collectors.map(c => h("div", { class: "muted small" }, `${c.name}: last checked in ${ago(c.last_seen)} · ${c.platform || "unknown system"}`))
+    ? hub.collectors.map(c => h("div", { class: "muted small" }, `${c.name}: last checked in ${ago(c.last_seen)} · ${c.platform || "unknown system"}`,
+        c.status && c.status.update_needed ? h("div", { class: "badge sev-major" }, "Update needed: " + c.status.summary.replace(/^[^:]*:\s*/, "")) : null))
     : [h("div", { class: "muted small" }, "No collector has checked in yet.")];
   return card("Sources and connectors",
     "Connectors pull email, calendar, Teams chats, meeting transcripts, Confluence pages and Azure DevOps items into search. Each runs on a collector: \"nas\" (the container on the NAS) or another computer such as your work PC. Sign-in prompts appear here.",

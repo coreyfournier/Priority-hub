@@ -233,6 +233,10 @@ the model and builds Basalt. Image descriptions always run on the cloud endpoint
 - **Push agents:** when your company blocks app registrations, **Settings › Push agents** has ready-to-copy prompts
   for Claude Code agents that copy Teams chats, Zoom meetings and Claude artifacts into the hub, and creates their
   connectors. Set the hub address your work PC uses at the top of that page.
+- **Keeping a work PC up to date:** the collector reports the package version it was installed from, and a
+  fingerprint of each agent prompt it set up, every time it checks in. Settings and the MCP tools `list_agents` and
+  `collector_download` say when either is behind: unpack the new package over the folder, then run
+  `update-prompts.cmd` if prompts changed.
 
 ### 9. Optional: Home Assistant
 

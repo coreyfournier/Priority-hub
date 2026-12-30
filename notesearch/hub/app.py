@@ -391,7 +391,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             return err("collector is required")
         user = U(request)
         db.seen_collector(collector, request.query_params.get("version", ""), request.query_params.get("platform", ""),
-                          user)
+                          user, request.query_params.get("prompts", ""))
         connectors = db.config_for(collector, user)
         for c in connectors:
             if repositories and c["type"] in ("github", "azure_devops"):
@@ -671,6 +671,17 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     # ------------------------------------------------------------ admin
 
+    def collector_status(user: int) -> tuple[str, list[dict]]:
+        """The package version on offer, and each collector's: is it (and are its agents' prompts) up to date."""
+        from .. import collector_package
+        from . import agents as agent_docs
+        current, found = collector_package.current_version(), agent_docs.load()
+        out = []
+        for c in db.collectors(user):
+            st = collector_package.installed(c, found, current)
+            out.append(st | {"summary": collector_package.describe(st)})
+        return current, out
+
     async def admin_agents(request: Request):
         """The push agents' instructions (from the collector's *_AGENT.md), whether each one's connector exists, and a
         combined prompt that runs them all in one session."""
@@ -687,7 +698,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             a["connector_state"] = "missing" if not c else "ready" if c["type"] == "push" else "other type"
             a["items"], a["last_received"] = (c.get("items"), c.get("last_received")) if c else (0, None)
         # {HUB_URL} stays in the text: the page fills it with the saved address, or the one you're browsing on
+        version, installs = collector_status(U(request))
         return JSONResponse({"agents": found, "combined": agent_docs.combined(found),
+                             "package_version": version, "collectors": installs,
                              "hub_url": db.settings(U(request)).get("agent_hub_url") or "", "teams_channels": channels})
 
     async def admin_agent_connector(request: Request):
@@ -733,7 +746,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         for c in connectors:
             if c["type"] in ("github", "azure_devops"):
                 c["repos"] = counts.get(c["name"], {"found": 0, "chosen": 0})
-        return JSONResponse({"settings": db.settings(user), "connectors": connectors, "collectors": db.collectors(user),
+        return JSONResponse({"settings": db.settings(user), "connectors": connectors, "collectors": [c | {"status": st} for c, st in zip(db.collectors(user), collector_status(user)[1])],
                              "orgs": db.repo("orgs").orgs_of(user),
                              "module_settings": [{"module": m.title, "key": s.key, "label": s.label, "min": s.minimum,
                                                   "max": s.maximum} for m in modules for s in m.settings],

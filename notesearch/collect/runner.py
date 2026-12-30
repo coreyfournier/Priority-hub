@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import platform
+import re
 import sys
 import time
 import traceback
@@ -12,11 +13,37 @@ from pathlib import Path
 from . import azure_devops, confluence, folder, github, graph, outlook_com, zoom
 from .base import CollectError, Context, NeedsSignIn, http
 
-VERSION = "1"
+VERSION = "2"  # run from the hub's own code (no PACKAGE_VERSION); "1" was every collector before versions
 CONNECTORS = {"graph": graph.run, "outlook_com": outlook_com.run, "zoom": zoom.run,
               "transcript_folder": folder.run, "confluence": confluence.run, "azure_devops": azure_devops.run,
               "github": github.run}
 log = logging.getLogger("notesearch.collect")
+
+
+def package_version() -> str:
+    """The version of the package this collector was installed from (PACKAGE_VERSION in the install folder), or
+    VERSION when it runs from the hub's own code."""
+    try:
+        v = (Path(__file__).resolve().parents[2] / "PACKAGE_VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return VERSION
+    return v if re.fullmatch(r"[0-9a-f]{12}", v) else VERSION
+
+
+def prompt_versions(folder: Path | None = None) -> str:
+    """The agents set up on this computer by install-tasks.ps1, each with its prompt's fingerprint ("unknown" for a
+    prompt installed before fingerprints were saved): "teams=3f9a2c...,zoom=unknown"."""
+    folder = folder or Path.home() / ".notesearch" / "agents"
+    out = []
+    for f in sorted(folder.glob("*.md")) if folder.is_dir() else []:
+        if not re.fullmatch(r"[a-z0-9\-]{1,30}", f.stem):
+            continue
+        try:
+            fp = (folder / f"{f.stem}.version").read_text(encoding="utf-8").strip()
+        except OSError:
+            fp = ""
+        out.append(f"{f.stem}={fp if re.fullmatch(r'[0-9a-f]{12}', fp) else 'unknown'}")
+    return ",".join(out)
 
 
 class Hub:
@@ -25,7 +52,8 @@ class Hub:
 
     def config(self, name: str) -> list[dict]:
         r = http("GET", f"{self.url}/ingest/v1/config", headers=self.headers,
-                 params={"collector": name, "version": VERSION, "platform": f"{platform.system()} {platform.release()}"})
+                 params={"collector": name, "version": package_version(), "prompts": prompt_versions(),
+                         "platform": f"{platform.system()} {platform.release()}"})
         return r.get("connectors", [])
 
     def send(self, what: str, body: dict) -> dict:

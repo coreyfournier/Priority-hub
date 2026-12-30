@@ -1050,9 +1050,11 @@ def _agents(ctx) -> tuple[list[dict], str, str]:
     from .hub import agents as agent_docs
     tz = os.environ.get("TZ") or "UTC"
     tz = tz if re.fullmatch(r"[A-Za-z0-9_+\-/]{1,64}", tz) else "UTC"
+    installs = None
     try:
         r = _hub("GET", "admin/agents", _user(ctx))
         found, hub = r.get("agents") or [], (r.get("hub_url") or "").rstrip("/")
+        installs = r.get("collectors")
     except ToolError:
         found, hub = agent_docs.load(), ""
     if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d{1,5})?", hub):
@@ -1064,14 +1066,29 @@ def _agents(ctx) -> tuple[list[dict], str, str]:
     for a in found:
         for k in ("intro", "setup", "running", "checking", "prompt"):
             a[k] = (a.get(k) or "").replace("{HUB_URL}", hub).replace("{TIME_ZONE}", tz)
+    _INSTALLS[0] = installs
     return found, hub, tz
+
+
+_INSTALLS: list = [None]  # what the collectors that checked in have installed, from the last _agents call
+
+
+def _installed_lines() -> list[str]:
+    """Whether each collector (and its agents' prompts) is up to date, as the hub last heard from it."""
+    installs = _INSTALLS[0]
+    if installs is None:
+        return ["Installed collectors: unknown (the hub didn't answer)."]
+    if not installs:
+        return ["Installed collectors: none has checked in yet."]
+    return ["Installed collectors (as of their last check-in):"] + [f"- {c.get('summary', c.get('name', ''))}" for c in installs]
 
 
 @server.tool()
 def list_agents(ctx: Context = None) -> str:
     """The push agents (Claude Code sessions on the user's work PC that copy Teams chats, Zoom meetings, Claude
-    artifacts ... into Priority Hub): each one's id, schedule, model, connector and the fingerprint of its prompt; and
-    the collector package's version. Use get_agent for an agent's full instructions and prompt, collector_download to
+    artifacts ... into Priority Hub): each one's id, schedule, model, connector and the fingerprint of its prompt; the
+    collector package's version; and whether each installed collector, and each agent prompt installed with it, is
+    up to date (as of its last check-in). Use get_agent for an agent's full instructions and prompt, collector_download to
     install or update the collector and the agents on this computer."""
     from . import collector_package
     found, hub, tz = _agents(ctx)
@@ -1082,9 +1099,9 @@ def list_agents(ctx: Context = None) -> str:
                  "other type": "a connector of another type has its name"}.get(a.get("connector_state"), "")
         lines.append(f"- {a['id']}: {a['title']}{' — ' + a['subtitle'] if a.get('subtitle') else ''}. Every {a['every']}, "
                      f"model {a.get('model') or 'sonnet'}, connector {a.get('connector') or 'none'}"
-                     + (f" ({state})" if state else "") + f"; prompt {collector_package.sha256(a['prompt'].encode())[:12]}"
+                     + (f" ({state})" if state else "") + f"; prompt {a.get('fingerprint') or collector_package.prompt_fingerprint(a['prompt'])}"
                      + f"; file {a['file']}.")
-    return "\n".join(lines)
+    return "\n".join(lines + [""] + _installed_lines())
 
 
 @server.tool()
@@ -1108,8 +1125,8 @@ def get_agent(agent_id: str, ctx: Context = None) -> str:
 @server.tool()
 def collector_download(ctx: Context = None) -> str:
     """Install or update the collector package on the user's work PC: a signed download link (valid for a few
-    minutes) to the zip, the zip's sha256, every file's sha256 (to see whether the installed copy is up to date) and
-    the steps. The package holds the collector, the push agents' instructions and the Task Scheduler installer, set to
+    minutes) to the zip, the zip's sha256, every file's sha256, whether each installed collector and its agents' prompts
+    are up to date (as of its last check-in), and the steps. The package holds the collector, the push agents' instructions and the Task Scheduler installer, set to
     this hub; never the ingest token. Run the download yourself (Invoke-WebRequest): don't read the files through
     this conversation."""
     from . import collector_package as pkg
@@ -1128,7 +1145,7 @@ def collector_download(ctx: Context = None) -> str:
     return (f"Collector package version {pkg.version(package)}, for hub {hub} (time zone {tz}).\n"
             f"Link (valid {pkg.LINK_MINUTES} minutes): {link}\n"
             f"Zip sha256: {pkg.sha256(pkg.zip_bytes(hub, tz)).upper()}\n\nFiles:\n" + "\n".join(rows)
-            + "\n\n" + pkg.INSTALL_STEPS)
+            + "\n\n" + "\n".join(_installed_lines()) + "\n\n" + pkg.INSTALL_STEPS)
 
 
 # ---------------------------------------------------------------- HTTP transport

@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ..collector_package import prompt_fingerprint
+
 DOCS = Path(__file__).resolve().parent.parent / "collect"
 LOOP = re.compile(r"^/loop (\d+)([mh]) <the prompt below>", re.M)
 
@@ -47,7 +49,7 @@ def load() -> list[dict]:
                        "every": f"{loop.group(1)}{loop.group(2)}" if loop else "1h", "minutes": minutes,
                        "model": model.group(1) if model else "sonnet",
                        "setup": setup, "running": s.get("running it", ""), "checking": s.get("checking it", ""),
-                       "prompt": prompt})
+                       "prompt": prompt, "fingerprint": prompt_fingerprint(prompt)})
     return agents
 
 

@@ -44,7 +44,7 @@ class HubRepository(Protocol):
     def purge(self, name: str, user: int = OWNER) -> int: ...
     def connectors_with_secrets(self, user: int = OWNER) -> list[dict]: ...
     def config_for(self, collector: str, user: int = OWNER) -> list[dict]: ...
-    def seen_collector(self, name: str, version: str, platform: str, user: int = OWNER) -> None: ...
+    def seen_collector(self, name: str, version: str, platform: str, user: int = OWNER, prompts: str = "") -> None: ...
     def collectors(self, user: int = OWNER) -> list[dict]: ...
     def set_status(self, name: str, collector: str, ok: bool | None, message: str, items_sent: int, auth_prompt: dict | None, user: int = OWNER) -> None: ...
     def request_run(self, name: str, user: int = OWNER) -> None: ...
@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS collectors (
     last_seen REAL NOT NULL,
     version   TEXT NOT NULL DEFAULT '',
     platform  TEXT NOT NULL DEFAULT '',
+    prompts   TEXT NOT NULL DEFAULT '',     -- the agents set up with it and their prompts' fingerprints
     PRIMARY KEY (user_id, name)
 );
 -- the user's decisions about which note section a transcript belongs to
@@ -169,7 +170,8 @@ class SqliteHub:
         self.conn.execute("PRAGMA journal_mode = WAL")
         converted = migrate.add_users(self.conn, SCHEMA, USER_TABLES)
         migrate.add_columns(self.conn, {"items": {"token_id": "TEXT NOT NULL DEFAULT ''"},
-                                        "users": {"sign_in": "TEXT NOT NULL DEFAULT ''"}})
+                                        "users": {"sign_in": "TEXT NOT NULL DEFAULT ''"},
+                                        "collectors": {"prompts": "TEXT NOT NULL DEFAULT ''"}})
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_sign_in ON users (sign_in) WHERE sign_in != ''")
         if "settings" in converted:  # shared settings move to user 0
             keys = sorted(SYSTEM_SETTINGS)
@@ -546,11 +548,12 @@ class SqliteHub:
             out[-1]["run_now"] = r["name"] in requested
         return out
 
-    def seen_collector(self, name: str, version: str, platform: str, user: int = OWNER) -> None:
+    def seen_collector(self, name: str, version: str, platform: str, user: int = OWNER, prompts: str = "") -> None:
         with self.lock:
-            self.conn.execute("INSERT INTO collectors VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id, name) DO UPDATE SET "
-                              "last_seen = excluded.last_seen, version = excluded.version, platform = excluded.platform",
-                              (user, name, time.time(), version[:40], platform[:80]))
+            self.conn.execute("INSERT INTO collectors (user_id, name, last_seen, version, platform, prompts) "
+                              "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, name) DO UPDATE SET "
+                              "last_seen = excluded.last_seen, version = excluded.version, platform = excluded.platform, "
+                              "prompts = excluded.prompts", (user, name, time.time(), version[:40], platform[:80], prompts[:500]))
             self.conn.commit()
 
     def collectors(self, user: int = OWNER) -> list[dict]:
