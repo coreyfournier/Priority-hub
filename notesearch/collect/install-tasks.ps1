@@ -166,8 +166,9 @@ Get-Content -Raw -Encoding UTF8 '$promptFile' | & claude -p --model $model $allo
 Add-Content `$log "===== `$(Get-Date -Format s) end (exit `$LASTEXITCODE)"
 exit `$LASTEXITCODE
 "@ | Set-Content -Encoding UTF8 $runner
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -WorkingDirectory $Home_ `
-      -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runner`""
+    # through conhost --headless: no window at all (powershell's -WindowStyle Hidden still flashes one every run)
+    $action = New-ScheduledTaskAction -Execute "conhost.exe" -WorkingDirectory $Home_ `
+      -Argument "--headless powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runner`""
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes $minutes)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
       -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes ([Math]::Max(20, $minutes - 5)))

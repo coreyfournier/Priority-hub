@@ -32,6 +32,9 @@ read = lambda z, n: z.read("notesearch-collector/" + n).decode()
 cmd = read(z, "update-prompts.cmd")
 assert "-Hub https://hub.example.com:8767 -TimeZone Europe/London -PromptsOnly" in cmd and r"notesearch\collect\install-tasks.ps1" in cmd, cmd
 assert "-PromptsOnly" not in read(z, "install-tasks.cmd") and "--hub https://hub.example.com:8767 " in read(z, "run-collector.cmd")
+# the agents' tasks start with no window at all (conhost --headless), so a new package keeps that
+assert '-Execute "conhost.exe"' in read(z, "notesearch/collect/install-tasks.ps1") \
+    and "--headless powershell.exe" in read(z, "notesearch/collect/install-tasks.ps1")
 for bad in ("", "hub=x%26calc", "hub=http%3A%2F%2Fa%20%26%20calc", "hub=http%3A%2F%2Fa%22%0D%0Acalc"):
     c = read(download(bad), "install-tasks.cmd")
     assert "-Hub http://nas.local:8767 " in c and "calc" not in c, (bad, c)
