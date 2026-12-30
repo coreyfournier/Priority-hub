@@ -215,7 +215,9 @@ services:
       OAUTH2_PROXY_PASS_USER_HEADERS: "true"   # X-Forwarded-Preferred-Username: a new person's name, when the provider sends one
       OAUTH2_PROXY_PREFER_EMAIL_TO_USER: "true"
       OAUTH2_PROXY_BASIC_AUTH_PASSWORD: ${SSO_GATE_SECRET:-}
-      OAUTH2_PROXY_SKIP_AUTH_ROUTES: ^/mcp(/.*)?$
+      # no sign-in: /mcp (Claude's own token) and the collector's signed, expiring download link (the signature is
+      # the permission; a work PC can't sign in to the SSO server)
+      OAUTH2_PROXY_SKIP_AUTH_ROUTES: ^(/mcp(/.*)?|/download/collector\.zip)$
       OAUTH2_PROXY_SKIP_AUTH_STRIP_HEADERS: "false"   # keep Claude's MCP token on /mcp
       OAUTH2_PROXY_FLUSH_INTERVAL: 1s        # live updates (event streams) pass straight through
     networks: [mcp]
