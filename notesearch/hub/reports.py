@@ -16,10 +16,8 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 
-import httpx
-
-from .. import users
 from ..users import OWNER
+from .models import EnricherModels
 
 log = logging.getLogger(__name__)
 
@@ -49,9 +47,11 @@ def num(v) -> str:
 
 
 class Reports:
-    def __init__(self, db, settings_fn, enricher_url: str, admin_token: str, today=None, user: int = OWNER):
+    def __init__(self, db, settings_fn, enricher_url: str, admin_token: str, today=None, user: int = OWNER,
+                 models=None):
         self.db, self.settings_fn, self.user = db, settings_fn, user
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        self.models = models or EnricherModels(enricher_url, admin_token, user, settings_fn)
         self.today = today or (lambda: date.today())
         self._reading = threading.Lock()
         self._read_last = 0.0
@@ -156,13 +156,8 @@ class Reports:
                     "<a change the report itself states, in percent, or null>, \"change_period\": \"day | week | "
                     "other | null\"}]}. Include every number the report gives for a measure; leave out dates and IDs.")
         s = self.settings_fn()
-        r = httpx.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
-                       json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("planner_model", ""),
-                             "prompt": prompt, "system": SYSTEM, "max_tokens": 3000, "purpose": "priority",
-                             "json": True}, timeout=180, trust_env=False)
-        if r.status_code >= 400:
-            raise RuntimeError(r.text[:200])
-        raw = r.json()["text"]
+        raw = self.models.generate(prompt, model=s.get("planner_model", ""), system=SYSTEM, max_tokens=3000,
+                                   purpose="priority", json=True, timeout=180)  # ModelError: a RuntimeError
         m = re.search(r"\{.*\}", raw, re.S)
         got = json.loads(m.group(0) if m else raw)
         metrics = []

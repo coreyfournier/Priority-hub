@@ -200,6 +200,9 @@ class Ask:
     def modes(self):
         return {}
 
+    def local_model(self):
+        return None
+
     def thread(self, ask_id):
         if ask_id != "a2":
             raise ValueError("no such question")

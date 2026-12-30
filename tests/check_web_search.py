@@ -77,18 +77,19 @@ db = HubDB(tmp / "hub.db")
 ask = Ask(db, lambda: db.settings(1), "", "", "http://enricher", "a" * 40, user=1)
 
 
-class FakeClient:
+class FakeModels:
+    """The hub's Models interface, standing in for the enricher."""
     def __init__(self):
         self.calls = []
 
-    def post(self, url, headers=None, json=None, timeout=None):
-        self.calls.append((url, json))
-        return httpx.Response(200, json={"text": "Bot scoring is available.", "queries": ["q"],
-                                         "sources": [{"title": "docs.example.com", "url": "https://docs.example.com/bots"}]},
-                              request=httpx.Request("POST", url))
+    def web_search(self, query, **kw):
+        self.calls.append((query, kw))
+        return {"text": "Bot scoring is available.", "queries": ["q"],
+                "sources": [{"title": "docs.example.com", "url": "https://docs.example.com/bots"}]}
 
 
-fc = FakeClient()
+fc = FakeModels()
+ask.models = fc
 try:
     ask._tool(fc, "web_search", {"query": "example cdn bot detection"}, {})
     ok(False, "off by default")
@@ -97,8 +98,7 @@ except RuntimeError as err:
 db.update_settings({"ask_web_search": True}, 1)
 sources = {"S1": {"type": "note", "note_id": "n", "title": "t"}}
 out, summary = ask._tool(fc, "web_search", {"query": "  example   cdn bot detection "}, sources)
-ok(fc.calls[0][0] == "http://enricher/llm/web_search" and fc.calls[0][1]["query"] == "example cdn bot detection",
-   f"sent to the enricher {fc.calls}")
+ok(fc.calls[0][0] == "example cdn bot detection", f"sent to the models {fc.calls}")
 ok(sources["S2"] == {"type": "web", "title": "docs.example.com", "url": "https://docs.example.com/bots", "date": ""}
    and "[S2] docs.example.com https://docs.example.com/bots" in out and "Bot scoring is available." in out,
    f"pages become citable sources {out}")

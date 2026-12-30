@@ -7,7 +7,7 @@ whole picture again (topics, decisions, what's asked of the user, open questions
 decisions reversed or replaced ("X was decided at 10:05, then dropped for Y at 14:20"), and things resolved.
 
 Each summary is kept (chat_digests), so the day's earlier ones can be looked at again. The model runs through the
-enricher's metered /llm/generate (purpose "digest") on the Ask model.
+hub's models (hub/models.py: the enricher's metered /llm/generate, purpose "digest") on the Ask model.
 """
 from __future__ import annotations
 
@@ -19,11 +19,9 @@ import time
 import uuid
 from datetime import date, datetime
 
-import httpx
-
-from .. import users
 from ..users import OWNER
 from .ask import _objects
+from .models import EnricherModels, ModelError
 
 log = logging.getLogger("notesearch.hub")
 
@@ -72,9 +70,11 @@ def _messages(body: str) -> list[str]:
 
 
 class Digests:
-    def __init__(self, db, settings_fn, enricher_url: str, admin_token: str, tz, owner_names=(), user: int = OWNER):
+    def __init__(self, db, settings_fn, enricher_url: str, admin_token: str, tz, owner_names=(), user: int = OWNER,
+                 models=None):
         self.db, self.settings_fn, self.tz, self.user = db, settings_fn, tz, user
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        self.models = models or EnricherModels(enricher_url, admin_token, user, settings_fn)
         self.owner_names = list(owner_names)
         self.on_change = None  # called with "today" when a summary finishes
         self.digests, self.items = db.repo("digests"), db.repo("items")
@@ -201,24 +201,18 @@ class Digests:
                     pass
 
     def _llm(self, prompt: str, system: str, model: str) -> dict:
-        s = self.settings_fn()
         last = ""
-        with httpx.Client(timeout=300, trust_env=False) as client:
-            for attempt in range(3):
-                r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
-                                json={"endpoint": s.get("review_endpoint", "cloud"), "model": model, "prompt": prompt,
-                                      "system": system, "max_tokens": 12_000, "purpose": "digest", "json": True})
-                if r.status_code < 400:
-                    objs = [o for o in _objects(r.json().get("text") or "") if "topics" in o]
-                    if objs:
-                        return objs[-1]
-                    last = "the model's reply wasn't a summary"
-                    continue
-                last = (r.json().get("error") if r.headers.get("content-type", "").startswith("application/json")
-                        else r.text) or f"HTTP {r.status_code}"
-                if not any(c in last for c in ("HTTP 429", "HTTP 503", "HTTP 500", "ReadTimeout")):
-                    break
-                time.sleep(5 * (attempt + 1))
+        for attempt in range(3):  # a reply that isn't a summary is asked for again
+            try:
+                text = self.models.generate(prompt, model=model, system=system, max_tokens=12_000, purpose="digest",
+                                            json=True, retries=2, timeout=300)
+            except ModelError as e:
+                last = str(e)
+                break
+            objs = [o for o in _objects(text) if "topics" in o]
+            if objs:
+                return objs[-1]
+            last = "the model's reply wasn't a summary"
         raise RuntimeError(f"the AI model is not available: {str(last)[:300]}")
 
     @staticmethod

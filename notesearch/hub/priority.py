@@ -31,6 +31,7 @@ import httpx
 
 from .. import users
 from ..users import OWNER
+from .models import EnricherModels, ModelError
 
 log = logging.getLogger("notesearch.hub")
 
@@ -199,10 +200,11 @@ def band(score: float) -> str:
 
 class Priorities:
     def __init__(self, db, settings_fn, search_url: str, search_token: str, enricher_url: str, admin_token: str,
-                 owner_names: list[str], reviews=None, today=None, user: int = OWNER):
+                 owner_names: list[str], reviews=None, today=None, user: int = OWNER, models=None):
         self.db, self.settings_fn, self.reviews, self.user = db, settings_fn, reviews, user
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        self.models = models or EnricherModels(enricher_url, admin_token, user, settings_fn)
         self.owners = {o.strip().lower() for o in owner_names if o.strip()}
         self.today = today or (lambda: date.today())
         self._ai_running = threading.Lock()
@@ -213,9 +215,6 @@ class Priorities:
 
     def _search_headers(self) -> dict:
         return users.headers(self.user, self.search_token) if self.search_token else {}
-
-    def _enricher_headers(self) -> dict:
-        return users.headers(self.user, self.admin_token)
 
     # ------------------------------------------------------------ next steps from meetings
 
@@ -739,15 +738,14 @@ class Priorities:
                       f"<item number>, \"urgency\": 1-5, \"importance\": 1-5, \"due\": \"YYYY-MM-DD or null\", "
                       f"\"reason\": \"why these ratings: the evidence (deadline, who is waiting, impact), not the task "
                       f"restated\"}}]}}")
-            r = httpx.post(f"{self.enricher_url}/llm/generate", headers=self._enricher_headers(),
-                           json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("planner_model", ""),
-                                 "prompt": prompt, "system": AI_SYSTEM, "max_tokens": 3000, "purpose": "priority",
-                                 "json": True}, timeout=180, trust_env=False)
-            if r.status_code >= 400:
-                log.warning("priority assessment unavailable: %s", r.text[:200])
+            try:
+                text = self.models.generate(prompt, model=s.get("planner_model", ""), system=AI_SYSTEM,
+                                            max_tokens=3000, purpose="priority", json=True, timeout=180)
+            except ModelError as e:
+                log.warning("priority assessment unavailable: %s", str(e)[:200])
                 return
             items = []
-            for obj in _objects(r.json()["text"]):  # one {"items": [...]}, or one object per item, or both
+            for obj in _objects(text):  # one {"items": [...]}, or one object per item, or both
                 if isinstance(obj.get("items"), list):
                     items += [x for x in obj["items"] if isinstance(x, dict)]
                 elif "n" in obj:
@@ -856,17 +854,11 @@ class Priorities:
                   f"want from me\", \"ask\": \"the specific thing I'm asked to do, or null\", \"due\": "
                   f"\"YYYY-MM-DD or null\"}}")
         s = self.settings_fn()
-        resp = httpx.post(f"{self.enricher_url}/llm/generate", headers=self._enricher_headers(),
-                          json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("planner_model", ""),
-                                "prompt": prompt, "system": SUMMARY_SYSTEM, "max_tokens": 400,
-                                "purpose": "priority", "json": True}, timeout=120, trust_env=False)
-        if resp.status_code >= 400:
-            try:
-                reason = resp.json().get("error") or resp.text
-            except ValueError:
-                reason = resp.text
-            raise RuntimeError(f"summary unavailable: {reason[:200]}")
-        raw = resp.json()["text"]
+        try:
+            raw = self.models.generate(prompt, model=s.get("planner_model", ""), system=SUMMARY_SYSTEM,
+                                       max_tokens=400, purpose="priority", json=True, timeout=120)
+        except ModelError as e:
+            raise RuntimeError(f"summary unavailable: {str(e)[:200]}") from e
         m = re.search(r"\{.*\}", raw, re.S)
         try:
             got = json.loads(m.group(0) if m else raw)

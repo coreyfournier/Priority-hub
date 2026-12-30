@@ -337,6 +337,10 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             return JSONResponse({"error": str(e)[:500]}, 503)
         return JSONResponse({"text": text})
 
+    async def llm_endpoints(request: Request):
+        """The AI endpoints as the hub may see them (for choosing a local model): no keys or addresses."""
+        return JSONResponse({"endpoints": await run_in_threadpool(worker.ollama.summary)})
+
     async def llm_web_search(request: Request):
         """A web search for the hub's Ask (Gemini's Google Search tool), on a named endpoint, metered."""
         try:
@@ -574,6 +578,7 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         Route("/cloud/monthly", get_cloud_monthly, methods=["GET"]),
         Route("/llm/generate", llm_generate, methods=["POST"]),
         Route("/llm/web_search", llm_web_search, methods=["POST"]),
+        Route("/llm/endpoints", llm_endpoints, methods=["GET"]),
         Route("/status", status),
         Route("/enrichers/{name}/reprocess", reprocess, methods=["POST"]),
         Route("/enrichers/{name}/purge", purge, methods=["POST"]),

@@ -31,6 +31,7 @@ import httpx
 
 from .. import users
 from ..users import OWNER
+from .models import EnricherModels, ModelError
 
 log = logging.getLogger("notesearch.hub")
 
@@ -1026,11 +1027,12 @@ def _json(text: str) -> dict:
 
 class Reviews:
     def __init__(self, db, repositories, settings_fn, connectors_fn, search_url: str, search_token: str,
-                 enricher_url: str, admin_token: str, user: int = OWNER):
+                 enricher_url: str, admin_token: str, user: int = OWNER, models=None):
         self.db, self.repositories, self.user = db, repositories, user  # the repository list (hub/repositories.py)
         self.settings_fn, self.connectors_fn = settings_fn, connectors_fn
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        self.models = models or EnricherModels(enricher_url, admin_token, user, settings_fn)
         self.data, self.items = db.repo("reviews"), db.repo("items")  # reviews, rules, events, threads
         self.wake = threading.Event()
         self._lists: dict[str, dict] = {}  # "requests", "mine": the last lists from GitHub and Azure DevOps
@@ -1545,20 +1547,12 @@ class Reviews:
 
     def _llm(self, client, prompt: str, system: str, model: str, max_tokens: int, purpose: str,
              endpoint: str | None = None) -> str:
-        s = self.settings_fn()
-        for attempt in range(4):
-            r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
-                            json={"endpoint": endpoint or s.get("review_endpoint", "cloud"), "model": model, "prompt": prompt,
-                                  "system": system, "max_tokens": max_tokens, "purpose": purpose, "json": True},
-                            timeout=360)
-            if r.status_code < 400:
-                return r.json()["text"]
-            error = r.json().get("error", r.text) if r.headers.get("content-type", "").startswith("application/json")                 else r.text
-            # the provider is briefly busy (HTTP 429/503): wait and try again; anything else (e.g. a spending limit) stops
-            if attempt < 3 and any(code in error for code in ("HTTP 429", "HTTP 503", "HTTP 500", "ReadTimeout")):
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise ReviewError(f"the AI model is not available: {error[:300]}")
+        # the provider briefly busy (HTTP 429/503) is waited out; anything else (e.g. a spending limit) stops
+        try:
+            return self.models.generate(prompt, model=model, endpoint=endpoint or "", system=system,
+                                        max_tokens=max_tokens, purpose=purpose, json=True, retries=3, timeout=360)
+        except ModelError as e:
+            raise ReviewError(f"the AI model is not available: {str(e)[:300]}") from e
 
     def _search(self, client, path: str, **params) -> dict:
         headers = users.headers(self.user, self.search_token) if self.search_token else {}

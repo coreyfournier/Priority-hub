@@ -225,6 +225,9 @@ the model and builds Basalt. Image descriptions always run on the cloud endpoint
 To try the model yourself, set `BASALT_PORT` (for example `8090`): Basalt's own page, with a chat, is then at
 `http://<that computer>:8090/` and its OpenAI and Anthropic APIs at the same address, behind the key in
 `basalt/appdata/api_key`. It runs one conversation at a time, so yours and the hub's jobs take turns.
+Ask can use it too: pick `local:qwen4` in the model box under the question. It's free and stays on your network.
+Steps go ahead of background jobs, and it keeps less research than a cloud model (its context is smaller), with no
+web search. Any model setting accepts a `local:` name.
 
 ### 8. Optional: work sources
 

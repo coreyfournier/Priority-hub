@@ -1221,7 +1221,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         return JSONResponse({"asks": rows, "total": total,
                              "settings": {k: db.settings(U(request))[k] for k in
                                                                ("ask_model", "ask_max_steps")},
-                             "modes": S(request).ask.modes()})
+                             "modes": await run_in_threadpool(S(request).ask.modes),
+                             # the GPU agent's model as a choice (None without one); asks the enricher, cached
+                             "local": await run_in_threadpool(S(request).ask.local_model)})
 
     async def ask_thread(request):
         return JSONResponse({"thread": S(request).ask.thread(request.path_params["ask_id"])})
@@ -1859,28 +1861,31 @@ class People:
         notes = NoteStore(folder, tz, on_change=self._notes_changed)
         names = cfg.owner_names if user == OWNER else []
         # calls carry the person (X-User-Id): to the search server with ADMIN_TOKEN, to the enricher's model calls
-        # with LLM_TOKEN
+        # with LLM_TOKEN. Every feature asks one Models (hub/models.py) for its model calls.
+        from .models import EnricherModels
+        models = EnricherModels(self.enricher_url, self.llm_token, user, settings)
         reviews = Reviews(db, self.repositories, settings, lambda: db.connectors_with_secrets(user), search_url=self.search_url,
                           search_token=self.admin_token, enricher_url=self.enricher_url, admin_token=self.llm_token,
-                          user=user)
+                          user=user, models=models)
         threading.Thread(target=reviews.watch_loop, name=f"review-watcher-{user}", daemon=True).start()
         priorities = Priorities(db, settings, self.search_url, self.admin_token, self.enricher_url, self.llm_token,
-                                names, reviews, today=today, user=user)
-        priorities.reports = Reports(db, settings, self.enricher_url, self.llm_token, today=today, user=user)
+                                names, reviews, today=today, user=user, models=models)
+        priorities.reports = Reports(db, settings, self.enricher_url, self.llm_token, today=today, user=user,
+                                     models=models)
         priorities.tz = tz
         ask = Ask(db, settings, self.search_url, self.admin_token, self.enricher_url, self.llm_token, priorities,
-                  today=today, owner_names=names, user=user)
+                  today=today, owner_names=names, user=user, models=models)
         ask.reviews = reviews  # questions about a PR review
         documents = Documents(db, user=user)
         documents.on_change = lambda: self.events.publish(user, "documents")
         ask.documents = documents  # Ask writes and revises the person's documents
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
         from .digest import Digests
-        digests = Digests(db, settings, self.enricher_url, self.llm_token, tz, names, user=user)
+        digests = Digests(db, settings, self.enricher_url, self.llm_token, tz, names, user=user, models=models)
         digests.on_change = lambda topic: self.events.publish(user, topic)
         # background changes (a review finishing, new PR comments, new Focus items) reach this person's open pages
         reviews.on_change = priorities.on_change = lambda topic: self.events.publish(user, topic)
         from .metrics import Metrics
         return SimpleNamespace(user=user, notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
                                settings=settings, metrics=Metrics(db, day, tz, user=user), documents=documents,
-                               digests=digests)
+                               digests=digests, models=models)

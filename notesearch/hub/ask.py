@@ -23,6 +23,7 @@ import httpx
 
 from .. import modules, users
 from ..users import OWNER
+from .models import EnricherModels, ModelError, is_local
 
 log = logging.getLogger("notesearch.hub")
 
@@ -41,6 +42,11 @@ MODES = {
              "earlier_chars": 6000, "answer": 16_000},
 }
 MODEL_NAME = re.compile(r"[\w.\-:/]{1,100}")
+# A "local:" model (the GPU agent) has a much smaller context than a cloud model: its runs keep less. The research
+# kept is what fits the agent's context (Settings › AI models) after the instructions and the answer.
+LOCAL_LIMITS = {"observation": 3000, "earlier": 2, "earlier_chars": 1500, "answer": 3000}
+LOCAL_INSTRUCTIONS = 3500  # tokens: Ask's instructions and tool list
+LOCAL_MIN_TRANSCRIPT = 8000
 SCOPES = ("focus", "todos")
 
 TOOLS = {
@@ -218,11 +224,12 @@ def _fmt_list(items, fmt, limit=None):
 
 class Ask:
     def __init__(self, db, settings_fn, search_url, search_token, enricher_url, admin_token, priorities=None,
-                 today=None, owner_names=None, user: int = OWNER):
+                 today=None, owner_names=None, user: int = OWNER, models=None):
         self.db, self.settings_fn, self.priorities, self.user = db, settings_fn, priorities, user
         self.owner_names = list(owner_names or [])
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        self.models = models or EnricherModels(enricher_url, admin_token, user, settings_fn)
         self.today = today or (lambda: datetime.now().date())
         self.reviews = None  # set by the hub: questions about a PR review use it
         self.documents = None  # set by the hub: Ask can write and revise the user's documents
@@ -271,13 +278,32 @@ class Ask:
         m = MODES.get(mode or "balanced", MODES["balanced"])
         steps = m["steps"] or int(s.get("ask_max_steps", 8))
         model = model_choice or s.get(m["model"]) or s.get("ask_model", "")
-        return {**m, "name": mode or "balanced", "steps": min(steps, 20), "model": model}
+        run = {**m, "name": mode or "balanced", "steps": min(steps, 20), "model": model, "local": is_local(model)}
+        if run["local"]:
+            run.update({k: min(run[k], v) for k, v in LOCAL_LIMITS.items()})
+            agent = self.models.local() or {}
+            context = int(agent.get("context") or 8192)
+            room = (context - run["answer"] - LOCAL_INSTRUCTIONS) * 3  # characters, counted cautiously
+            run["transcript"] = min(run["transcript"], max(LOCAL_MIN_TRANSCRIPT, room))
+        return run
 
     def modes(self) -> dict:
         """The choices for the Ask page: each mode's default model and limits."""
         return {k: {"model": self.mode(k)["model"], "steps": self.mode(k)["steps"], "transcript": v["transcript"],
                     "observation": v["observation"], "earlier": v["earlier"], "answer": v["answer"]}
                 for k, v in MODES.items()}
+
+    def local_model(self) -> dict | None:
+        """The GPU agent's model as an Ask choice ("local:<model>"), with the limits a run on it keeps, or None."""
+        agent = self.models.local()
+        if not agent:
+            return None
+        name = f"local:{agent.get('model') or 'gpu'}"
+        run = self.mode("balanced", name)
+        return {"model": name, "available": bool(agent.get("healthy")), "error": agent.get("error") or "",
+                "endpoint": agent["name"], "served": agent.get("model") or "", "engine": agent.get("engine") or "",
+                "context": agent.get("context"), "transcript": run["transcript"], "observation": run["observation"],
+                "earlier": run["earlier"], "answer": run["answer"]}
 
     def start(self, question: str, parent_id: str = "", review_id: str = "", scope: str = "",
               mode: str | None = None, model: str | None = None) -> dict:
@@ -306,6 +332,12 @@ class Ask:
         ask_id = uuid.uuid4().hex[:12]
         mode, model = mode or "", (model or "").strip()
         run = self.mode(mode, model)
+        if run["local"]:  # a follow-up or the default too: the GPU agent must be there, or the question isn't started
+            agent = self.models.local()
+            if not agent:
+                raise ValueError("there is no GPU agent to run a local model")
+            if not agent.get("healthy"):
+                raise ValueError(f"the local model isn't available right now: {agent.get('error') or 'not ready'}")
         self.asks.add(self.user, {"id": ask_id, "parent_id": parent_id or "", "question": question[:4000],
                                   "status": "running", "model": run["model"], "created": time.time(),
                                   "review_id": review_id or "", "scope": "" if review_id else scope or "",
@@ -325,9 +357,16 @@ class Ask:
     def _llm(self, client, prompt: str, brief: str = "", kind: str = "", run: dict | None = None) -> dict:
         """One step. Gemini Flash sometimes returns nothing for this kind of prompt (Google's filter drops a malformed
         native function call it attempted: finish_reason MALFORMED_FUNCTION_CALL); that step is then retried on the
-        planner model, which doesn't do this."""
+        planner model, which doesn't do this. A local run retries on the same local model, so nothing of it goes to
+        the cloud."""
         run = run or self.mode()
         reply = self._llm_once(client, prompt, brief, kind, run["model"], run)
+        if run.get("local"):
+            if not reply.get("tool") and not reply.get("answer"):
+                retry = self._llm_once(client, prompt, brief, kind, run["model"], run)
+                if retry.get("tool") or retry.get("answer"):
+                    return retry
+            return reply
         fallback = self.settings_fn().get("planner_model", "")
         if not reply.get("tool") and not reply.get("answer") and fallback and fallback != run["model"]:
             log.info("ask: empty reply from %s; retrying this step on %s", run["model"], fallback)
@@ -341,31 +380,24 @@ class Ask:
         run = run or self.mode()
         extra, guide = {"review": (REVIEW_TOOLS, REVIEW_GUIDE), "focus": (FOCUS_TOOLS, FOCUS_GUIDE),
                         "todos": ({}, TODOS_GUIDE), "message": ({}, MESSAGE_GUIDE), "task": ({}, TASK_GUIDE)}.get(kind, ({}, ""))
+        web = s.get("ask_web_search") and not run.get("local")  # a local run sends nothing to the cloud
         tools = {**TOOLS, **{k: t.description for k, t in module_tools().items()}, **extra,
-                 **(WEB_TOOLS if s.get("ask_web_search") else {}), **(DOC_TOOLS if self.documents else {})}
+                 **(WEB_TOOLS if web else {}), **(DOC_TOOLS if self.documents else {})}
         system = SYSTEM % ("\n".join(f"- {k}: {v}" for k, v in tools.items()), self._who(),
                            run["steps"]) + (DOC_GUIDE if self.documents else "") + \
             (guide % brief if guide else "")
-        for attempt in range(4):
-            r = client.post(f"{self.enricher_url}/llm/generate", headers=users.headers(self.user, self.admin_token),
-                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": model or run["model"],
-                                  "prompt": prompt, "system": system,
-                                  "max_tokens": run["answer"], "purpose": "ask", "json": True}, timeout=300)
-            if r.status_code < 400:
-                text = r.json()["text"]
-                objs = [_step(o) for o in _objects(text)]
-                usable = [o for o in objs if o.get("tool") or o.get("answer")]
-                if usable:
-                    return usable[-1]  # the model's last complete step is its final word
-                if not objs and text.strip() and not text.strip().startswith(("{", "[")):
-                    return {"answer": text.strip()}  # a plain-text answer is still an answer
-                return {"raw": text[:1500]}  # nothing usable: the loop asks again, showing this
-            error = r.json().get("error", r.text) if r.headers.get("content-type", "").startswith("application/json") else r.text
-            if attempt < 3 and any(c in error for c in ("HTTP 429", "HTTP 503", "HTTP 500", "ReadTimeout")):
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise RuntimeError(f"the AI model is not available: {error[:300]}")
-        raise RuntimeError("the AI model is not available")
+        try:
+            text = self.models.generate(prompt, model=model or run["model"], system=system, max_tokens=run["answer"],
+                                        purpose="ask", json=True, retries=3, timeout=300)
+        except ModelError as e:
+            raise RuntimeError(f"the AI model is not available: {str(e)[:300]}") from e
+        objs = [_step(o) for o in _objects(text)]
+        usable = [o for o in objs if o.get("tool") or o.get("answer")]
+        if usable:
+            return usable[-1]  # the model's last complete step is its final word
+        if not objs and text.strip() and not text.strip().startswith(("{", "[")):
+            return {"answer": text.strip()}  # a plain-text answer is still an answer
+        return {"raw": text[:1500]}  # nothing usable: the loop asks again, showing this
 
     def _who(self) -> str:
         names = [n for n in self.settings_fn().get("my_names") or [] if n.strip()] or self.owner_names
@@ -813,16 +845,11 @@ class Ask:
             query = " ".join(str(a.get("query") or "").split())[:300]
             if not query:
                 raise RuntimeError("give a query")
-            r = client.post(f"{self.enricher_url}/llm/web_search", headers=users.headers(self.user, self.admin_token),
-                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("ask_model", ""),
-                                  "query": query}, timeout=180)
-            if r.status_code >= 400:
-                try:
-                    msg = r.json().get("error", r.text)
-                except ValueError:
-                    msg = r.text
-                raise RuntimeError(f"web search failed: {str(msg)[:300]}")
-            w = r.json()
+            ask_model = s.get("ask_model", "")
+            try:  # always Gemini in the cloud (a local model can't search)
+                w = self.models.web_search(query, model="" if is_local(ask_model) else ask_model)
+            except ModelError as e:
+                raise RuntimeError(f"web search failed: {str(e)[:300]}") from e
             labels = [f"[{self._label(sources, {'type': 'web', 'title': p['title'], 'url': p['url'], 'date': ''})}] "
                       f"{p['title']} {p['url']}" for p in w.get("sources", [])]
             if not labels:

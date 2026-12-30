@@ -28,6 +28,7 @@ log = logging.getLogger("notesearch.enricher")
 HEALTH_RECHECK = 30     # seconds before an endpoint's health is checked again
 AGENT_STALE = 60        # an agent that has not checked in for this long counts as gone
 AGENT_JOB_TIMEOUT = 900
+INTERACTIVE = {"ask"}   # purposes someone is waiting on: their jobs go ahead of background work on the GPU agent
 # Local models run every request at one context size (the endpoint's "context", shown in Settings): Ollama reloads a
 # model whenever the size changes, which took 6-7 s a time when summaries (4096) and link summaries (6144) alternated,
 # and Home Assistant's Ollama integration asks for 8192 too. A prompt too long for it is cut in the middle (see fit).
@@ -205,6 +206,7 @@ class Job:
     error: str | None = None
     lost: int = 0                 # times its agent asked for new work without having answered it
     served: str = ""              # the model that answered, as the agent reports it (an agent on Basalt runs its own)
+    urgent: bool = False          # someone is waiting on it (Ask): queued ahead of background work
     done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -358,14 +360,19 @@ class AgentQueue:
     # ------------------------------------------------------------ submitting
 
     def run(self, payload: dict, timeout: float, submitter: str = "enricher", purpose: str = "",
-            hold=None, meta: dict | None = None) -> str:
+            hold=None, meta: dict | None = None, urgent: bool = False) -> str:
         """Queues a job and waits for its answer. hold (the broker's jobs): called while no agent is there; True
         means the PC is being woken, so keep waiting instead of giving up. meta, when given, gets "model": the model
-        the agent says answered ("" if it didn't say)."""
-        job = Job(uuid.uuid4().hex, payload, submitter=submitter[:40], purpose=purpose[:40])
+        the agent says answered ("" if it didn't say). urgent (someone is waiting on it, e.g. Ask): it goes ahead of
+        background work, behind other urgent jobs."""
+        job = Job(uuid.uuid4().hex, payload, submitter=submitter[:40], purpose=purpose[:40], urgent=urgent)
         with self.cond:
             self.jobs[job.id] = job
-            self.pending.append(job)
+            if urgent:
+                ahead = sum(1 for j in self.pending if j.urgent)
+                self.pending.insert(ahead, job)
+            else:
+                self.pending.append(job)
             self.cond.notify_all()
         try:
             started = time.monotonic()
@@ -464,7 +471,7 @@ class AgentEndpoint(BaseEndpoint):
                    "think": False, "images": [base64.b64encode(i).decode() for i in images or []]}
         self._served.value = ""
         meta: dict = {}
-        out = self.queue.run(payload, AGENT_JOB_TIMEOUT, purpose=purpose, meta=meta)
+        out = self.queue.run(payload, AGENT_JOB_TIMEOUT, purpose=purpose, meta=meta, urgent=purpose in INTERACTIVE)
         self._served.value = meta.get("model", "")
         self.requests += 1
         return out.strip()
@@ -920,3 +927,21 @@ class Ollama:
 
     def describe(self) -> list[dict]:
         return [e.describe() for e in self.endpoints]
+
+    def summary(self) -> list[dict]:
+        """What the hub may know of the endpoints (no keys, addresses or job lists): name, type, whether it is up,
+        its context for a local one, and the model a GPU agent is running."""
+        out = []
+        for e in self.endpoints:
+            e.check()
+            d = {"name": e.name, "type": e.kind, "local": e.local, "healthy": bool(e.healthy),
+                 "error": e.last_error or "", "context": getattr(e, "context", None) if e.local else None, "model": ""}
+            if e.kind == "agent":
+                info = e.queue.describe().get("agent_details", {})
+                live = sorted(info.values(), key=lambda a: a.get("seen_seconds_ago", 1e9))
+                d["model"] = next((m.get("name") or "" for a in live for m in a.get("models") or []), "")
+                d["engine"] = next((a.get("engine") or "" for a in live if a.get("engine")), "")
+            elif e.kind != "ollama":
+                d["model"] = getattr(e, "model", "") or ""
+            out.append(d)
+        return out

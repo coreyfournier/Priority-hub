@@ -470,6 +470,20 @@ The published snapshots (`notes.db`, `sources.db`, `annotations.db`, `code.db`) 
 once, then only read, by services that may have no network. They have interfaces like the rest, but a server
 database would most likely replace only the writable stores (`hub.db`, `enrich.db`).
 
+## Model calls (the models interface)
+
+No feature calls a model service itself. Ask, Focus, reports, chat summaries and PR reviews ask a `Models` object
+(`hub/models.py`, a `typing.Protocol`) for `generate`, `web_search`, `endpoints` and `local`. They don't know where
+the model runs. `EnricherModels` is today's implementation: each call goes to the enricher's `/llm/*` API with
+`LLM_TOKEN`, for one person, and the enricher meters the spend and enforces the limits. It also holds the one retry
+rule: a briefly busy provider (HTTP 429/500/503, a timeout) is waited out when the caller asks for retries, and
+anything else (a spending limit, say) raises `ModelError` at once. The hub makes one per person (`Services._make`) and
+gives it to every feature; another implementation (a provider called directly, a fake in tests) goes in that one
+place.
+
+A model name `local:<model>` (for example `local:qwen4`) means the GPU agent: the call goes to the first `agent`
+endpoint instead of `review_endpoint`. It costs nothing and stays on your hardware. Any model setting accepts it.
+
 ## Snapshots
 
 Tantivy readers need to create lock files, so they cannot open an index on a read-only mount. Writers therefore
@@ -793,8 +807,10 @@ separate from the MCP token).
 - `GET /config/ollama`, `PUT /config/ollama`: the AI endpoint list in priority order (secrets are write-only).
 - `POST /agent/claim`, `POST /agent/result`: for offload agents only, with `AGENT_TOKEN` instead of `ADMIN_TOKEN`.
 - `POST /llm/generate`, `POST /llm/web_search` (also `LLM_TOKEN`): one metered model call or web search for the hub
-  (Ask, Focus, reports, digests, PR reviews), on a named endpoint, within the spending limits. `LLM_TOKEN` opens
-  nothing else.
+  (Ask, Focus, reports, digests, PR reviews), on a named endpoint, within the spending limits. `GET /llm/endpoints`
+  (also `LLM_TOKEN`): each endpoint's name, type, health, a local one's context and the model a GPU agent runs, with
+  no keys or addresses. `LLM_TOKEN` opens nothing else. On the GPU agent, jobs whose purpose someone is waiting on
+  (`INTERACTIVE`: Ask) go ahead of background work, in their own order.
 - `GET`/`PATCH /config/wake`, `POST /wake`: wake-on-LAN for the GPU PC (below).
 - `POST /broker/jobs` (also `BROKER_TOKEN`): another project's AI job, answered when done. `GET /broker/jobs` (also
   `BROKER_TOKEN`): the queue. `DELETE /broker/jobs/{id}`, `POST /broker/clear`, `POST /broker/pause`: admin only.
@@ -1093,7 +1109,7 @@ as "next_steps". The step is redone only when the transcript or note text, or th
 ## Ask (agentic search)
 
 `notesearch/hub/ask.py` answers questions in the UI's Ask tab with an agent loop on `ask_model` (default
-`gemini-3.5-flash`, through the enricher's metered `/llm/generate`, purpose "ask").
+`gemini-3.5-flash`, through the hub's models, which call the enricher's metered `/llm/generate`, purpose "ask").
 
 - **Each step:** the model returns JSON with either a tool call or the final answer. It gets at most `ask_max_steps`
   (default 8) tool calls, then is told to answer.
@@ -1105,6 +1121,13 @@ as "next_steps". The step is redone only when the transcript or note text, or th
   | Fast | `planner_model` | 4 | 3,000 chars | 30,000 chars | 2 × 1,500 | 4,000 tokens |
   | Balanced | `ask_model` | `ask_max_steps` | 6,000 | 70,000 | 4 × 3,000 | 8,000 |
   | Deep | `review_model` | 16 | 12,000 | 200,000 | 8 × 6,000 | 16,000 |
+- **The GPU agent's model** (`local:<model>`, offered in the model list when there is an agent endpoint, with its
+  model and context): runs every step on the GPU agent (see "Model calls"), for free, and nothing goes to the cloud.
+  Its context is much smaller, so the mode's limits are capped: 3,000 chars of each result, 2 × 1,500 of earlier
+  turns, answers of up to 3,000 tokens, and research kept to what fits the agent's context (Settings › AI models)
+  after the instructions and the answer: (context − 3,000 − 3,500) × 3 characters, at least 8,000 (about 30,000
+  for a 16k context). Web search isn't offered, and an empty reply is retried on the same model instead of the
+  quick-task model. A question isn't started while the agent is down; the page says it's unavailable.
 - **Tools** are read-only, through the server's REST API, plus Focus from the hub:
   - `search_notes`, `read_note`, `notes_on_date`
   - `open_todos`, `meeting_next_steps`, `whats_next`

@@ -12,25 +12,24 @@ db.save_connector("teams-agent", {"type": "push"})
 calls = []
 
 
-class Resp:
-    status_code = 200
-    def __init__(self, text): self._t = text
-    def json(self): return {"text": self._t}
+class FakeModels:
+    """Stand-in planner model (the hub's Models interface): 'Label: number' lines become metrics; 'ANOMALY' makes it
+    an alert."""
+    def generate(self, prompt, **kw):
+        return fake_reply(prompt)
 
 
-def fake_post(url, headers=None, json=None, timeout=None, trust_env=None):
-    """Stand-in planner model: 'Label: number' lines become metrics; 'ANOMALY' makes it an alert."""
+def fake_reply(prompt):
     import json as j
-    calls.append(json["prompt"])
-    text = json["prompt"].split(":\n\n", 1)[1]
+    calls.append(prompt)
+    text = prompt.split(":\n\n", 1)[1]
     metrics = [{"name": m.group(1).strip(), "value": m.group(2), "unit": m.group(3) or ""}
                for m in re.finditer(r"^\s*([A-Za-z][\w &-]+): ([\d.,]+)(%?)", text, re.M)]
     status = "alert" if "ANOMALY" in text else "ok"
-    return Resp("Here you go: " + j.dumps({"status": status, "summary": f"{len(metrics)} measures", "flags": ["score drift on payroll"] if status == "alert" else [],
+    return ("Here you go: " + j.dumps({"status": status, "summary": f"{len(metrics)} measures", "flags": ["score drift on payroll"] if status == "alert" else [],
                                            "metrics": metrics}))
 
 
-rp.httpx.post = fake_post
 
 
 def chat_day(d: date, report_lines: list[str], extra: str = ""):
@@ -53,7 +52,7 @@ chat_day(T, ["Approval rate: 60%", "Transfers scored: 1,400", "Avg latency: 123 
 
 pr = Priorities(db, db.settings, "", "", "http://enricher", "token", ["Jordan Lee"], today=lambda: T)
 pr._todos = lambda: []; pr._steps = lambda: []; pr._review_activity = lambda: []
-pr.reports = rep = rp.Reports(db, db.settings, "http://enricher", "token", today=lambda: T)
+pr.reports = rep = rp.Reports(db, db.settings, "http://enricher", "token", today=lambda: T, models=FakeModels())
 
 
 def settle():

@@ -5197,9 +5197,9 @@ function askSettings(st) {
 const ASK_MODES = [["fast", "Fast", "Quick answers: a small model, 4 steps, less context"],
   ["balanced", "Balanced", "The usual: the Ask model and your step setting"],
   ["deep", "Deep", "Harder questions and documents: the PR review model, up to 16 steps, about 3× the context, longer answers"]];
-let askModeInfo = null;
+let askModeInfo = null, askModeAt = 0;
 async function loadAskModes() {
-  if (askModeInfo) return askModeInfo;
+  if (askModeInfo && Date.now() - askModeAt < 60_000) return askModeInfo;  // a minute: the GPU agent comes and goes
   // the models offered: each mode's default, then the ones set up in Settings › Spending and prices (not every model
   // the account can use); any other name can still be typed
   const [r, c] = await Promise.all([api(`${HUB}/ask`, { limit: 1 }).catch(() => ({})), api("/admin/cloud").catch(() => ({}))]);
@@ -5210,9 +5210,14 @@ async function loadAskModes() {
     notes[m] = notes[m] || [];
     if (caps[m]) notes[m].push(`own cap ${usd(caps[m][0])}/day`);
   }
-  const first = Object.values(r.modes || {}).map(d => d.model);
+  // the GPU agent's model ("local:<model>"): free, stays on your hardware, a smaller context
+  const local = r.local || null;
+  if (local) notes[local.model] = [`your GPU${local.served ? ` (${local.served})` : ""} · free`,
+    local.available ? `${Math.round((local.context || 8192) / 1024)}k context` : `unavailable: ${local.error || "not ready"}`, ...(notes[local.model] || [])];
+  const first = [...Object.values(r.modes || {}).map(d => d.model), ...(local ? [local.model] : [])];
   const models = [...new Set([...first, ...Object.keys(notes).sort()])].filter(Boolean);
-  askModeInfo = { modes: r.modes || {}, models: models.map(m => [m, (notes[m] || []).join(" · ")]) };
+  askModeInfo = { modes: r.modes || {}, local, models: models.map(m => [m, (notes[m] || []).join(" · ")]) };
+  askModeAt = Date.now();
   return askModeInfo;
 }
 
@@ -5235,19 +5240,25 @@ function askChoice(current) {
       h("p", null, "Each step re-reads everything found so far, so a question that uses many steps costs more than one that answers quickly."),
       h("table", { class: "grid ask-modes-table" },
         h("thead", null, h("tr", null, ["", "Model", "Steps, at most", "Keeps of each result", "Keeps of the research", "Earlier turns"].map(t => h("th", null, t)))),
-        h("tbody", null, ASK_MODES.map(([k, label]) => { const m = modes[k]; if (!m) return null;
-          return h("tr", { class: k === mode ? "on" : "" }, h("td", null, h("b", null, label)), h("td", null, (k === mode && model.value.trim()) || m.model),
+        h("tbody", null, ASK_MODES.map(([k, label]) => { const d = modes[k]; if (!d) return null;
+          const picked = (k === mode && model.value.trim()) || d.model, L = askModeInfo && askModeInfo.local;
+          // a local model keeps less: what fits its context
+          const m = picked.startsWith("local:") && L ? { ...d, observation: Math.min(d.observation, L.observation), transcript: Math.min(d.transcript, L.transcript),
+            earlier: Math.min(d.earlier, L.earlier) } : d;
+          return h("tr", { class: k === mode ? "on" : "" }, h("td", null, h("b", null, label)), h("td", null, picked),
             h("td", { class: "n" }, String(m.steps)), h("td", null, pages(m.observation)), h("td", null, pages(m.transcript)), h("td", { class: "n" }, String(m.earlier))); }))),
       h("p", { class: "muted small" }, h("b", null, "Fast"), " for quick look-ups. ", h("b", null, "Balanced"), " for most questions. ",
-        h("b", null, "Deep"), " for questions that span several people, months, or notes and code, and for writing documents: it can look further, read longer notes in full and write longer answers."));
+        h("b", null, "Deep"), " for questions that span several people, months, or notes and code, and for writing documents: it can look further, read longer notes in full and write longer answers."),
+      askModeInfo && askModeInfo.local ? h("p", { class: "muted small" }, h("b", null, askModeInfo.local.model), ` runs on your GPU agent: free, and nothing leaves your network (no web search). Its context is ${askModeInfo.local.context || 8192} tokens (Settings › AI models), so it keeps less research and writes answers of up to ${askModeInfo.local.answer} tokens.`) : null);
   };
   const hint = () => {
     const info = askModeInfo && askModeInfo.modes[mode];
     model.placeholder = info ? info.model : "default model";
-    note.textContent = info ? `${info.steps} steps` : "";
+    const L = askModeInfo && askModeInfo.local, picked = model.value.trim() || (info && info.model) || "";
+    note.textContent = (info ? `${info.steps} steps` : "") + (L && picked.startsWith("local:") ? (L.available ? " · on your GPU, free" : " · GPU unavailable") : "");
     if (!panel.hidden) fillInfo();
   };
-  model.addEventListener("input", () => { if (!panel.hidden) fillInfo(); });
+  model.addEventListener("input", () => { hint(); });
   loadAskModes().then(info => {
     list.replaceChildren(...info.models.map(([m, note]) => h("option", { value: m }, note)));
     hint();
