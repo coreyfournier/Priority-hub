@@ -222,6 +222,9 @@ On an RTX 50-series card, `COMPOSE_PROFILES=basalt` in `offload/.env` runs [Basa
 with Qwen4-35B-A3B instead of Ollama: one much larger model for every local job, at about 150 tokens a second on a
 16 GB card. It needs about 35 GB of disk (put `FAST_DIR` on an SSD) and 12 GB of free RAM; the first start downloads
 the model and builds Basalt. Image descriptions always run on the cloud endpoint.
+To try the model yourself, set `BASALT_PORT` (for example `8090`): Basalt's own page, with a chat, is then at
+`http://<that computer>:8090/` and its OpenAI and Anthropic APIs at the same address, behind the key in
+`basalt/appdata/api_key`. It runs one conversation at a time, so yours and the hub's jobs take turns.
 
 ### 8. Optional: work sources
 

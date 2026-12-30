@@ -99,7 +99,9 @@ services:
     volumes:
       - ${FAST_DIR:-.}/basalt/appdata:/data
       - ${FAST_DIR:-.}/basalt/models:/models:ro
-    # no ports: only the agent talks to Basalt
+    # Basalt's page (chat, speed, benchmark) and API (OpenAI and Anthropic) for you to try, always behind its API key:
+    # on this computer only, at 127.0.0.1:8090, unless BASALT_PORT is set; then on the network at that port
+    ports: ["${BASALT_PORT:+0.0.0.0:}${BASALT_PORT:-127.0.0.1:8090}:8080"]
     deploy:
       resources:
         reservations:
