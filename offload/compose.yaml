@@ -110,10 +110,22 @@ services:
               count: all
               capabilities: [gpu]
 
+  state-setup:   # Docker makes ./state as root; the agent (65534) writes last-job there
+    image: python:3.12-slim
+    restart: "no"
+    command: ["chown", "65534:65534", "/state"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./state:/state
+
   agent:
     image: python:3.12-slim
     container_name: notesearch-offload-agent
     restart: unless-stopped
+    depends_on:
+      state-setup: {condition: service_completed_successfully}
     command: ["python", "-u", "/agent/agent.py"]
     read_only: true
     cap_drop: [ALL]
