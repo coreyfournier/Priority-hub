@@ -1,7 +1,7 @@
 # NoteSearch: search and local enrichment of Synology Note Station notes for Claude (see ARCHITECTURE.md).
 # Synology Container Manager project "notes", folder /volume1/docker/notes.
-# Secrets come from .env in the same folder: MCP_TOKEN, ADMIN_TOKEN, AGENT_TOKEN, INGEST_TOKEN (and optionally
-# OWNER_NAMES, TZ).
+# Secrets come from .env in the same folder: MCP_TOKEN, ADMIN_TOKEN, ENRICHER_ADMIN_TOKEN, LLM_TOKEN, AGENT_TOKEN,
+# INGEST_TOKEN (and optionally OWNER_NAMES, TZ, GELF_URL to send logs to Graylog).
 # Data that can't be recreated lives in ./data next to this file (back up this folder): data/hub (hub.db, code.db,
 # the new notes), data/enricher (enrich.db), data/collector; each service also writes nightly consistent copies of its
 # databases to its backups/ folder. Everything in named volumes is rebuilt automatically.
@@ -29,6 +29,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
       OWNER_NAMES: ${OWNER_NAMES:-}
+      NOTE_STATION_USERS: ${NOTE_STATION_USERS:-}  # Note Station account uid = user, e.g. 1026=1; empty: all are user 1
     volumes:
       - /volume1/@SynoDrive/NoteStation:/notes:ro
       - indexer-data:/data
@@ -41,19 +42,26 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch:latest
     container_name: notesearch-mcp
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.server"]
     tmpfs: ["/tmp:size=1g"]         # the server copies the current snapshot here
     ports: ["8765:8765"]
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       MCP_TRANSPORT: http
       MCP_PORT: "8765"
-      WEB_OPEN: "1"  # web UI and REST API without a token (LAN/VPN only); /mcp still needs MCP_TOKEN
-      MCP_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
-      ENRICHER_URL: http://notesearch-enricher:8766   # the UI's Admin page, forwarded with ADMIN_TOKEN
-      HUB_URL: http://notesearch-hub:8767             # the UI's Notes tab and Sources admin, same way
+      WEB_OPEN: ${WEB_OPEN:-1}  # web UI and REST API without a token (LAN/VPN only); WEB_OPEN=0 in .env with signin
+      # Behind DSM's reverse proxy, requests reach the container from Docker's own network: trust the visitor
+      # address the proxy puts in X-Forwarded-For only from there, so the logs show who really asked.
+      FORWARDED_ALLOW_IPS: "172.16.0.0/12"
+      MCP_TOKEN: ${MCP_TOKEN:-}   # Claude's first token; moved into Settings › Tokens on start, optional after
+      ENRICHER_URL: http://notesearch-enricher:8766   # the UI's Admin page, forwarded with ENRICHER_ADMIN_TOKEN
+      HUB_URL: http://notesearch-hub:8767             # the UI's Notes tab and Sources admin, with ADMIN_TOKEN
       OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: which meeting next steps are yours
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      ENRICHER_ADMIN_TOKEN: ${ENRICHER_ADMIN_TOKEN:?set ENRICHER_ADMIN_TOKEN in .env}  # the enricher's settings
+      SSO_GATE_SECRET: ${SSO_GATE_SECRET:-}   # signing in through the gate (see signin below); empty = off
     volumes:
       - published:/published:ro
       - hub-published:/hub-published:ro   # code snapshot (code search) from the hub
@@ -69,6 +77,7 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch-enricher:latest
     container_name: notesearch-enricher
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.enricher"]
     cpuset: "0-3"                   # physical cores 0-1 (DSM does not support cpus:)
     cpu_shares: 256
@@ -76,9 +85,13 @@ services:
     ports: ["8766:8766"]
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       ADMIN_PORT: "8766"
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      # its admin token (settings, prices, keys): ENRICHER_ADMIN_TOKEN, so the hub's ADMIN_TOKEN can't change them
+      ADMIN_TOKEN: ${ENRICHER_ADMIN_TOKEN:?set ENRICHER_ADMIN_TOKEN in .env}
+      LLM_TOKEN: ${LLM_TOKEN:?set LLM_TOKEN in .env}  # model calls only (/llm/*), for the hub
       AGENT_TOKEN: ${AGENT_TOKEN:-}  # lets remote GPU agents (offload/) take AI jobs; empty turns them off
+      BROKER_TOKEN: ${BROKER_TOKEN:-}  # lets other projects queue AI jobs for the GPU PC (POST /broker/jobs); empty: off
       CLOUD_API_KEY: ${CLOUD_API_KEY:-}  # Gemini API key (paid tier) for the cloud fallback; empty keeps it off
       OLLAMA_URL: http://ollama:11434
       OLLAMA_NUM_THREAD: "4"
@@ -99,23 +112,28 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch:latest
     container_name: notesearch-hub
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.hub"]
     cpu_shares: 512
     ports: ["8767:8767"]            # collectors on other computers (e.g. a work PC) push here
     tmpfs: ["/tmp:size=1g"]         # SQLite's temporary files (large code uploads, index merges)
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       HUB_PORT: "8767"
       HUB_DATA_DIR: /hub-data
       HUB_OUT_DIR: /hub-published
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      LLM_TOKEN: ${LLM_TOKEN:?set LLM_TOKEN in .env}  # the enricher's model calls (/llm/* only)
       INGEST_TOKEN: ${INGEST_TOKEN:-}   # collectors' token; empty turns ingestion off
       SEARCH_URL: http://notesearch-mcp:8765          # PR reviews search notes, sources and code here
-      SEARCH_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
       ENRICHER_URL: http://notesearch-enricher:8766   # PR reviews call the AI model through the enricher (metered)
       OWNER_NAMES: ${OWNER_NAMES:-}                   # your names: Focus ignores messages you sent
+      SSO_ADMIN_EMAIL: ${SSO_ADMIN_EMAIL:-}           # the e-mail the owner signs in with (signin gate); set once, then Settings
+      VAULT_KEY_FILE: /run/secrets/vault.key          # the vault's key (README, "The vault"); missing: locked
     volumes:
       - ./data/hub:/hub-data          # hub.db, code.db, the new notes, and nightly backups
+      - ./secrets/vault.key:/run/secrets/vault.key:ro  # outside ./data, so never in its backups
       - hub-published:/hub-published
     networks: [admin, ingest]
     healthcheck:
@@ -130,12 +148,14 @@ services:
     <<: *hardened
     image: 127.0.0.1:5050/notesearch:latest
     container_name: notesearch-collector
+    extra_hosts: ["host.docker.internal:host-gateway"]  # the NAS itself, for Graylog
     command: ["python", "-m", "notesearch.collect", "--hub", "http://notesearch-hub:8767", "--name", "nas",
               "--state-dir", "/state"]
     cpu_shares: 256
     tmpfs: ["/tmp:size=1g"]         # downloaded repository archives while they're unpacked
     environment:
       TZ: ${TZ:-UTC}                # your time zone, from .env (e.g. TZ=Europe/London)
+      GELF_URL: ${GELF_URL:-}       # Graylog GELF UDP input, e.g. udp://host.docker.internal:12201; empty: off
       INGEST_TOKEN: ${INGEST_TOKEN:-}
     volumes:
       - ./data/collector:/state       # where each connector got to, and its sign-ins
@@ -155,6 +175,52 @@ services:
     volumes:
       - ollama-models:/root/.ollama
     networks: [enrich]
+
+  # Optional sign-in gate for the web UI (start with: docker compose --profile signin up -d). Point the reverse proxy
+  # (e.g. DSM's) at 127.0.0.1:4180 instead of the server; people sign in with an OpenID Connect provider (e.g.
+  # Synology SSO Server). The gate tells the server who signed in with 'Basic <e-mail>:SSO_GATE_SECRET'; the hub
+  # knows each person's sign-in e-mail (Settings › Organizations) and adds someone new on their first sign-in unless
+  # that's turned off there. SSO_ADMIN_EMAIL is the owner's. /mcp passes through untouched and still needs a token.
+  # Turn WEB_OPEN off with it.
+  signin:
+    <<: *hardened
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6   # a plain tag: Dependabot updates it
+    container_name: notesearch-signin
+    profiles: [signin]
+    ports: ["127.0.0.1:4180:4180"]  # only the reverse proxy on this machine reaches it
+    # When the SSO server runs on this machine (Synology SSO Server), reach it directly: DNS that sometimes answers
+    # with the public address sends the gate out through the router and back (slow, failed sign-ins).
+    extra_hosts: ["${SSO_ISSUER_HOST:-sso.invalid}:host-gateway"]
+    environment:
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_UPSTREAMS: http://notesearch-mcp:8765/
+      OAUTH2_PROXY_PROVIDER: oidc
+      OAUTH2_PROXY_OIDC_ISSUER_URL: ${SSO_ISSUER_URL:-}   # e.g. https://nas.example.com/webman/sso
+      OAUTH2_PROXY_CLIENT_ID: ${SSO_CLIENT_ID:-}
+      OAUTH2_PROXY_CLIENT_SECRET: ${SSO_CLIENT_SECRET:-}
+      OAUTH2_PROXY_SCOPE: "openid email groups"   # what Synology SSO Server offers (no "profile")
+      OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256    # PKCE: a stolen sign-in code is useless without the gate's secret half
+      OAUTH2_PROXY_ALLOWED_GROUPS: ${SSO_ALLOWED_GROUPS:-}   # only members of these groups, comma-separated; empty: anyone the SSO app allows
+      OAUTH2_PROXY_REDIRECT_URL: ${SSO_REDIRECT_URL:-}   # https://<site>/oauth2/callback
+      OAUTH2_PROXY_COOKIE_SECRET: ${SSO_COOKIE_SECRET:-}
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_COOKIE_SAMESITE: lax      # other sites' requests arrive signed out (no cross-site changes)
+      OAUTH2_PROXY_COOKIE_EXPIRE: 168h
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"        # who may sign in: the SSO server's app settings, then the hub's
+      OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL: "true"   # Synology doesn't mark e-mails verified
+      OAUTH2_PROXY_REVERSE_PROXY: "true"     # trust the reverse proxy's X-Forwarded-* (real visitor address)
+      OAUTH2_PROXY_TRUSTED_PROXY_IPS: "127.0.0.1/32,172.16.0.0/12"   # only from the reverse proxy on this machine
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_PASS_BASIC_AUTH: "true"
+      OAUTH2_PROXY_PASS_USER_HEADERS: "true"   # X-Forwarded-Preferred-Username: a new person's name, when the provider sends one
+      OAUTH2_PROXY_PREFER_EMAIL_TO_USER: "true"
+      OAUTH2_PROXY_BASIC_AUTH_PASSWORD: ${SSO_GATE_SECRET:-}
+      # no sign-in: /mcp (Claude's own token) and the collector's signed, expiring download link (the signature is
+      # the permission; a work PC can't sign in to the SSO server)
+      OAUTH2_PROXY_SKIP_AUTH_ROUTES: ^(/mcp(/.*)?|/download/collector\.zip)$
+      OAUTH2_PROXY_SKIP_AUTH_STRIP_HEADERS: "false"   # keep Claude's MCP token on /mcp
+      OAUTH2_PROXY_FLUSH_INTERVAL: 1s        # live updates (event streams) pass straight through
+    networks: [mcp]
 
 networks:
   mcp: {}

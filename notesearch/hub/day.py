@@ -20,8 +20,12 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
+
+from .. import users
+from ..users import OWNER
 
 from .notes import NoteError, _front, _parse
 
@@ -31,6 +35,19 @@ MATCH_MINUTES = 20
 DAY_NOTES = "Day notes"
 WHEN = re.compile(r"^When:\s*(\S+)\s+to\s+(\S+)", re.M)
 CHAT_LINE = re.compile(r"^(\d\d:\d\d) ([^:]{1,80}): ", re.M)
+
+
+def conversations(lines: list[tuple[str, str]], gap_minutes: int) -> list[list[tuple[str, str]]]:
+    """A day's chat messages ((HH:MM, who), in order) in conversations: a new one after gap_minutes without a message."""
+    out = []
+    last = None
+    for hm, who in lines:
+        m = int(hm[:2]) * 60 + int(hm[3:])
+        if last is None or m - last > gap_minutes:
+            out.append([])
+        out[-1].append((hm, who))
+        last = m
+    return out
 _lock = threading.Lock()
 
 
@@ -51,60 +68,52 @@ def _iso(value, tz) -> datetime | None:
     return dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=tz)
 
 
-LINKS = """
-CREATE TABLE IF NOT EXISTS day_links (
-    item_id TEXT PRIMARY KEY,   -- an imported item (a recording's summary or transcript, a chat day, an email, a PR ...)
-    day     TEXT NOT NULL,
-    target  TEXT NOT NULL,      -- the meeting's key, or "section:<heading>" for your own timed note, or "none"
-    created REAL NOT NULL
-);
-"""
+def _one_per_meeting(events: list[dict], kept: set) -> list[dict]:
+    """The same calendar event sent more than once under different ids (a push agent whose event ids aren't stable)
+    shows once: the copy your notes or links point at, else the one that arrived last."""
+    best = {}
+    for ev in events:
+        k = (re.sub(r"\s+", " ", ev["title"]).strip().lower(), ev["start"], ev["end"])
+        cur = best.get(k)
+        if cur is None or ((ev["key"] in kept, ev.get("received", 0)) > (cur["key"] in kept, cur.get("received", 0))):
+            best[k] = ev
+    keep = {id(ev) for ev in best.values()}
+    return [ev for ev in events if id(ev) in keep]
 
 
 class Day:
-    def __init__(self, db, notes, priorities, tz, search_url: str = "", search_token: str = ""):
-        self.db, self.notes, self.priorities, self.tz = db, notes, priorities, tz
+    def __init__(self, db, notes, priorities, tz, search_url: str = "", search_token: str = "", user: int = OWNER):
+        self.db, self.notes, self.priorities, self.tz, self.user = db, notes, priorities, tz, user
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
-        with db.lock:
-            db.conn.executescript(LINKS)
-            db.conn.commit()
+        self.day_links, self.items, self.focus = db.repo("day_links"), db.repo("items"), db.repo("focus")
 
     def links(self, day: str) -> dict[str, str]:
-        with self.db.lock:
-            return dict(self.db.conn.execute("SELECT item_id, target FROM day_links WHERE day = ?", (day,)).fetchall())
+        return self.day_links.for_day(self.user, day)
 
     def link(self, day: str, item_id: str, target: str) -> None:
         """Put an item with a meeting (target = its key), on its own ("none"), or back to automatic ("")."""
         date.fromisoformat(day)
         if not item_id or len(item_id) > 300 or len(target or "") > 300:
             raise NoteError("an item id and a target are needed")
-        with self.db.lock:
-            if not self.db.conn.execute("SELECT 1 FROM items WHERE item_id = ?", (item_id,)).fetchone():
-                raise NoteError("no such item", 404)
-            if target:
-                self.db.conn.execute("INSERT INTO day_links (item_id, day, target, created) VALUES (?, ?, ?, ?) ON CONFLICT"
-                                     "(item_id) DO UPDATE SET day = excluded.day, target = excluded.target, created = excluded.created",
-                                     (item_id, day, target, time.time()))
-            else:
-                self.db.conn.execute("DELETE FROM day_links WHERE item_id = ?", (item_id,))
-            self.db.conn.commit()
+        if not self.items.exists(self.user, item_id):
+            raise NoteError("no such item", 404)
+        if target:
+            self.day_links.set(self.user, item_id, day, target, time.time())
+        else:
+            self.day_links.clear(self.user, item_id)
 
     # ------------------------------------------------------------ the timeline
 
     def _items(self, start: float, end: float) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT item_id, connector, kind, title, body, format, url, container, people, occurred, metadata "
-                "FROM items WHERE occurred >= ? AND occurred < ? ORDER BY occurred", (start, end)).fetchall()
-        return [dict(r) for r in rows]
+        return self.items.between(self.user, start, end)
 
     def _chat_days(self, day: str) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT item_id, title, body, url, people FROM items WHERE kind = 'chat' AND title LIKE ?",
-                                        (f"% ({day})",)).fetchall()
-        return [dict(r) for r in rows]
+        return self.items.chat_days(self.user, day)
 
-    def build(self, day: str) -> dict:
+    def gather(self, day: str) -> SimpleNamespace:
+        """The day's items sorted out: calendar events with their recordings matched, recordings without an event,
+        your own timed notes, and the other entries (emails, PRs ...); with the daily note and the links made by hand.
+        The Day page and the time metrics both start from this."""
         d = date.fromisoformat(day)
         start = datetime(d.year, d.month, d.day, tzinfo=self.tz)
         t0, t1 = start.timestamp(), (start + timedelta(days=1)).timestamp()
@@ -120,9 +129,11 @@ class Day:
                 m = WHEN.search(it["body"] or "")
                 e = _iso(meta.get("end"), self.tz) or (_iso(m.group(2), self.tz) if m else None) or s + timedelta(minutes=30)
                 events.append({"type": "event", "key": it["item_id"], "item_id": it["item_id"], "title": it["title"],
+                               "received": it.get("received") or 0,
                                "start": s.isoformat(), "end": e.isoformat(), "time": s.strftime("%H:%M"),
                                "all_day": bool(meta.get("all_day")), "location": meta.get("location") or "",
                                "join_url": meta.get("join_url") or "", "url": it["url"],
+                               "response": meta.get("my_response") or "",
                                "people": json.loads(it["people"] or "[]"), "recordings": []})
             elif it["kind"] in ("meeting", "transcript") and at.timestamp() >= t0:
                 recorded.append({"item_id": it["item_id"], "kind": it["kind"], "title": it["title"], "at": at,
@@ -153,6 +164,7 @@ class Day:
         sections = self._sections(daily["body"]) if daily else {}
         keymap = (daily or {}).get("sections") or {}
         tied = set(keymap.values())
+        events = _one_per_meeting(events, set(keymap) | set(links.values()))
         own = [{"type": "section", "key": f"section:{h}", "heading": h, "notes": text, "recordings": [], "linked": [],
                 "time": (re.match(r"(\d\d:\d\d)", h) or [None, ""])[1], "title": re.sub(r"^\d\d:\d\d\s*·\s*", "", h)}
                for h, text in sections.items() if h not in tied and h != DAY_NOTES]
@@ -186,25 +198,31 @@ class Day:
                                "start": g["at"].isoformat(), "end": g["at"].isoformat(), "time": rec["time"],
                                "item_id": rec["summary_id"] or rec["transcript_id"], "recordings": [rec], "people": [],
                                "location": "", "join_url": "", "url": rec["url"], "all_day": False})
+        return SimpleNamespace(d=d, t0=t0, t1=t1, owners=owners, entries=entries, events=events, own=own,
+                               links=links, daily=daily, sections=sections, keymap=keymap, holders=holders)
 
-        # chats: one entry per chat, at its first message of the day
+    def build(self, day: str) -> dict:
+        g = self.gather(day)
+        d, t0, t1, owners, entries, events, own = g.d, g.t0, g.t1, g.owners, g.entries, g.events, g.own
+        links, daily, sections, keymap, holders = g.links, g.daily, g.sections, g.keymap, g.holders
+
+        # chats: one entry per conversation, at its first message. A chat that goes quiet for chat_gap_minutes starts
+        # a new conversation, so a chat busy in the morning and again tonight shows at both times.
+        gap = int(self.db.settings(self.user).get("chat_gap_minutes") or 30)
         for c in self._chat_days(day):
             lines = CHAT_LINE.findall(c["body"] or "")
-            if not lines:
-                continue
-            mine = sum(1 for _, who in lines if who.strip().lower() in owners)
-            entries.append({"type": "chat", "time": lines[0][0], "until": lines[-1][0],
-                            "title": re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", c["title"]), "item_id": c["item_id"],
-                            "detail": f"{len(lines)} message{'s' if len(lines) != 1 else ''}" + (f", {mine} yours" if mine else ""),
-                            "url": c["url"]})
+            title = re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", c["title"])
+            for part in conversations(lines, gap):
+                mine = sum(1 for _, who in part if who.strip().lower() in owners)
+                entries.append({"type": "chat", "time": part[0][0], "until": part[-1][0], "title": title,
+                                "item_id": c["item_id"],
+                                "detail": f"{len(part)} message{'s' if len(part) != 1 else ''}" + (f", {mine} yours" if mine else ""),
+                                "url": c["url"]})
 
         # Focus: items done and action notes written that day
         if self.priorities:
-            with self.db.lock:
-                done = self.db.conn.execute("SELECT key, title, done_at FROM priority_state WHERE done = 1 AND done_at >= ? "
-                                            "AND done_at < ?", (t0, t1)).fetchall()
-                acts = self.db.conn.execute("SELECT id, key, title, text, created FROM priority_notes WHERE created >= ? "
-                                            "AND created < ?", (t0, t1)).fetchall()
+            done = self.focus.done_between(self.user, t0, t1)
+            acts = self.focus.notes_between(self.user, t0, t1)
             entries += [{"type": "done", "time": datetime.fromtimestamp(r["done_at"], self.tz).strftime("%H:%M"),
                          "title": r["title"] or r["key"], "key": r["key"]} for r in done]
             entries += [{"type": "action", "time": datetime.fromtimestamp(r["created"], self.tz).strftime("%H:%M"),
@@ -235,10 +253,11 @@ class Day:
         if self.search_url:
             try:
                 r = httpx.get(f"{self.search_url}/api/v1/dates/{day}", timeout=20, trust_env=False,
-                              headers={"Authorization": f"Bearer {self.search_token}"} if self.search_token else {})
+                              headers=users.headers(self.user, self.search_token) if self.search_token else {})
                 for n in r.json().get("notes", []):
                     nid = n.get("note_id") or ""
-                    if ":" in nid and not nid.startswith("hub:"):
+                    local = nid.split(".", 1)[1] if users.owner_of(nid) != users.OWNER else nid
+                    if ":" in local and not local.startswith("hub:"):
                         continue  # ingested items, shown above
                     written.append({"type": "note", "title": n.get("title") or "(untitled)", "note_id": nid,
                                     "detail": n.get("notebook") or "",
@@ -267,7 +286,7 @@ class Day:
                             for e in sorted(events + own, key=lambda e: e.get("time") or "")],
                 "counts": {"events": sum(1 for e in events if e["type"] == "event"),
                            "recordings": sum(len(e["recordings"]) for e in events),
-                           "chats": sum(1 for e in entries if e["type"] == "chat"),
+                           "chats": len({e["item_id"] for e in entries if e["type"] == "chat"}),
                            "emails": sum(1 for e in entries if e["type"] == "email")}}
 
     # ------------------------------------------------------------ the daily note

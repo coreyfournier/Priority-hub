@@ -1,0 +1,16 @@
+# Dependabot: pull requests when something this repository pins has a new version. It reads the versions written
+# in these files and checks the public registries; nothing here changes the projects themselves.
+version: 2
+updates:
+  # third-party images in docker-compose.yml (the sign-in gate, oauth2-proxy). Our own images are built on the NAS.
+  - package-ecosystem: docker-compose
+    directory: "/"
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "127.0.0.1:5050/*"
+  # the actions the workflows use
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

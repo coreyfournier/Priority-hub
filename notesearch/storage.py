@@ -8,10 +8,11 @@ slows the services. Old snapshots are counted in their folder's size but not ope
 from __future__ import annotations
 
 import os
-import sqlite3
 import threading
 import time
 from pathlib import Path
+
+from .persistence.sqlite import DatabaseFileError, table_stats
 
 CACHE_SECONDS = 600
 _lock = threading.Lock()
@@ -60,36 +61,9 @@ def db_stats(path: Path) -> dict:
     out = {"file": _size(path), "wal": _size(Path(f"{path}-wal")) + _size(Path(f"{path}-shm")), "tables": [],
            "measured": time.time()}
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
-    except sqlite3.Error as e:
+        out["tables"] = table_stats(path)
+    except DatabaseFileError as e:
         out["error"] = str(e)
-        return out
-    try:
-        conn.execute("PRAGMA query_only = 1")
-        tables = conn.execute("SELECT name, type, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE "
-                              "'sqlite_%' ORDER BY name").fetchall()
-        sizes = {}
-        try:  # space per table, including its indexes
-            index_of = dict(conn.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'").fetchall())
-            for name, pgsize in conn.execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"):
-                owner = index_of.get(name, name)
-                sizes[owner] = sizes.get(owner, 0) + int(pgsize or 0)
-        except sqlite3.Error:
-            pass  # dbstat isn't compiled in: rows only
-        for name, _type, sql in tables:
-            virtual = (sql or "").upper().startswith("CREATE VIRTUAL")
-            rows = None
-            if not virtual:  # a full-text index is counted through its own storage tables
-                try:
-                    rows = conn.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]
-                except sqlite3.Error:
-                    rows = None
-            out["tables"].append({"name": name, "rows": rows, "bytes": sizes.get(name), "virtual": virtual})
-        out["tables"].sort(key=lambda t: (-(t["bytes"] or 0), t["name"]))
-    except sqlite3.Error as e:
-        out["error"] = str(e)
-    finally:
-        conn.close()
     _cache[str(path)] = (sig, time.time(), out)
     return out
 

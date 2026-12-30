@@ -156,7 +156,7 @@ def sync_all(ctx, head_commit, archive_url) -> list[str]:
             done.append(sync_repo(ctx, repo, commit, *archive_url(repo, commit)))
             ctx.log(done[-1])
         except CollectError as e:
-            ctx.call("code/problem", {"key": repo["key"], "message": str(e)})
+            ctx.call("code/problem", {"connector": ctx.name, "key": repo["key"], "message": str(e)})
             ctx.log(f"code for {repo['full_name']}: {e}")
     return done
 

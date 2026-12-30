@@ -28,10 +28,32 @@ Needs Python 3.10 or later; nothing else to install. Outlook desktop also needs 
 
    It checks for due connectors every minute, and keeps its progress and sign-in tokens in
    `%USERPROFILE%\.notesearch\state` (only on that PC).
-4. To start it at sign-in: Task Scheduler > Create Task > trigger "At log on", action `pyw.exe` (no window) with the
-   same arguments, "Start in" = the project folder.
+4. To run it without a window, and the push agents (Teams, Zoom, artifacts) without an open Claude Code session, let
+   Task Scheduler do it. From the project folder, in PowerShell:
+
+   ```
+   .\notesearch\collect\install-tasks.ps1 -Hub http://nas.local:8767 -TimeZone America/New_York
+   ```
+
+   This registers, for you only: the collector at log-on (restarted if it stops), and each agent every 1 to 2 hours
+   on the model its instructions say (Sonnet; never the Claude Code default, Opus), skipped while the hub can't be
+   reached. Options: `-Agents teams,zoom` for some agents only, `-Every 20` for another interval, `-Model haiku` for
+   another model (kept when you run the script again without it), `-NoCollector` or `-NoAgents`, `-AllowedTools` to pass Claude Code
+   the tools an agent needs (it can't stop to ask when it runs unattended), and `-Remove` to take everything away.
+   Logs are in `%USERPROFILE%\.notesearch\logs`. Run it again after updating the project, to refresh the prompts.
 
 The PC must reach the NAS on port 8767: at home, or over your VPN.
+
+### Letting Claude install or update it
+
+The MCP server offers the same package to Claude: `list_agents` and `get_agent` give each push agent's
+instructions and prompt (hub address and time zone filled in), and `collector_download` gives a signed link to the
+zip (valid 10 minutes), its sha256, every file's sha256 and the install steps. Ask Claude Code on the work PC to
+"install or update the Priority Hub collector": it downloads the zip itself (the files never pass through the
+conversation), checks the hash, unpacks it over the folder and runs `install-tasks.cmd` (first time) or
+`update-prompts.cmd`. The link is signed with a key derived from the server's `ADMIN_TOKEN`, so the read-only server
+checks it without storing anything; an altered or expired link is refused. The ingest token is never part of the package; you put it in
+`%USERPROFILE%\.notesearch\token` yourself.
 
 ## Connectors
 
@@ -40,10 +62,10 @@ The PC must reach the NAS on port 8767: at home, or over your VPN.
 | `outlook_com` | Mail (chosen folders) and calendar from classic Outlook desktop | Windows, classic Outlook, `py -m pip install pywin32`. No app registration. |
 | `graph` | Outlook mail and calendar, Teams chats, Teams meeting transcripts | An app registration in your company's Microsoft Entra ID (below) |
 | `zoom` | Cloud recording transcripts and AI Companion summaries | A Zoom app (below); cloud recording with audio transcripts turned on |
-| `transcript_folder` | `.vtt`, `.txt`, `.md`, `.docx` transcripts saved in a folder | A folder path on the collector's computer |
+| `transcript_folder` | `.vtt`, `.txt`, `.md`, `.docx` transcripts saved in a folder, and PDF documents (their text, one section per page; scanned PDFs have no text and are skipped) | A folder path on the collector's computer. For PDFs: `*.pdf` in `patterns`, and on a work PC `py -m pip install pypdf` |
 | `confluence` | Pages matching a CQL search (default: pages you contributed to or watch) | Your Atlassian email and an [API token](https://id.atlassian.com/manage-profile/security/api-tokens) |
-| `azure_devops` | Work items assigned to or created by you; pull requests you created or review | A personal access token with Work Items (Read) and Code (Read) |
-| `github` | Pull requests and issues you authored, are assigned, review, commented on or were mentioned in, with their latest comments; optionally limited to some organizations (`orgs`) | A personal access token: fine-grained with read access to Issues, Pull requests and Metadata, or classic with `repo`. If your org uses SAML SSO, authorize the token for it. |
+| `azure_devops` | Work items assigned to or created by you; pull requests you created or review, with their activity (comments, votes, pushes, with times) for the time metrics | A personal access token with Work Items (Read) and Code (Read) |
+| `github` | Pull requests and issues you authored, are assigned, review, commented on or were mentioned in, with their latest comments and, for pull requests, their activity (comments, reviews, commits, with times) for the time metrics; optionally limited to some organizations (`orgs`) | A personal access token: fine-grained with read access to Issues, Pull requests and Metadata, or classic with `repo`. If your org uses SAML SSO, authorize the token for it. |
 
 ### Microsoft Graph app registration
 
@@ -89,6 +111,21 @@ keeps text source files (skipping dependencies, build output, lock files, binari
 that look like secrets such as `.env` or private keys), and uploads them to the hub. Search is exact substring
 matching (any 3+ characters, case-insensitive), which suits identifiers. Tokens need read access to code: GitHub
 "Contents: read" (fine-grained) or `repo`, Azure DevOps "Code (Read)".
+
+## The catalog (upload after a crawl)
+
+The catalog crawler (a separate tool, run on a computer with the repositories checked out) writes enriched project
+documents, a manifest and per-project deltas. Upload them after each successful crawl, in the same scheduled task,
+so a failed crawl uploads nothing:
+
+```
+python scripts\crawl_changed.py --config crawl-config.json && py -m notesearch.collect catalog --hub http://nas.local:8767 --token-file %USERPROFILE%\.notesearch\token --config crawl-config.json --org 1
+```
+
+`--config` is the crawler's own runner config: the uploader reads its `enrichedDir` and `deltaDir` (or give
+`--enriched` and `--deltas`). `--org` names the organization by id (required, and one you're an admin of; there is no default, so a catalog never lands in an organization nobody chose). Only what
+changed is sent: a project whose commit or enriched file changed, and deltas the hub hasn't stored. A folder holding
+a PR crawl (`base.json` or `head.json`) is refused.
 
 ## What gets stored, and where
 

@@ -17,7 +17,18 @@ function labelTableCells(root) {
 }
 new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) labelTableCells(n); })
   .observe(document.documentElement, { childList: true, subtree: true });
+// This page, on changes it makes: its live updates skip those (it has shown them already)
+const CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 const HUB = "/hub";  // the hub's routes, through the server (defined first: used by code that runs at load)
+
+// Modules (notesearch/modules: code search, ...) bring their own scripts, loaded after this one, which add their pages,
+// openers for what Ask cites and quick-search results here
+const moduleViews = {}, sourceOpeners = {}, quickProviders = [];
+const Hub = {
+  view(name, fn) { moduleViews[name] = fn; },             // fn(params): draws the page #/name
+  opener(type, fn) { sourceOpeners[type] = fn; },         // fn(source, label) -> a link for an Ask source of this type
+  quickSearch(fn) { quickProviders.push(fn); },           // async fn(q) -> {label, items: [{target, title, detail}]}
+};
 const listPane = document.getElementById("list-pane");
 const notePane = document.getElementById("note-pane");
 const layout = document.getElementById("layout");
@@ -49,17 +60,28 @@ function h(tag, attrs, ...children) {
   return el;
 }
 
+// Behind the sign-in gate, a 401 means the sign-in ran out: load the page again, which goes through sign-in and comes
+// back. At most once a minute, so a server that refuses for another reason doesn't reload in a loop.
+function signedOut(res) {
+  if (res.status !== 401) return;
+  const last = Number(sessionStorage.getItem("signin-reload") || 0);
+  if (Date.now() - last < 60000) return;
+  sessionStorage.setItem("signin-reload", String(Date.now()));
+  location.reload();
+}
+
 async function api(path, params) {
   const qs = params ? "?" + new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null)) : "";
   const res = await fetch(`${API}${path}${qs}`, { headers: { Accept: "application/json" } });
+  signedOut(res);
   let body;
   try { body = await res.json(); } catch { body = {}; }
-  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  if (!res.ok) throw Object.assign(new Error(body.error || `Request failed (${res.status})`), { status: res.status });
   return body;
 }
 
 // How times and dates are shown (Settings › Display; the same on every device)
-let DISPLAY = { time: "12h", date: "short" };
+let DISPLAY = { time: "12h", date: "short", slash: "on" };
 const TIME_FORMATS = [["12h", "9:10 PM"], ["12h_pad", "09:10 PM"], ["24h", "21:10"]];
 const DATE_FORMATS = [["short", "Sat, Dec 5, 2026"], ["medium", "Dec 5, 2026"], ["us", "12/5/2026"], ["eu", "5 Dec 2026"], ["iso", "2026-12-05"]];
 
@@ -107,7 +129,7 @@ function isoDay(dt) {
 function kindLabel(kind) {
   return { note: "note", one_on_one: "1:1", todo: "to-do", email: "email", chat: "Teams chat", meeting: "meeting",
     transcript: "transcript", page: "Confluence", work_item: "work item", pull_request: "pull request",
-    document: "document" }[kind] || kind;
+    document: "document", ai_document: "Ask document", action_note: "Focus note" }[kind] || kind;
 }
 
 function terms(query) {
@@ -117,6 +139,11 @@ function terms(query) {
 // Make one-line extracts readable: checkboxes as symbols, image markers as a short label, no "(url)" repeats
 function tidy(text) {
   return text
+    .replace(/(^|\s)\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{0,}:?\s*(?=\s|$)/g, "$1")     // a table's |---|---| line
+    .replace(/\s*\|\s*\|\s*/g, " · ").replace(/(^|\n)\s*\|\s*|\s*\|\s*($|\n)/g, "$1$2").replace(/\s\|\s/g, " · ")  // cells
+    .replace(/(^|\n)\s*#{1,6}\s+/g, "$1")                                       // heading marks
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "$1 $2")                    // [label](url)
+    .replace(/\\([\\`*_{}\[\]()#+\-.!|~>])/g, "$1")                              // \-escapes
     .replace(/\[image:[^\]]*(\]|$)/g, "[image]")
     .replace(/\[x\]\s*/g, "☑ ").replace(/\[ \]\s*/g, "☐ ")
     .replace(/(https?:\/\/\S+) \(\1\)/g, "$1");
@@ -150,8 +177,127 @@ function hl(text, words) {
   return text.split(re).map((part, i) => (i % 2 ? h("mark", null, part) : part)).filter(p => p !== "");
 }
 
+// ---------------------------------------------------------------- sensitive content
+// Notes, chats and mail that may be sensitive (HR matters, layoffs, someone's pay or health, legal, credentials) are blurred until
+// you click them, so they don't show on a shared screen. Which ones: GET /sensitive (the enricher's check and your own
+// marks, from the search index). What you show stays shown until the page reloads.
+
+let SENS = {}, SENS_CLEARED = new Set(), SENS_PREFIX = "";
+const SENS_LOCAL = new Map();  // your marks from this page, until the index has them: doc id -> {mark, at}
+const sensShown = new Set();   // doc ids you chose to show
+const SENS_LABEL = { hr: "HR / personnel", layoffs: "Layoffs / reorg", pay: "Pay", health: "Health / personal", legal: "Legal",
+  credentials: "Credentials", unsure: "May be sensitive", unchecked: "Not checked yet", marked: "Marked by you" };
+
+async function loadSensitive() {
+  try {
+    const [r, m] = await Promise.all([api("/sensitive"), me()]);
+    const before = JSON.stringify([SENS, [...SENS_CLEARED]]);
+    const uid = ((m || {}).user || {}).id;
+    SENS_PREFIX = uid && uid !== 1 ? `u${uid}.` : "";
+    SENS = r.docs || {};
+    SENS_CLEARED = new Set(r.cleared || []);
+    for (const [id, l] of SENS_LOCAL) {  // the index catches up within a few minutes
+      const applied = l.mark === "sensitive" ? SENS[id] && SENS[id].by === "you" : l.mark === "clear" ? SENS_CLEARED.has(id) : !SENS_CLEARED.has(id) && !(SENS[id] && SENS[id].by === "you");
+      if (applied || Date.now() - l.at > 600000) SENS_LOCAL.delete(id);
+    }
+    return before !== JSON.stringify([SENS, [...SENS_CLEARED]]);
+  } catch { return false; }
+}
+
+// The sensitivity of a document (null: none), your marks from this page first
+function sensInfo(id) {
+  if (!id) return null;
+  const l = SENS_LOCAL.get(id);
+  if (l) return l.mark === "sensitive" ? { category: "marked", reason: "", by: "you" }
+    : l.mark === "clear" ? null : SENS[id] && SENS[id].by !== "you" ? SENS[id] : null;
+  return SENS[id] || null;
+}
+function sensitiveOf(ids) {
+  for (const id of [ids].flat()) { const info = sensInfo(id); if (info) return { id, info }; }
+  return null;
+}
+const hubNoteDocId = id => `${SENS_PREFIX}hub:${id}`;
+
+// content, blurred with a "show" button when any of ids is sensitive and not shown yet (inline: for a title in a line)
+// quiet: blurred with no button of its own, for the names around an item (sender, people, reasons); the item's
+// one "show" shows them too
+function veil(content, ids, inlineVeil = false, quiet = false) {
+  const hit = sensitiveOf(ids);
+  if (!hit || sensShown.has(hit.id)) {
+    if (!Array.isArray(content)) return content;
+    const frag = document.createDocumentFragment();  // a list stays one thing to put in a page
+    frag.append(...content.flat().filter(c => c !== null && c !== undefined && c !== false).map(c => c instanceof Node ? c : String(c)));
+    return frag;
+  }
+  const tag = inlineVeil ? "span" : "div";
+  const inner = h(tag, { class: "veil-content", inert: true, "aria-hidden": "true" }, content);
+  const label = SENS_LABEL[hit.info.category] || "May be sensitive";
+  if (quiet) return h(tag, { class: "veil quiet" + (inlineVeil ? " inline" : ""), "data-sens": hit.id }, inner);
+  return h(tag, { class: "veil" + (inlineVeil ? " inline" : ""), "data-sens": hit.id }, inner,
+    h("button", { class: "veil-btn", type: "button", title: "Hidden because it may be sensitive. Click to show it.",
+      onclick: e => { e.preventDefault(); e.stopPropagation(); showSensitive(hit.id); } }, "🔒 ", label, inlineVeil ? "" : " · show"));
+}
+function showSensitive(id) {
+  sensShown.add(id);
+  document.querySelectorAll(`.veil[data-sens="${CSS.escape(id)}"]`).forEach(v => v.replaceWith(...v.querySelector(".veil-content").childNodes));
+  document.querySelectorAll(`.sens-bar[data-sens="${CSS.escape(id)}"]`).forEach(b => b.replaceWith(sensBar(id, b.redraw)));  // now with why, and Hide
+}
+
+// Your say on a document: a line in the note view to mark it sensitive or not, or undo that
+function sensBar(id, redraw) {
+  const bar = sensBarOf(id, redraw);
+  bar.dataset.sens = id;
+  bar.redraw = redraw;
+  return bar;
+}
+// Why it was flagged: the model's few words can say a lot ("criticism of staff performance"), so they show only
+// while you hold them open, and close again on their own after 15 s
+function whyBtn(reason) {
+  const out = h("span", { class: "sens-why" });
+  const closed = () => out.replaceChildren(h("button", { class: "linkish small", type: "button", title: "Show why it was flagged",
+    onclick: e => { e.stopPropagation(); open(); } }, "Why?"));
+  let timer = null;
+  const open = () => {
+    out.replaceChildren(h("span", { class: "muted" }, reason), " ",
+      h("button", { class: "linkish small", type: "button", onclick: e => { e.stopPropagation(); clearTimeout(timer); closed(); } }, "Hide why"));
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (document.body.contains(out)) closed(); }, 15000);
+  };
+  closed();
+  return out;
+}
+
+function sensBarOf(id, redraw) {
+  const info = sensInfo(id);
+  const local = SENS_LOCAL.get(id);
+  const cleared = local ? local.mark === "clear" : SENS_CLEARED.has(id);
+  const mark = async m => {
+    try {
+      await send("PUT", `${HUB}/sensitivity`, { doc_id: id, mark: m });
+      SENS_LOCAL.set(id, { mark: m, at: Date.now() });
+      if (m === "sensitive") sensShown.delete(id);
+      redraw();
+    } catch (err) { alert(err.message); }
+  };
+  const btn = (label, m, title) => h("button", { class: "linkish small", type: "button", title, onclick: () => mark(m) }, label);
+  if (info && info.by === "you") return h("div", { class: "sens-bar" }, "🔒 You marked this sensitive · ", btn("Undo", "auto", "Let the automatic check decide again"));
+  if (info) return h("div", { class: "sens-bar" }, `🔒 May be sensitive: ${SENS_LABEL[info.category] || info.category}`,
+    info.reason ? [" · ", whyBtn(info.reason)] : null, " · ",
+    btn("Not sensitive", "clear", "Never blur this one"),
+    sensShown.has(id) ? [" · ", h("button", { class: "linkish small", type: "button", title: "Blur it again",
+      onclick: () => { sensShown.delete(id); redraw(); } }, "Hide")] : null);
+  if (cleared) return h("div", { class: "sens-bar muted" }, "You marked this not sensitive · ", btn("Undo", "auto", "Let the automatic check decide again"));
+  return h("div", { class: "sens-bar muted" }, btn("Mark sensitive", "sensitive", "Blur this note until clicked, everywhere it shows"));
+}
+
 function loading(el, text = "Loading…") { el.replaceChildren(h("div", { class: "loading" }, text)); }
-function failed(el, err) { el.replaceChildren(h("div", { class: "error" }, err.message || String(err))); }
+function failed(el, err) {
+  el.replaceChildren(h("div", { class: "error" }, err.message || String(err),
+    unreachable(err) && route().view !== "notes"
+      ? h("div", { class: "small" }, "Notes still work without the server: ", h("a", { href: "#/notes" }, "open Notes ›")) : null));
+}
+// the server or the network didn't answer (rather than saying no): worth trying again later
+function unreachable(err) { return err instanceof TypeError || [502, 503, 504].includes(err && err.status); }
 
 // ---------------------------------------------------------------- routing
 // #/<view>?<params>; the "note" and "s" params open a note (and section) in the reading pane on any view.
@@ -176,6 +322,21 @@ function withParams(changes) {
     if (v === null || v === undefined || v === "") delete p[k]; else p[k] = v;
   }
   return { view, p };
+}
+
+// A note's own address: what its link opens in a new tab or window (beside the search that found it)
+const noteHref = (noteId, sectionId, q) => `#/search?${new URLSearchParams({ ...(q ? { q } : {}), note: noteId, ...(sectionId ? { s: sectionId } : {}) })}`;
+const newTab = e => e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1;  // leave the click to the browser
+
+// What was searched for and opened last, for the quick search; on this device only
+function recall() {
+  try { const r = JSON.parse(localStorage.getItem("quickRecent") || "{}"); return { q: r.q || [], note: r.note || [] }; } catch { return { q: [], note: [] }; }
+}
+function remember(kind, x) {
+  const r = recall(), key = kind === "q" ? "q" : "id";
+  if (!x[key]) return;
+  r[kind] = [x, ...r[kind].filter(y => y[key] !== x[key])].slice(0, 5);
+  try { localStorage.setItem("quickRecent", JSON.stringify(r)); } catch { /* storage is full or off */ }
 }
 
 function openNote(noteId, sectionId) {
@@ -212,11 +373,58 @@ const drawer = document.getElementById("drawer");
 const scrim = document.getElementById("scrim");
 const menuBtn = document.getElementById("menu-btn");
 
-function setMenu(open) {
+// The menu's items with the group each is under, e.g. { name: "AI models", group: "Settings", href, el }
+const menuItems = () => {
+  let group = "";
+  return [...drawer.children].flatMap(el => el.classList.contains("drawer-group") ? (group = el.textContent.trim(), [])
+    : el.matches("a[data-view]") ? [{ el, href: el.getAttribute("href"), name: el.firstChild.textContent.trim(), group }] : []);
+};
+// Items whose name or group has a word starting with each typed word ("ai" finds AI models, "set" every Settings
+// item), best first: the name starts with what was typed, then a word of the name does, then only the group matched.
+function menuMatch(q) {
+  const typed = q.toLowerCase().split(/\s+/).filter(Boolean), all = menuItems();
+  if (!typed.length) return all;
+  const starts = (text, w) => text.toLowerCase().split(/[\s-]+/).some(t => t.startsWith(w));
+  const rank = x => !typed.every(w => starts(`${x.name} ${x.group}`, w)) ? -1
+    : x.name.toLowerCase().startsWith(typed.join(" ")) ? 0 : starts(x.name, typed[0]) ? 1 : 2;
+  return all.map(x => [rank(x), x]).filter(([r]) => r >= 0).sort((a, b) => a[0] - b[0]).map(([, x]) => x);
+}
+
+const menuFilter = document.getElementById("menu-filter"), menuNone = document.getElementById("menu-none");
+// hide what doesn't match, and the group names left with nothing under them; Enter opens the outlined one
+function filterMenu() {
+  const q = menuFilter.value.trim(), hits = menuMatch(q), shown = new Set(hits.map(x => x.el));
+  let head = null, any = false;
+  for (const el of drawer.children) {
+    if (el.classList.contains("drawer-group")) { if (head) head.hidden = !any; head = el; any = false; }
+    else if (el.matches("a[data-view]")) { el.hidden = !shown.has(el); any ||= !el.hidden; el.classList.toggle("picked", !!q && el === hits[0]?.el); }
+  }
+  if (head) head.hidden = !any;
+  menuNone.hidden = hits.length > 0;
+}
+const menuLinks = () => [...drawer.querySelectorAll("a[data-view]:not([hidden])")];
+menuFilter.addEventListener("input", filterMenu);
+menuFilter.addEventListener("keydown", e => {
+  if (e.key === "Enter") { e.preventDefault(); (drawer.querySelector("a.picked") || (menuLinks().length === 1 ? menuLinks()[0] : null))?.click(); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); menuLinks()[0]?.focus(); }
+  else if (e.key === "Escape" && menuFilter.value) { e.stopPropagation(); menuFilter.value = ""; filterMenu(); }
+});
+drawer.addEventListener("keydown", e => {
+  if (e.target === menuFilter) return;
+  const links = menuLinks(), i = links.indexOf(e.target);
+  if (i >= 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    (e.key === "ArrowUp" && i === 0 ? menuFilter : links[(i + (e.key === "ArrowDown" ? 1 : -1) + links.length) % links.length]).focus();
+  } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== " ") menuFilter.focus();  // typing on a link goes to the filter
+});
+
+// find: the filter takes the keys (the shortcut); otherwise the open page's item does (a click or tap, so no phone keyboard)
+function setMenu(open, find = false) {
   drawer.hidden = scrim.hidden = !open;
   document.body.classList.toggle("menu-open", open);
   menuBtn.setAttribute("aria-expanded", String(open));
-  if (open) (drawer.querySelector("a.active") || drawer.querySelector("a"))?.focus();
+  if (!open && menuFilter.value) { menuFilter.value = ""; filterMenu(); }
+  if (open) (find ? menuFilter : drawer.querySelector("a.active") || drawer.querySelector("a"))?.focus();
   else if (drawer.contains(document.activeElement)) menuBtn.focus();
 }
 menuBtn.addEventListener("click", () => setMenu(drawer.hidden));
@@ -224,7 +432,7 @@ document.getElementById("menu-close").addEventListener("click", () => setMenu(fa
 scrim.addEventListener("click", () => setMenu(false));
 drawer.addEventListener("click", e => { if (e.target.closest("a")) setMenu(false); });
 
-function markMenu(view, params) {
+function markMenu(view, params, key) {
   const section = params.get("section") || "sources";
   let current = null;
   drawer.querySelectorAll("a[data-view]").forEach(a => {
@@ -232,27 +440,60 @@ function markMenu(view, params) {
     a.classList.toggle("active", on);
     if (on) current = a;
   });
-  const name = current ? current.childNodes[0].textContent.trim() : "";
-  document.getElementById("page-name").textContent = name;
-  document.title = name ? `${name} · Priority Hub` : "Priority Hub";
+  let name = current ? current.childNodes[0].textContent.trim() : "", href = current ? current.getAttribute("href") : "";
+  if (!name && view === "admin") [name, href] = [(ADMIN_SECTIONS.find(([k]) => k === section) || [, "Settings"])[1], `#/admin?section=${section}`];
+  crumbBase = [view === "admin" ? ["Settings", "#/admin"] : null, name ? [name, href] : null].filter(Boolean);
+  if (key !== crumbKey) { crumbKey = key; crumbOpen = ""; }  // a new page: what the last one had open goes
+  drawCrumbs();
+}
+
+// Where you are, in the top bar: Priority Hub › Settings › AI models, or Priority Hub › Notes › the note's title. The
+// menu gives the page; a page names what it has open (a note, a PR, a document) with crumb(text).
+let crumbKey = null, crumbBase = [], crumbOpen = "";
+function crumb(text) { crumbOpen = text || ""; drawCrumbs(); }
+function drawCrumbs() {
+  const parts = [...crumbBase, crumbOpen ? [crumbOpen, null] : null].filter(Boolean);
+  document.getElementById("crumbs").replaceChildren(...parts.map(([label, href], i) => i === parts.length - 1
+    ? h("span", { class: "crumb here", "aria-current": "page", title: label }, label)
+    : h("a", { class: "crumb", href }, label)));
+  document.title = [...parts.map(p => p[0]).reverse(), "Priority Hub"].join(" · ");
 }
 
 let lastListKey = null;
+// A quiet refresh (after an action on the page): the page stays as it is while the new one is built off-screen, then
+// the new one replaces it at the same scroll position: no "Loading…" and no jump to the top.
+let quietNext = false, pendingMount = null, renderSeq = 0;
+function mount(el) {
+  if (quietNext) { quietNext = false; pendingMount = el; return; }
+  pendingMount = null;
+  listPane.replaceChildren(el);
+}
+function refresh() { quietNext = true; lastListKey = null; render(); }
 let lastNoteKey = null;
 
 function render() {
   const { view, params } = route();
   // moved to another page while an item was open: close it, and forget its history step
   if (peekOpen && !(history.state && history.state.peek)) { peekOpen = false; if (!params.get("note")) hidePane(); }
-  markMenu(view, params);
   const listParams = new URLSearchParams(params);
   listParams.delete("note"); listParams.delete("s");
   const listKey = `${view}?${listParams}`;
+  markMenu(view, params, listKey);
   if (listKey !== lastListKey) {
     lastListKey = listKey;
     if (view !== "notes") window.onbeforeunload = null;
-    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, code: viewCode, reviews: viewReviews, focus: viewFocus, ask: viewAsk };
-    (views[view] || viewSearch)(listParams);
+    const views = { today: viewToday, search: viewSearch, todos: viewTodos, browse: viewBrowse, people: viewPeople, admin: viewAdmin, notes: viewNotes, reviews: viewReviews, focus: viewFocus, ask: viewAsk, metrics: viewMetrics, time: viewMetrics, documents: viewDocuments, ...moduleViews };
+    const seq = ++renderSeq, quiet = quietNext;
+    if (!quiet) pendingMount = null;
+    const keep = { top: listPane.scrollTop, y: window.scrollY };
+    const done = (views[view] || viewSearch)(listParams);
+    if (quiet) Promise.resolve(done).catch(() => {}).finally(() => {
+      quietNext = false;
+      const el = pendingMount; pendingMount = null;
+      if (!el || seq !== renderSeq) return;  // moved on meanwhile: that page wins
+      listPane.replaceChildren(el);
+      listPane.scrollTop = keep.top; window.scrollTo(0, keep.y);
+    });
   }
   const noteKey = params.get("note") ? `${params.get("note")}|${params.get("s") || ""}|${params.get("q") || ""}` : "";
   if (noteKey !== lastNoteKey) {
@@ -285,12 +526,18 @@ async function lookups() {
   return { people: peopleCache, notebooks: notebookCache };
 }
 
+// Search runs as you type: which box had the cursor, so the re-drawn page puts it back
+let searchCaret = null;
+
 async function viewSearch(params) {
   const q = params.get("q") || "";
+  crumb(q ? `“${q}”` : "");
   const f = {
     person: params.get("person") || "", notebook: params.get("notebook") || "",
     after: params.get("after") || "", before: params.get("before") || "", kind: params.get("kind") || "",
+    thread: params.get("thread") || "",
   };
+  const chat = params.get("chat") || "this chat";  // the thread's name, for the chip
   const { people, notebooks } = await lookups();
 
   const input = h("input", { type: "search", name: "q", value: q, placeholder: "Search your notes…  (words, \"exact phrase\", name)", autocomplete: "off", "aria-label": "Search" });
@@ -310,12 +557,37 @@ async function viewSearch(params) {
       h("label", null, "Before", h("input", { type: "date", name: "before", value: f.before })),
       h("label", null, "Kind", sel("kind", [["", "Any"], ["note", "Note"], ["one_on_one", "1:1"], ["todo", "To-do"], ["email", "Email"], ["meeting", "Meeting"], ["chat", "Teams chat"], ["transcript", "Transcript"], ["page", "Confluence"], ["work_item", "Work item"], ["pull_request", "Pull request"], ["document", "Document"]], f.kind)),
       Object.values(f).some(Boolean) ? h("a", { class: "clear", href: `#/search${q ? "?q=" + encodeURIComponent(q) : ""}` }, "Clear filters") : null,
-    ));
+    ),
+    f.thread ? h("div", { class: "filters" },
+      h("input", { type: "hidden", name: "thread", value: f.thread }), h("input", { type: "hidden", name: "chat", value: chat }),
+      h("span", { class: "chip", title: "Only this conversation, all its days" }, `In chat: ${chat} `,
+        h("button", { type: "button", class: "chip-x", title: "Search everything again", "aria-label": "Remove the chat filter",
+          onclick: () => go("search", Object.fromEntries(Object.entries({ q, ...f, thread: "" }).filter(([, v]) => v))) }, "×"))) : null);
   form.querySelectorAll("select, input[type=date]").forEach(el => el.addEventListener("change", () => form.requestSubmit()));
+  // typing searches after a short pause (in place of the current page in history, so Back isn't one step per word);
+  // Enter or the button still searches at once
+  let typing;
+  form.addEventListener("input", e => {
+    if (e.target.type === "date" || e.target.tagName === "SELECT" || e.isComposing) return;
+    clearTimeout(typing);
+    typing = setTimeout(() => {
+      const data = Object.fromEntries(new FormData(form));
+      const words = (data.q || "").trim();
+      if (words.length === 1) return;  // one letter matches nearly everything
+      if (words === q && (data.person || "") === f.person) return;
+      searchCaret = { name: e.target.name, start: e.target.selectionStart, end: e.target.selectionEnd };
+      go("search", data, true);
+    }, 350);
+  });
   const results = h("div", { class: "results-wrap" });
-  listPane.replaceChildren(h("div", { class: "list-inner" }, form, results));
+  mount(h("div", { class: "list-inner" }, form, results));
+  if (searchCaret) {
+    const box = form.elements[searchCaret.name];
+    if (box) { box.focus(); try { box.setSelectionRange(searchCaret.start, searchCaret.end); } catch { /* not a text box */ } }
+    searchCaret = null;
+  }
   if (!q && !Object.values(f).some(Boolean)) {
-    input.focus();
+    if (document.activeElement !== form.elements.person) input.focus();
     return showRecent(results, "Recently changed notes");
   }
 
@@ -324,16 +596,16 @@ async function viewSearch(params) {
   const more = h("div", { class: "more" });
   loading(results, "Searching…");
   async function page() {
-    const r = await api("/search", { q, ...f, limit: 20, offset });
+    const r = await api("/search", { q, ...f, limit: 20, offset, facets: offset === 0 ? 1 : "" });
     if (offset === 0) {
       results.replaceChildren(
         h("div", { class: "summary-line" }, r.results.length
           ? `${r.total} matching section${r.total === 1 ? "" : "s"}${r.more ? ", best first" : ""}` : ""),
-        list, more);
+        searchFacets(r.facets, q, f), list, more);
       if (!r.results.length) results.replaceChildren(h("div", { class: "empty" }, "No sections matched. Try fewer or different words, or only filters."));
     }
     const words = terms(q);
-    for (const hit of r.results) list.append(resultCard(hit, words));
+    for (const hit of r.results) list.append(resultCard(hit, words, q, !!f.thread));
     more.replaceChildren(r.more ? h("button", { class: "btn", onclick: async e => {
       e.target.disabled = true; offset += 20; await page().catch(err => failed(more, err));
     } }, "Load more") : "");
@@ -342,25 +614,61 @@ async function viewSearch(params) {
   await page().catch(err => failed(results, err));
 }
 
-function resultCard(hit, words) {
+// A chat is stored one document per day, titled "<chat> (YYYY-MM-DD)": its name without the day
+const chatName = title => (title || "").replace(/\s*\(\d{4}-\d\d-\d\d\)$/, "");
+
+// Search one conversation (a chat's thread): all its days, and nothing else
+function searchChatButton(thread, title, q) {
+  return h("button", { class: "chip", type: "button", title: "Search only this conversation, across all its days",
+    onclick: e => { e.stopPropagation(); go("search", Object.fromEntries(Object.entries({ q: q || "", thread, chat: chatName(title) }).filter(([, v]) => v))); } },
+    "Search this chat");
+}
+
+// Facet counts under the summary: each value narrows the search to it; the chosen one, clicked again, clears it
+function searchFacets(facets, q, f) {
+  if (!facets) return null;
+  const go2 = changes => go("search", Object.fromEntries(Object.entries({ q, ...f, ...changes }).filter(([, v]) => v)));
+  const monthRange = m => {
+    const [y, mo] = m.split("-").map(Number);
+    const next = mo === 12 ? `${y + 1}-01` : `${y}-${String(mo + 1).padStart(2, "0")}`;
+    return { after: `${m}-01`, before: `${next}-01` };
+  };
+  const groups = [
+    ["Kind", facets.kind, v => kindLabel(v), v => f.kind === v, v => ({ kind: f.kind === v ? "" : v })],
+    ["Person", facets.person, v => v, v => f.person === v, v => ({ person: f.person === v ? "" : v })],
+    ["Notebook", facets.notebook, v => v, v => f.notebook === v, v => ({ notebook: f.notebook === v ? "" : v })],
+    ["Month", facets.month, v => new Date(`${v}-15`).toLocaleDateString(undefined, { month: "short", year: "numeric" }),
+     v => f.after === `${v}-01` && f.before === monthRange(v).before,
+     v => (f.after === `${v}-01` ? { after: "", before: "" } : monthRange(v))],
+  ].filter(([, vals]) => vals && vals.length);
+  if (!groups.length) return null;
+  return h("div", { class: "facets" }, groups.map(([label, vals, show, on, pick]) => h("div", { class: "facet-group" },
+    h("span", { class: "facet-label" }, label),
+    vals.slice(0, 8).map(([v, n]) => h("button", { type: "button", class: "chip" + (on(v) ? " active" : ""),
+      title: on(v) ? "Show all again" : `Only ${show(v)}`, onclick: () => go2(pick(v)) }, `${show(v)} `, h("span", { class: "count" }, n))))));
+}
+
+function resultCard(hit, words, q, inThread) {
   const badges = [];
   if (hit.match === "related meaning") badges.push(h("span", { class: "badge meaning", title: "Matched by meaning, not exact words" }, "related"));
   if (hit.match === "close spelling") badges.push(h("span", { class: "badge", title: "Matched a close spelling" }, "close spelling"));
   return h("li", { class: "card", "data-sid": hit.section_id, tabindex: 0,
-      onclick: () => openNote(hit.note_id, hit.section_id),
-      onkeydown: e => { if (e.key === "Enter") openNote(hit.note_id, hit.section_id); } },
-    h("div", { class: "card-title" }, hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""),
+      onclick: e => { if (!newTab(e)) openNote(hit.note_id, hit.section_id); },
+      onkeydown: e => { if (e.key === "Enter" && e.target === e.currentTarget) openNote(hit.note_id, hit.section_id); } },
+    h("div", { class: "card-title" }, veil([h("a", { class: "card-link", href: noteHref(hit.note_id, hit.section_id, q), onclick: e => { if (!newTab(e)) e.preventDefault(); } },
+      hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : "")], hit.note_id, true)),
     h("div", { class: "meta" },
       h("span", null, fmtDate(hit.date)), h("span", null, hit.notebook || "No notebook"),
       hit.kind !== "note" ? h("span", { class: "badge" }, kindLabel(hit.kind)) : null, ...badges,
-      hit.more_parts ? h("span", null, `+${hit.more_parts} more part${hit.more_parts > 1 ? "s" : ""}`) : null),
-    hit.snippet ? h("div", { class: "snippet" },
+      hit.more_parts ? h("span", null, `+${hit.more_parts} more part${hit.more_parts > 1 ? "s" : ""}`) : null,
+      hit.thread && !inThread ? searchChatButton(hit.thread, hit.title, q) : null),
+    veil([hit.snippet ? h("div", { class: "snippet" },
       hit.snippet_source === "enrichment" ? h("span", { class: "badge", title: "The words matched text read from an image or a linked page" }, "in image / link") : null,
       hit.snippet_source === "enrichment" ? " " : null,
       marked(hit.snippet)) : null,
     hit.people.length ? h("div", { class: "meta" }, hit.people.map(p => personChip(p))) : null,
-    hit.summary ? h("div", { class: "ai-summary", title: "Generated locally; may contain errors" },
-      hit.summary.length > 240 ? hit.summary.slice(0, 240) + "…" : hit.summary) : null,
+    hit.summary ? h("div", { class: "ai-summary", title: madeBy(hit.summary_model) },
+      hit.summary.length > 240 ? hit.summary.slice(0, 240) + "…" : hit.summary) : null], hit.note_id),
   );
 }
 
@@ -375,11 +683,11 @@ async function showRecent(el, title) {
     const r = await api("/notes/recent", { limit: 20 });
     el.replaceChildren(h("div", { class: "panel-title" }, title),
       h("ul", { class: "results" }, r.notes.map(n => h("li", { class: "card", tabindex: 0, onclick: () => openNote(n.note_id) },
-        h("div", { class: "card-title" }, n.title || "(untitled)"),
+        h("div", { class: "card-title" }, veil(n.title || "(untitled)", n.note_id, true)),
         h("div", { class: "meta" }, h("span", null, fmtDate(n.date)), h("span", null, n.notebook || "No notebook"),
           n.kind !== "note" ? h("span", { class: "badge" }, kindLabel(n.kind)) : null,
           h("span", null, `changed ${n.modified}`)),
-        n.preview ? h("div", { class: "snippet" }, tidy(n.preview)) : null))));
+        n.preview ? veil(h("div", { class: "snippet" }, tidy(n.preview)), n.note_id) : null))));
   } catch (err) { failed(el, err); }
 }
 
@@ -397,19 +705,24 @@ async function showNote(noteId, sectionId, query) {
   let n;
   try { n = await api(`/notes/${encodeURIComponent(noteId)}`); }
   catch (err) { return notePane.replaceChildren(closeBar(), h("div", { class: "error" }, err.message)); }
+  remember("note", { id: noteId, s: sectionId || "", title: n.title || "" });
   const words = terms(query);
   const head = h("header", { class: "note-head" },
-    h("h1", null, n.title || "(untitled)"),
+    h("h1", null, veil(n.title || "(untitled)", noteId, true)),
     h("div", { class: "note-meta" },
       h("span", null, fmtDate(n.date)), h("span", null, n.notebook || "No notebook"),
       n.kind !== "note" ? h("span", { class: "badge" }, kindLabel(n.kind)) : null,
       h("span", { title: `Created ${n.created}` }, `Changed ${n.modified}`),
+      n.thread ? searchChatButton(n.thread, n.title, query) : null,
       n.url ? h("a", { href: n.url, target: "_blank", rel: "noopener noreferrer" }, "Open original ↗") : null,
+      n.kind === "ai_document" && /doc:([0-9a-f]{12})$/.test(noteId) ? h("a", { href: `#/documents?id=${noteId.match(/doc:([0-9a-f]{12})$/)[1]}` }, "Open the document ›") : null,
+      n.kind === "action_note" ? h("a", { href: `#/focus?show=notes&q=${encodeURIComponent(n.title || "")}` }, "Open in Focus notes ›") : null,
       n.tags.length ? h("span", null, `Tags: ${n.tags.join(", ")}`) : null),
     n.todo ? h("div", { class: "note-meta" }, h("span", { class: "badge " + (n.todo.done ? "" : "warn") }, n.todo.done ? "done" : "open"),
       n.todo.due ? h("span", null, `Due ${fmtDate(n.todo.due)}`) : null,
       n.todo.linked_note ? h("a", { href: "#", onclick: e => { e.preventDefault(); openNote(n.todo.linked_note.note_id); } }, `For: ${n.todo.linked_note.title}`) : null) : null,
-    n.people.length ? h("div", { class: "note-people" }, n.people.map(p => personChip(p))) : null,
+    n.people.length ? veil(h("div", { class: "note-people" }, n.people.map(p => personChip(p))), noteId, false, true) : null,
+    sensBar(noteId, () => showNote(noteId, sectionId, query)),
   );
   if (n.encrypted) {
     return notePane.replaceChildren(closeBar(n), head, h("div", { class: "empty" }, "This note is encrypted; its content can't be shown."));
@@ -420,7 +733,7 @@ async function showNote(noteId, sectionId, query) {
   const names = n.kind === "chat" ? await myNames() : null;  // chats: highlight tags and convert message times
   for (const s of n.sections) {
     const lines = s.text.split("\n");
-    if (s.heading && lines[0].trim() === s.heading.trim()) lines.shift();
+    if (s.heading && lines[0].replace(/^\s*#{1,6}\s+/, "").trim() === s.heading.trim()) lines.shift();
     body.append(h("section", { class: "section", "data-sid": s.section_id },
       s.heading ? h("h2", null, hl(s.heading, words)) : null,
       s.people.length && s.heading ? h("div", { class: "section-people" }, s.people.join(" · ")) : null,
@@ -444,7 +757,7 @@ async function showNote(noteId, sectionId, query) {
       h("ul", null, n.links.map(l => h("li", null, l.label && l.label !== l.url ? `${l.label}: ` : "",
         h("a", { href: l.url, target: "_blank", rel: "noopener noreferrer" }, l.url))))));
   }
-  notePane.replaceChildren(closeBar(n), head, n.kind === "transcript" ? transcriptNotes(n) : null, body, ...extras);
+  notePane.replaceChildren(closeBar(n), head, veil([n.kind === "transcript" ? transcriptNotes(n) : null, body, ...extras], noteId));
   notePane.scrollTop = 0;
   scrollToSection(sectionId);
 }
@@ -466,6 +779,25 @@ function me() {
   return mePromise;
 }
 async function myNames() { return (await me()).names || []; }
+async function amAdmin() { return !!((await me()).user || {}).admin; }
+
+// Settings shared by everyone who uses Priority Hub (which models and endpoints run, how the hub is reached): only an
+// admin changes them. Everything else in Settings is each person's own. Keep in step with SYSTEM_SETTINGS in hub/store.py.
+const SHARED_SETTINGS = new Set(["review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps",
+                                 "watch_minutes", "agent_hub_url", "coding_endpoint", "coding_model"]);
+const SHARED_HINT = "Shared by everyone who uses Priority Hub; only an admin can change it.";
+function sharedTag() { return h("span", { class: "shared-tag", title: SHARED_HINT }, "Shared"); }
+// a label for a shared setting: its text, the tag, and its input (read-only for someone who isn't an admin)
+function sharedLabel(text, input) {
+  amAdmin().then(ok => { if (!ok) { input.disabled = true; input.title = SHARED_HINT; } });
+  return h("label", null, h("span", null, text, " ", sharedTag()), input);
+}
+// save settings: shared ones are left out for someone who isn't an admin (they can't change them)
+async function saveSettings(changes) {
+  const admin = await amAdmin();
+  const body = Object.fromEntries(Object.entries(changes).filter(([k]) => admin || !SHARED_SETTINGS.has(k)));
+  if (Object.keys(body).length) await send("PATCH", `${HUB}/admin/settings`, body);
+}
 
 // a chat line "HH:MM Sender: text" where someone else names you
 function taggedLine(line, names) {
@@ -476,27 +808,62 @@ function taggedLine(line, names) {
   return !rx.test(m[1]) && rx.test(m[2]);
 }
 
+// A note's text as it reads: Markdown is drawn (headings, tables, lists, quotes, code, bold, links) with the search
+// words highlighted; checkboxes, images and chat lines that name you as before
 function renderLines(lines, noteId, words, names) {
   const out = [];
-  let list = null;
-  const flush = () => { if (list) { out.push(list); list = null; } };
+  let list = null, table = null, code = null;
+  const flush = () => {
+    if (list) { out.push(list); list = null; }
+    if (table) { out.push(drawLineTable(table, noteId, words)); table = null; }
+  };
   for (const raw of lines) {
-    let line = raw.trimEnd();
+    let line = raw.trimEnd(), m;
+    if (code) {  // inside a ``` block: as written, until it closes
+      if (/^\s*```/.test(line)) { out.push(h("pre", { class: "md-code" }, h("code", null, code.join("\n")))); code = null; }
+      else code.push(raw);
+      continue;
+    }
+    if (/^\s*```/.test(line)) { flush(); code = []; continue; }
     if (!line.trim()) { flush(); continue; }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      if (list) { out.push(list); list = null; }
+      (table ||= []).push(line);
+      continue;
+    }
+    if (table) { out.push(drawLineTable(table, noteId, words)); table = null; }
     let content = lineContent(line, noteId, words);
     if (content.check) { flush(); out.push(content.node); continue; }
-    if (/^\s*- /.test(line)) {
-      list ||= h("ul");
-      list.append(h("li", null, lineContent(line.replace(/^\s*- /, ""), noteId, words).node));
+    if ((m = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
+      const tag = m[1] ? "ol" : "ul";
+      if (list && list.tagName.toLowerCase() !== tag) { out.push(list); list = null; }
+      list ||= h(tag, m[1] && m[1] !== "1" ? { start: m[1] } : null);
+      list.append(h("li", null, lineContent(m[2], noteId, words).node));
       continue;
     }
     flush();
+    if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*$/))) { out.push(h(m[1].length <= 2 ? "h3" : "h4", { class: "md-h" }, lineContent(m[2], noteId, words).node)); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push(h("hr")); continue; }
+    if ((m = line.match(/^\s*>\s?(.*)$/))) { out.push(h("blockquote", null, lineContent(m[1], noteId, words).node)); continue; }
     const tagged = taggedLine(line, names);
     if (names && /^\d\d:\d\d [^:]{1,80}: /.test(line)) content = lineContent(line.replace(/^\d\d:\d\d/, t => clock(t)), noteId, words);  // a chat line's time
     out.push(h("p", { class: tagged ? "tagged-line" : null }, tagged ? h("span", { class: "badge tag-you" }, "@ you") : null, tagged ? " " : null, content.node));
   }
+  if (code) out.push(h("pre", { class: "md-code" }, h("code", null, code.join("\n"))));
   flush();
   return out;
+}
+
+// Markdown table rows -> a table: a |---| line after the first row makes it the header
+function drawLineTable(rows, noteId, words) {
+  const cells = l => l.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(c => c.trim());
+  const sep = r => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(r);
+  const head = rows.length > 1 && sep(rows[1]) ? cells(rows[0]) : null;
+  const body = rows.filter((r, i) => !sep(r) && !(head && i === 0)).map(cells);
+  const cell = (tag, c) => h(tag, null, lineContent(c, noteId, words).node);
+  return h("table", { class: "md-table" },
+    head ? h("thead", null, h("tr", null, head.map(c => cell("th", c)))) : null,
+    h("tbody", null, body.map(r => h("tr", null, r.map(c => cell("td", c))))));
 }
 
 function lineContent(line, noteId, words) {
@@ -512,19 +879,44 @@ function lineContent(line, noteId, words) {
   return { check: false, node: h("span", null, withImages(line, noteId, words)) };
 }
 
+// Inline Markdown in a note's text: **bold**, *italic*, `code`, [links](https://…) and \-escaped characters; the rest
+// as plain text with bare links and highlighted search words
+function mdSpan(text, words) {
+  const out = [];
+  const re = /(\*\*([^*]+?)\*\*)|(`([^`]+)`)|(\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))|((?<![\w*])\*([^*\s][^*]*?)\*(?![\w*]))/g;
+  const plain = t => inline(t.replace(/\\([\\`*_{}\[\]()#+\-.!|~>])/g, "$1"), words);
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(...plain(text.slice(last, m.index)));
+    if (m[1]) out.push(h("strong", null, mdSpan(m[2], words)));
+    else if (m[3]) out.push(h("code", null, m[4]));
+    else if (m[5]) out.push(h("a", { href: m[7], target: "_blank", rel: "noopener noreferrer", onclick: e => e.stopPropagation() }, plain(m[6])));
+    else out.push(h("em", null, mdSpan(m[9], words)));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(...plain(text.slice(last)));
+  return out;
+}
+
 function withImages(text, noteId, words) {
   const nodes = [];
   let last = 0;
   for (const m of text.matchAll(IMAGE_RE)) {
-    nodes.push(...inline(text.slice(last, m.index), words));
+    nodes.push(...mdSpan(text.slice(last, m.index), words));
     const full = imgUrl(noteId, m[2], true);
     nodes.push(h("img", { class: "note-img", src: imgUrl(noteId, m[2], false), alt: m[1], loading: "lazy",
       onclick: () => lightbox(full) }));
     last = m.index + m[0].length;
   }
-  nodes.push(...inline(text.slice(last), words));
+  nodes.push(...mdSpan(text.slice(last), words));
   return nodes;
 }
+
+// who made an enrichment result: the AI model and where it ran, when the enricher recorded it
+const madeBy = (m, enricher) => m ? `Made by ${m.name} (${m.local ? "local" : "cloud"}); may contain errors.`
+  : enricher === "ocr" ? "Read from the image by OCR; may contain errors."
+  : enricher === "links" ? "Taken from the linked page; may contain errors."
+  : "Made by AI; may contain errors.";
 
 function enrichment(rows) {
   const shown = rows.filter(r => r.enricher !== "entities");
@@ -536,7 +928,7 @@ function enrichment(rows) {
     return h("details", { class: "enrich" + (r.enricher === "next_steps" ? " steps" : ""), open: r.enricher === "next_steps" },
       h("summary", null, names[r.enricher] === "Summary" ? "AI summary" : r.enricher === "next_steps" ? "Next steps (extracted)" : label),
       h("div", { class: "enrich-text" }, r.text),
-      h("div", { class: "generated" }, "Generated locally; may contain errors."));
+      h("div", { class: "generated" }, madeBy(r.model, r.enricher)));
   });
 }
 
@@ -638,7 +1030,7 @@ async function viewTodos(params) {
     h("label", { class: "toggle" }, h("input", { type: "checkbox", checked: carried, onchange: e => set({ carried: e.target.checked ? "1" : "" }) }),
       "Include items ticked in a later note"));
   const out = h("div");
-  listPane.replaceChildren(h("div", { class: "list-inner" }, controls,
+  mount(h("div", { class: "list-inner" }, controls,
     askPanel({ title: "Ask about your to-dos", extra: { scope: "todos" }, history: { scope: "todos" },
       note: "knows your open to-dos and meeting next steps, and can read the notes behind them",
       placeholder: "e.g. \"Which of these are overdue or blocking someone?\"",
@@ -660,8 +1052,8 @@ async function viewTodos(params) {
       group.append(h("div", { class: "todo", "data-sid": item.section_id, tabindex: 0,
           onclick: e => { if (e.target.tagName !== "A") openNote(item.note_id, item.section_id); } },
         h("span", { class: "box" }),
-        h("div", null, h("div", null, inline(item.text)),
-          h("div", { class: "where" }, item.title, item.heading ? ` › ${item.heading}` : "",
+        h("div", null, veil(h("div", null, inline(item.text)), item.note_id),
+          h("div", { class: "where" }, veil([item.title, item.heading ? ` › ${item.heading}` : ""], item.note_id, true),
             item.earlier_copies ? h("span", { class: "badge", style: "margin-left:8px" }, `also in ${item.earlier_copies} earlier note${item.earlier_copies > 1 ? "s" : ""}`) : null,
             item.ticked_later ? h("span", { class: "badge", style: "margin-left:8px" }, "ticked later") : null))));
     }
@@ -686,24 +1078,24 @@ async function viewTodos(params) {
 
 function stepRow(st, showMeeting) {
   const done = async () => {
-    try { await send("POST", `${HUB}/priorities/state`, { key: st.key, changes: { done: !st.done }, title: st.text }); lastListKey = null; render(); }
+    try { await send("POST", `${HUB}/priorities/state`, { key: st.key, changes: { done: !st.done }, title: st.text }); refresh(); }
     catch (err) { alert(err.message); }
   };
   return h("div", { class: "todo" + (st.mine ? "" : " not-mine") + (st.done ? " is-done" : ""), "data-sid": st.section_id || "", tabindex: 0,
       onclick: e => { if (!["A", "BUTTON"].includes(e.target.tagName)) openNote(st.note_id, st.section_id); } },
     h("button", { class: "box clickable", title: st.done ? "Mark as not done" : "Mark as done", onclick: e => { e.stopPropagation(); done(); } }, st.done ? "✓" : ""),
-    h("div", null, h("div", null, st.text),
+    h("div", null, veil(h("div", null, st.text), st.note_id),
       h("div", { class: "where" }, h("span", { class: "badge" + (st.mine ? " meaning" : "") }, st.owner || "unassigned"),
         showMeeting ? ` ${st.meeting} · ${fmtDate(st.date, false)}` : "",
         st.due ? h("span", { class: "badge sev-major", style: "margin-left:6px" }, `due ${fmtDate(st.due, false)}`) : null),
-      st.quote ? h("div", { class: "muted small quote" }, `"${st.quote}"`) : null));
+      st.quote ? veil(h("div", { class: "muted small quote" }, `"${st.quote}"`), st.note_id) : null));
 }
 
 async function viewMeetingSteps(params) {
   const days = params.get("days") || "30";
   const mineOnly = params.get("mine") === "1";
   const root = h("div", { class: "list-inner" });
-  listPane.replaceChildren(root);
+  mount(root);
   loading(root);
   let r;
   try { r = await api(`${HUB}/next-steps`, { days, ...(mineOnly ? { mine: "1" } : {}) }); } catch (err) { return failed(root, err); }
@@ -737,7 +1129,7 @@ async function viewBrowse(params) {
     h("button", { class: "btn small", onclick: () => shift(1), title: "Next day" }, "›"),
     h("button", { class: "btn small", onclick: () => go("browse", {}) }, "Today"));
   const day = h("div"), recentEl = h("div");
-  listPane.replaceChildren(h("div", { class: "list-inner" }, nav, h("div", { class: "panel-title" }, fmtDate(dayIso)), day, recentEl));
+  mount(h("div", { class: "list-inner" }, nav, h("div", { class: "panel-title" }, fmtDate(dayIso)), day, recentEl));
   loading(day);
   try {
     const r = await api(`/dates/${dayIso}`);
@@ -758,7 +1150,7 @@ async function viewBrowse(params) {
 async function viewPeople() {
   const filter = h("input", { type: "search", placeholder: "Filter names…", "aria-label": "Filter names" });
   const grid = h("div", { class: "people-grid" });
-  listPane.replaceChildren(h("div", { class: "list-inner" }, h("div", { class: "searchbar" }, filter),
+  mount(h("div", { class: "list-inner" }, h("div", { class: "searchbar" }, filter),
     h("div", { class: "summary-line" }, "People mentioned in your notes, by number of sections. Choose one to see their notes."), grid));
   loading(grid);
   try {
@@ -778,8 +1170,9 @@ async function viewPeople() {
 // ---------------------------------------------------------------- admin
 
 async function send(method, path, body) {
-  const res = await fetch(`${API}${path}`, { method, headers: { "Content-Type": "application/json", Accept: "application/json" },
+  const res = await fetch(`${API}${path}`, { method, headers: { "Content-Type": "application/json", Accept: "application/json", "X-Client-Id": CLIENT_ID },
     body: body === undefined ? undefined : JSON.stringify(body) });
+  signedOut(res);
   let data;
   try { data = await res.json(); } catch { data = {}; }
   if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status})`), { status: res.status, data });
@@ -796,14 +1189,15 @@ const num = v => (v || 0).toLocaleString();
 const OPS = [
   ["summaries", "Section summaries", true],
   ["links", "Linked page summaries", true],
-  ["image_descriptions", "Image descriptions", true],
+  ["image_descriptions", "Image descriptions", "cloud"],
+  ["sensitivity", "Sensitive content check (blurs HR, layoffs, pay, health, legal)", true],
   ["embeddings", "Meaning search (embeddings)", false],
   ["entities", "Names and organizations", false],
   ["ocr", "Text in images (OCR)", false],
   ["next_steps", "Meeting next steps", "cloud"],
 ];
 const SPEND_LABELS = { reviews: "PR reviews", review_planning: "PR review search planning", review_replies: "PR reply drafts", review_threads: "PR thread follow-up", review_verify: "PR finding checks",
-  next_steps: "Meeting next steps", priority: "Focus AI assessment", ask: "Ask" };
+  next_steps: "Meeting next steps", sensitivity: "Sensitive content check", priority: "Focus AI assessment", ask: "Ask" };
 
 function flash(el, text, ok = true) {
   el.textContent = text;
@@ -811,19 +1205,28 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["storage", "Storage"], ["display", "Display"]];
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["orgs", "Organizations"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["homeassistant", "Home Assistant"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
+const ADMIN_ONLY = new Set(["ai", "spend", "storage", "system"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
   const section = route().params.get("section") || "sources";
   const root = h("div", { class: "list-inner admin" });
-  listPane.replaceChildren(root);
+  mount(root);
   loading(root);
-  const nav = h("div", { class: "seg admin-nav" }, ADMIN_SECTIONS.map(([k, label]) =>
+  const admin = await amAdmin();
+  const nav = h("div", { class: "seg admin-nav" }, ADMIN_SECTIONS.filter(([k]) => admin || !ADMIN_ONLY.has(k)).map(([k, label]) =>
     h("button", { type: "button", class: k === section ? "on" : "", onclick: () => go("admin", k === "sources" ? {} : { section: k }) }, label)));
+  if (!admin && ADMIN_ONLY.has(section)) return root.replaceChildren(nav, h("p", { class: "muted" }, "Only an admin can manage this."));
+  if (section === "you") return root.replaceChildren(nav, await youCard());
   if (section === "sources") return root.replaceChildren(nav, await sourcesCard());
   if (section === "display") return root.replaceChildren(nav, displayCard());
+  if (section === "time") return root.replaceChildren(nav, await timeCard());
   if (section === "storage") return root.replaceChildren(nav, storageCard());
   if (section === "agents") return root.replaceChildren(nav, ...(await agentsCards()));
+  if (section === "tokens") return root.replaceChildren(nav, ...(await tokensCards()));
+  if (section === "orgs") return root.replaceChildren(nav, ...(await orgsCards()));
+  if (section === "system") return root.replaceChildren(nav, await systemCard(root, nav));
+  if (section === "homeassistant") return root.replaceChildren(nav, await homeAssistantCard());
   let config, endpoints, cloud, status, models;
   try {
     [config, endpoints, cloud, status] = await Promise.all([
@@ -836,7 +1239,99 @@ async function viewAdmin() {
     const hubCard = await hubAiCard(endpoints.endpoints, cloudList);
     root.replaceChildren(nav, modelsCard(config, status, cloudEp, cloudList), hubCard, endpointsCard(endpoints.endpoints, cloudList));
   }
-  else root.replaceChildren(nav, spendCard(cloud), pricesCard(cloud, cloudEp, cloudList));
+  else root.replaceChildren(nav, spendCard(cloud), await monthlySpendCard(), pricesCard(cloud, cloudEp, cloudList));
+}
+
+// ---------------------------------------------------------------- Settings › Tokens
+
+const TOKEN_PERMS = [["read", "Read", "Search and read notes and sources"],
+  ["write", "Edit", "Create and change notes (never delete). Needs Read."],
+  ["ingest", "Send items", "Push items from a collector or agent"]];
+const TOKEN_ACTIONS = { "note.create": "created note", "note.update": "changed note", "note.append": "added to note",
+  "note.replace": "changed a passage in", "note.attach": "attached a file to", "note.delete": "deleted note",
+  "items.upsert": "sent items to", "items.delete": "deleted items from", "token.create": "made token",
+  "token.revoke": "revoked token" };
+
+async function tokensCards() {
+  let data;
+  try { data = await api(`${HUB}/tokens`); } catch (err) { return [card("Access tokens", "", h("div", { class: "error" }, err.message))]; }
+  const changes = h("div");
+  const showChanges = async (token) => {
+    loading(changes);
+    try {
+      const r = await api(token ? `${HUB}/tokens/${token.id}/changes` : `${HUB}/changes`, { limit: 100 });
+      changes.replaceChildren(changesCard(r.changes, r.names, token));
+    } catch (err) { changes.replaceChildren(h("div", { class: "error" }, err.message)); }
+  };
+
+  // making a token
+  const name = h("input", { type: "text", maxlength: 60, placeholder: "e.g. Work PC collector, Claude Desktop" });
+  const boxes = Object.fromEntries(TOKEN_PERMS.map(([k]) => [k, h("input", { type: "checkbox", checked: k === "read" })]));
+  boxes.write.addEventListener("change", () => { if (boxes.write.checked) boxes.read.checked = true; });
+  boxes.read.addEventListener("change", () => { if (!boxes.read.checked) boxes.write.checked = false; });
+  const expires = h("select", null, [[0, "Never expires"], [30, "30 days"], [90, "90 days"], [365, "1 year"]].map(([v, l]) => h("option", { value: v }, l)));
+  const note = h("span", { class: "save-note" });
+  const made = h("div");
+  const create = async () => {
+    const permissions = TOKEN_PERMS.map(([k]) => k).filter(k => boxes[k].checked);
+    try {
+      const t = await send("POST", `${HUB}/tokens`, { name: name.value.trim(), permissions, expires_days: +expires.value });
+      const field = h("input", { type: "text", readonly: true, value: t.token, class: "token-secret", onclick: e => e.target.select() });
+      const copied = h("span", { class: "save-note" });
+      made.replaceChildren(h("div", { class: "alert token-made" },
+        h("p", null, h("b", null, `Token "${t.name}" made.`), " Copy it now: it won't be shown again. Treat it like a password."),
+        h("div", { class: "row" }, field, h("button", { class: "btn", onclick: async () => flash(copied, await copyText(t.token) ? "Copied" : "Select it and copy", true) }, "Copy"), copied),
+        h("p", { class: "muted" }, "Use it as 'Authorization: Bearer <token>'.")));
+      name.value = "";
+      list.replaceChildren(tokenTable((await api(`${HUB}/tokens`)).tokens));
+    } catch (err) { flash(note, err.message, false); }
+  };
+
+  const tokenTable = (tokens) => tokens.length ? h("table", { class: "grid" },
+    h("thead", null, h("tr", null, ["Name", "May", "Made", "Last used", "Status", ""].map(t => h("th", null, t)))),
+    h("tbody", null, tokens.map(t => h("tr", { class: t.status === "active" ? "" : "muted" },
+      h("td", null, t.name, t.source !== "created" ? h("span", { class: "badge", title: "Moved in from the server's .env" }, " from .env") : null),
+      h("td", null, t.permissions.map(k => (TOKEN_PERMS.find(p => p[0] === k) || [k, k])[1]).join(", ")),
+      h("td", null, fmtDateTime(t.created)),
+      h("td", null, t.last_used ? fmtDateTime(t.last_used) : "never"),
+      h("td", null, t.status === "active" && t.expires ? `active, until ${fmtDateTime(t.expires)}` : t.status),
+      h("td", { class: "n" },
+        h("button", { class: "btn small", onclick: () => showChanges(t) }, "Changes"),
+        t.status === "active" ? h("button", { class: "btn small danger", onclick: async e => {
+          if (!confirm(`Revoke "${t.name}"? Anything using it stops working within a minute.`)) return;
+          try { await send("POST", `${HUB}/tokens/${t.id}/revoke`); list.replaceChildren(tokenTable((await api(`${HUB}/tokens`)).tokens)); }
+          catch (err) { e.target.textContent = err.message; }
+        } }, "Revoke") : null))))) : h("p", { class: "muted" }, "No tokens yet.");
+  const list = h("div", null, tokenTable(data.tokens));
+
+  showChanges(null);
+  return [
+    card("Access tokens", "Tokens let your agents and integrations (Claude, collectors, scripts) act for you. Each says what it may do, and every change made with one is recorded with it, so you can see what it did and revoke it.",
+      list,
+      h("h3", null, "Make a token"),
+      h("div", { class: "row" }, h("label", null, "Name", name), h("label", null, "Expires", expires)),
+      h("div", { class: "row token-perms" }, TOKEN_PERMS.map(([k, label, tip]) => h("label", { class: "inline", title: tip }, boxes[k], ` ${label}`))),
+      h("div", { class: "row" }, h("button", { class: "btn primary", onclick: create }, "Make token"), note),
+      made),
+    changes,
+  ];
+}
+
+function changesCard(rows, names, token) {
+  const what = c => {
+    const verb = TOKEN_ACTIONS[c.action] || c.action;
+    const target = c.target && c.target.startsWith("n_")
+      ? h("a", { href: `#/notes?id=${encodeURIComponent(c.target)}` }, c.detail || c.target)
+      : (c.action.startsWith("token.") ? (names[c.target] || c.target) : c.target);
+    return h("td", null, `${verb} `, target, c.detail && !c.target.startsWith("n_") && !c.action.startsWith("token.") ? h("span", { class: "muted" }, ` (${c.detail})`) : null);
+  };
+  const how = c => c.token_id ? (names[c.token_id] || c.token_id) : ({ web: "web page", ingest: "INGEST_TOKEN (.env)", mcp: "MCP_TOKEN (.env)", api: "API" }[c.via] || c.via);
+  return card(token ? `Changes made with "${token.name}"` : "Recent changes",
+    token ? "Newest first." : "Every change to your notes and sources, and which token or page made it. Newest first.",
+    rows.length ? h("table", { class: "grid" },
+      h("thead", null, h("tr", null, ["When", "By", "What"].map(t => h("th", null, t)))),
+      h("tbody", null, rows.map(c => h("tr", null, h("td", null, fmtDateTime(c.at)), h("td", null, how(c)), what(c))))) :
+      h("p", { class: "muted" }, "No changes recorded yet."));
 }
 
 // Copy text, also on a plain-http page (where the Clipboard API isn't available)
@@ -854,6 +1349,73 @@ async function copyText(text) {
   return ok;
 }
 
+// Home Assistant over MQTT: your Focus to your own broker, and (if you allow it) done, snooze and pin back
+async function homeAssistantCard() {
+  let v;
+  try { v = await api(`${HUB}/mqtt`); } catch (err) { return card("Home Assistant", null, h("div", { class: "error" }, err.message)); }
+  const s = v.settings, st = v.status || { state: "off" };
+  const note = h("span", { class: "save-note" });
+  const host = h("input", { value: s.host, size: 28, placeholder: "homeassistant.local" });
+  const port = h("input", { type: "number", min: 1, max: 65535, value: s.port, style: "width:6em" });
+  const tls = h("input", { type: "checkbox", checked: s.tls });
+  const user = h("input", { value: s.username, size: 20, autocomplete: "off" });
+  const pass = h("input", { type: "password", size: 20, autocomplete: "new-password", placeholder: v.password_set ? "saved; type to replace" : "" });
+  const topic = h("input", { value: s.base_topic, size: 28, placeholder: v.default_topic });
+  const text = h("input", { type: "checkbox", checked: s.include_text });
+  const cmds = h("input", { type: "checkbox", checked: s.commands });
+  const perHour = h("input", { type: "number", min: 0, max: 1000, value: s.commands_per_hour, style: "width:5em" });
+  const base = () => topic.value.trim() || v.default_topic;
+  const node = () => base().replace(/[^A-Za-z0-9_]/g, "_");
+  const rules = () => `# Priority Hub's account: only your topics\nuser ${user.value.trim() || "priorityhub"}\ntopic readwrite ${base()}/#\ntopic write homeassistant/+/${node()}/#\n\n`
+    + `# Home Assistant and its add-ons keep every topic (once this file exists, an account it doesn't list gets nothing)\n`
+    + `user homeassistant\ntopic readwrite #\n\nuser addons\ntopic readwrite #`;
+  const rulesPre = h("pre", { class: "agent-prompt" }, rules());
+  for (const el of [user, topic]) el.addEventListener("input", () => { rulesPre.textContent = rules(); });
+  const body = extra => ({ host: host.value.trim(), port: Number(port.value), tls: tls.checked, username: user.value.trim(),
+    base_topic: topic.value.trim(), include_text: text.checked, commands: cmds.checked, commands_per_hour: Number(perHour.value), ...extra });
+  const save = async extra => {
+    try {
+      await send("PUT", `${HUB}/mqtt`, body({ ...(pass.value ? { password: pass.value } : {}), ...extra }));
+      flash(note, "Saved");
+      setTimeout(async () => { const fresh = await homeAssistantCard(); el.replaceWith(fresh); }, 1500);  // the new status
+    } catch (err) { flash(note, err.message, false); }
+  };
+  const label = { off: ["", "off"], connecting: ["meaning", "connecting"], connected: ["okb", "connected"], error: ["warn", "error"] }[st.state] || ["", st.state];
+  const el = card("Home Assistant",
+    "Your Focus in Home Assistant over MQTT: counts by priority, an event for each new, done, snoozed or closed item, and (if you allow it) Done, Snooze and Pin back from Home Assistant. It uses your own broker account and your own topics; nobody else's items are involved. Leave the address empty to turn it off.",
+    v.vault.unlocked ? null : h("div", { class: "alert" }, `The vault is locked, so the broker password can't be saved or used: ${v.vault.problem}. An admin puts the key file on the NAS.`),
+    h("div", { class: "row" }, h("span", { class: "badge " + label[0] }, label[1]),
+      st.error ? h("span", { class: "muted small" }, st.error) : null,
+      st.last_sent ? h("span", { class: "muted small" }, `last sent ${fmtDateTime(Date.parse(st.last_sent) / 1000)}`) : null),
+    h("div", { class: "row" }, h("label", null, "Broker address ", host), h("label", null, "Port ", port),
+      h("label", { class: "inline", title: "Encrypted connection (port 8883), which needs certificates set up in the broker. Off: port 1883, for a broker on a network you trust." }, tls, " Use TLS")),
+    h("p", { class: "muted small" }, "The address of the machine the broker runs on (Home Assistant's own address), not a web address that goes through a reverse proxy: MQTT doesn't pass through one. The NAS must be allowed to reach that port."),
+    h("div", { class: "row" }, h("label", null, "Username ", user), h("label", null, "Password ", pass),
+      v.password_set ? h("button", { class: "btn small", type: "button", onclick: () => save({ clear_password: true }) }, "Remove password") : null),
+    h("p", { class: "muted small" }, "The password is kept encrypted in Priority Hub's vault and is never shown again."),
+    h("div", { class: "row" }, h("label", null, "Base topic ", topic), h("span", { class: "muted small" }, `empty: ${v.default_topic}`)),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Titles and why each item ranks where it does. Home Assistant keeps them in its history and backups." }, text, " Include item text (titles and reasons)")),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Done, snooze, pin and unpin, for your own open items. Each change is in the change log as made by Home Assistant." }, cmds, " Let Home Assistant change Focus items (done, snooze, pin)")),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "When it's reached, Home Assistant is told to try again later. 0 stops all changes from Home Assistant." },
+      "Home Assistant may make at most ", perHour, " changes an hour")),
+    h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: () => save() }, "Save"),
+      h("button", { class: "btn small", type: "button", onclick: async () => {
+        flash(note, "Sending…");
+        try { const r = await send("POST", `${HUB}/mqtt/test`); flash(note, r.ok ? `Sent to ${r.topic}` : r.error, !!r.ok); }
+        catch (err) { flash(note, err.message, false); }
+      } }, "Send a test message"), note),
+    h("h3", { class: "sub-h" }, "Broker rules"),
+    h("p", { class: "muted small" }, "Optional hardening, once the connection works: Priority Hub's account may then use only your topics. "
+      + "In the Mosquitto add-on, turn on customize (Configuration › customize: active true, folder mosquitto), then in /share/mosquitto put acl.conf containing "
+      + "\"acl_file /share/mosquitto/accesscontrollist\" and a file accesscontrollist with these lines, and restart the add-on. "
+      + "Add a \"user … / topic readwrite #\" pair for any other MQTT login you use (Zigbee2MQTT, devices), or it loses access."),
+    rulesPre, h("div", { class: "row" }, copyBtn("Copy the rules", rules)),
+    h("h3", { class: "sub-h" }, "Phone alerts with Done and Snooze"),
+    h("p", { class: "muted small" }, "Import this blueprint in Home Assistant (Settings › Automations › Blueprints › Import), then make an automation from it: pick your Focus event entity, your phone and the priorities to alert on."),
+    h("div", { class: "row" }, h("a", { class: "btn small", href: "homeassistant/priority_hub_focus_alert.yaml", download: "priority_hub_focus_alert.yaml" }, "Download the blueprint")));
+  return el;
+}
+
 function copyBtn(label, text, primary) {
   const b = h("button", { class: "btn small" + (primary ? " primary" : ""), type: "button", onclick: async () => {
     const ok = await copyText(typeof text === "function" ? text() : text);
@@ -865,6 +1427,21 @@ function copyBtn(label, text, primary) {
 
 // Settings › Push agents: the instructions for the Claude Code agents that push Zoom, Teams, artifacts ..., to copy one
 // by one or all together, and their push connectors made with one click
+// The Teams channels the Teams agent copies (alert channels: in Focus only alerts still firing count). The agent reads
+// the list from the hub (/ingest/v1/agent-config) at the start of every run.
+function teamsChannelsRow(channels) {
+  const input = h("input", { value: channels.join(", "), size: 40, placeholder: "e.g. Alerts - Production, Alerts - Payments" });
+  const note = h("span", { class: "save-note" });
+  return h("div", null, h("div", { class: "row" },
+    h("label", { class: "grow" }, "Teams alert channels the Teams agent copies (comma separated)", input),
+    h("button", { class: "btn small", type: "button", onclick: async () => {
+      const list = input.value.split(",").map(x => x.trim()).filter(Boolean);
+      try { await send("PATCH", `${HUB}/admin/settings`, { teams_channels: list }); flash(note, "Saved: the Teams agent picks it up on its next run"); }
+      catch (err) { flash(note, err.message, false); }
+    } }, "Save channels"), note),
+    h("p", { class: "muted small" }, "The Teams agent reads this list at the start of every run, so a change needs no new prompt. Posts in these channels show in Focus only as alerts that fired and haven't been resolved, ranked high while fresh."));
+}
+
 async function agentsCards() {
   let data;
   try { data = await api(`${HUB}/admin/agents`); } catch (err) { return [h("div", { class: "error" }, err.message)]; }
@@ -889,6 +1466,7 @@ async function agentsCards() {
         catch (err) { flash(urlNote, err.message, false); }
       } }, "Save address"), urlNote),
     data.hub_url ? null : h("p", { class: "muted small" }, "Not saved yet: the prompts use the address of this page. Save the one your work PC uses (for example over the VPN)."),
+    teamsChannelsRow(data.teams_channels || []),
     h("div", { class: "row" },
       copyBtn(`Copy all agents (with /loop ${all.every})`, () => `/loop ${all.every} ${fill(all.prompt)}`, true),
       copyBtn("Copy all, prompt only", () => fill(all.prompt)),
@@ -898,6 +1476,14 @@ async function agentsCards() {
         flash(note, `Created ${missing.map(a => a.connector).join(", ")}`); setTimeout(render, 800);
       } }, `Set up ${missing.length === 1 ? "the missing connector" : `all ${missing.length} missing connectors`}`) : h("span", { class: "muted small" }, "All push connectors are set up ✓"),
       note),
+    h("div", { class: "row" },
+      h("a", { class: "btn small", href: "#", onclick: e => {
+        e.preventDefault();
+        h("a", { href: `${API}/collector.zip?${new URLSearchParams({ hub: fill("{HUB_URL}") })}`, download: "notesearch-collector.zip" }).click();
+      } }, "Download the Windows setup"),
+      h("span", { class: "muted small" }, "To run the agents without an open session. Unzip it on your work PC, then double-click ",
+        h("code", null, "update-prompts.cmd"), " if they already run from Task Scheduler (new prompts, nothing else changes), or ",
+        h("code", null, "install-tasks.cmd"), " to set them up. If you use a session instead, copy the prompt again.")),
     h("p", { class: "muted small" }, `The combined prompt runs every agent in turn every ${all.every}, and skips one until its own interval has passed (${data.agents.map(a => `${a.title} every ${a.every}`).join(", ")}).`),
     h("details", null, h("summary", null, "Show the combined prompt"), pre(all.prompt)));
   const cards = data.agents.map(a => {
@@ -992,9 +1578,36 @@ function displayCard() {
     catch (err) { DISPLAY = { ...DISPLAY, [key]: before }; e.target.value = before; showSample(); flash(note, err.message, false); }
   } }, options.map(([v, label]) => h("option", { value: v, selected: DISPLAY[key] === v }, label)));
   showSample();
+  // Today: a chat that goes quiet this long starts a new entry, so a chat busy this morning and tonight shows at both
+  const gap = h("input", { type: "number", min: 1, max: 1440, step: 1, style: "width:6em", onchange: async () => {
+    const v = Number(gap.value);
+    if (!Number.isInteger(v) || v < 1 || v > 1440) return flash(note, "1 to 1440 minutes", false);
+    try { await send("PATCH", `${HUB}/admin/settings`, { chat_gap_minutes: v }); mePromise = null; flash(note, "Saved"); }
+    catch (err) { flash(note, err.message, false); }
+  } });
+  me().then(m => { gap.value = m.chat_gap_minutes || 30; }).catch(() => { gap.value = 30; });
   return card("Display", "How times and dates are shown everywhere in Priority Hub, on every device. Times of Teams messages, reviews, questions and saves follow it; transcript timestamps (positions in a recording) don't change.",
     h("div", { class: "row" }, h("label", null, "Time", pick("time", TIME_FORMATS)), h("label", null, "Date", pick("date", DATE_FORMATS)), note),
-    sample);
+    sample,
+    h("div", { class: "row" }, h("label", null, "The / key jumps to search (Ctrl+K always does)", pick("slash", [["on", "On"], ["off", "Off"]]))),
+    h("div", { class: "row" }, h("label", null, "Today: a chat quiet for this many minutes starts a new conversation", gap)),
+    h("p", { class: "muted small" }, "Each conversation shows on Today at the time it started, with when it ended, so a chat busy this morning and again tonight shows at both times."));
+}
+
+// Settings › You: who you are in Priority Hub. Everything you add (notes, sources, Focus, reviews, questions) is yours
+// alone; the settings marked Shared apply to everyone.
+async function youCard() {
+  const m = await me();
+  const u = m.user || { id: 1, name: "", admin: true };
+  const name = h("input", { value: u.name || "", size: 28, maxlength: 80, placeholder: "Your name" });
+  const note = h("span", { class: "save-note" });
+  return card("You", "Your notes, sources, Focus, PR reviews and questions are yours alone. Settings marked Shared (which AI models and endpoints run, and how the hub is reached) apply to everyone, and only an admin can change them.",
+    h("div", { class: "row" }, h("label", null, "Name", name),
+      h("button", { class: "btn small", onclick: async () => {
+        try { await send("PATCH", `${HUB}/me`, { name: name.value.trim() }); mePromise = null; flash(note, "Saved"); }
+        catch (err) { flash(note, err.message, false); }
+      } }, "Save"), note),
+    h("p", { class: "muted small" }, `User ${u.id}${u.admin ? " · admin" : ""}${u.sign_in ? ` · signs in as ${u.sign_in}` : ""}.`));
 }
 
 function card(title, sub, ...body) {
@@ -1037,6 +1650,46 @@ function spendCard(c) {
       h("p", { class: "muted" }, "No cloud requests this month."));
 }
 
+// Spending by month: the month as a whole, then each person's part; a person opens to their models and operations.
+async function monthlySpendCard() {
+  const title = "Spending by month and person";
+  const sub = "Each person's AI spending, including background work on their own documents. \"Everyone\" is work that isn't one person's, such as following links.";
+  let data, people = [];
+  try {
+    [data, people] = await Promise.all([api("/admin/cloud/monthly?months=12"),
+      api(`${HUB}/admin`).then(a => a.users || []).catch(() => [])]);
+  } catch (err) { return card(title, sub, h("div", { class: "error" }, err.message)); }
+  if (!data.months.length) return card(title, sub, h("p", { class: "muted" }, "No cloud spending in the last 12 months."));
+  const names = Object.fromEntries(people.filter(Boolean).map(u => [u.id, u.name || `Person ${u.id}`]));
+  const who = id => id === 0 ? "Everyone (background)" : (names[id] || `Person ${id}`);
+  const label = op => SPEND_LABELS[op] || (OPS.find(o => o[0] === op) || [0, op])[1];
+  const monthName = m => new Date(`${m}-01T12:00:00`).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const maxMonth = Math.max(0.0001, ...data.months.map(m => m.cost_usd));
+  const breakdown = (rows, name) => h("table", { class: "grid spend-detail" },
+    h("thead", null, h("tr", null, [name, "Requests", "Cost"].map(t => h("th", null, t)))),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", null, name === "Operation" ? label(r.name) : r.name),
+      h("td", { class: "n" }, num(r.requests)), h("td", { class: "n" }, usd(r.cost_usd))))));
+  const person = (m, p) => {
+    const detail = h("tr", { hidden: true }, h("td", { colspan: 5 },
+      h("div", { class: "spend-breakdown" }, breakdown(p.by_model, "Model"), breakdown(p.by_operation, "Operation"))));
+    const row = h("tr", { class: "clickable", title: "Show models and operations", onclick: () => { detail.hidden = !detail.hidden; } },
+      h("td", null, who(p.user_id)),
+      h("td", { class: "n" }, m.cost_usd > 0 ? `${Math.round((p.cost_usd / m.cost_usd) * 100)}%` : "–"),
+      h("td", { class: "n" }, num(p.requests)),
+      h("td", { class: "n" }, num(p.input_tokens + p.output_tokens)),
+      h("td", { class: "n" }, usd(p.cost_usd)));
+    return [row, detail];
+  };
+  return card(title, sub,
+    h("div", { class: "bars", title: "Spending per month" }, [...data.months].reverse().map(m =>
+      h("div", { class: "bar", style: `height:${Math.max(2, (m.cost_usd / maxMonth) * 48)}px`, title: `${monthName(m.month)}: ${usd(m.cost_usd)}` }))),
+    ...data.months.map(m => h("div", { class: "spend-month" },
+      h("h3", null, monthName(m.month), h("span", { class: "muted" }, ` · ${usd(m.cost_usd)} · ${num(m.requests)} requests`)),
+      h("table", { class: "grid" },
+        h("thead", null, h("tr", null, ["Person", "Share", "Requests", "Tokens", "Cost"].map(t => h("th", null, t)))),
+        h("tbody", null, m.people.flatMap(p => person(m, p)))))));
+}
+
 function modelSelect(value, list, defaultLabel) {
   const options = [["", defaultLabel], ...list.map(m => [m, m])];
   if (value && !list.includes(value)) options.push([value, value]);
@@ -1059,7 +1712,7 @@ function modelsCard(config, status, cloudEp, cloudList) {
       h("td", null, h("button", { class: "btn small", onclick: async () => {
         const changes = { enabled: enabled.checked };
         if (local && local.value.trim() !== s.model) {
-          if (!confirm(`Changing the local model redoes every ${label.toLowerCase()} result. Continue?`)) return;
+          if (!confirm(`Changing the ${usesAI === "cloud" ? "" : "local "}model redoes every ${label.toLowerCase()} result. Continue?`)) return;
           changes.model = local.value.trim();
         }
         if (cloudSel) changes.cloud_model = cloudSel.value;
@@ -1068,7 +1721,7 @@ function modelsCard(config, status, cloudEp, cloudList) {
       } }, "Save"), note));
   });
   return card("Models by operation",
-    "Local model: an Ollama model name, run on your PC's GPU agent or on the NAS. Cloud model: used when a request falls through to the cloud endpoint. Changing the cloud model doesn't redo existing results.",
+    "Local model: an Ollama model name, run on the GPU agent or on the NAS (an agent running Basalt uses its own model whatever is named here). Cloud model: used when a request falls through to the cloud endpoint. Changing the cloud model doesn't redo existing results. Cloud-only steps (next steps, image descriptions) always run on the cloud endpoint.",
     h("table", { class: "grid" },
       h("thead", null, h("tr", null, ["Operation", "On", "Local model", "Cloud model", ""].map(t => h("th", null, t)))),
       h("tbody", null, rows)));
@@ -1080,12 +1733,17 @@ async function hubAiCard(endpoints, cloudList) {
   try { s = (await api(`${HUB}/admin`)).settings; } catch (err) { return card("AI in Focus, Ask and reviews", "", h("div", { class: "error" }, err.message)); }
   const note = h("span", { class: "save-note" });
   const listId = "hub-model-list";
-  const models = h("datalist", { id: listId }, [...new Set([...cloudList, s.planner_model, s.review_model, s.ask_model].filter(Boolean))].map(m => h("option", { value: m })));
+  const models = h("datalist", { id: listId }, [...new Set([...cloudList, s.planner_model, s.review_model, s.ask_model, s.coding_model].filter(Boolean))].map(m => h("option", { value: m })));
   const modelInput = v => h("input", { value: v, size: 22, list: listId });
   const planner = modelInput(s.planner_model), review = modelInput(s.review_model), ask = modelInput(s.ask_model);
+  const coding = h("input", { value: s.coding_model || "", size: 22, list: listId, placeholder: "none" });
+  const codingEndpoint = h("select", { title: "The endpoint the coding model runs on" },
+    h("option", { value: "", selected: !s.coding_endpoint }, "same endpoint as the rest"),
+    [...new Set([s.coding_endpoint, ...endpoints.map(e => e.name)].filter(Boolean))].map(n => h("option", { value: n, selected: n === s.coding_endpoint }, n)));
   const steps = h("input", { type: "number", min: 1, max: 20, value: s.ask_max_steps, style: "width:4em" });
   const assess = h("input", { type: "checkbox", checked: !!s.priority_ai });
   const summ = h("input", { type: "checkbox", checked: s.priority_summary !== false });
+  const web = h("input", { type: "checkbox", checked: !!s.ask_web_search });
   const endpoint = h("select", null, [...new Set([s.review_endpoint, ...endpoints.map(e => e.name)])].map(n => h("option", { value: n, selected: n === s.review_endpoint }, n)));
   const watched = (s.report_watch || []).length;
   const row = (what, detail, model, on, cost) => h("tr", null,
@@ -1104,13 +1762,18 @@ async function hubAiCard(endpoints, cloudList) {
         row("Focus: automated reports", watched ? `Reads each watched report (${s.report_watch.join(", ")}) once into its status and numbers. Which reports, and the change thresholds: Focus › How priority is decided.` : "No reports are watched (Focus › How priority is decided).", same(),
           h("span", { class: "muted small" }, watched ? `${watched} watched` : "none watched"), "one call per report"),
         row("Ask", "The agent that searches your notes, chats and code to answer a question.", h("span", null, ask, h("label", { class: "inline muted small" }, " steps ", steps)), null, "several calls per question"),
-        row("PR reviews", "The review itself, checking each finding, and judging replies to your comments.", review, null, "the largest calls; per review")),
+        row("Ask: web search", "Lets Ask search the public web (Google Search through Gemini) for what isn't in your data, such as a vendor's features, and cite the pages. Ask is told to keep names and internal details out of the searches. Your own setting.",
+          h("span", { class: "muted small" }, "Ask's model"), web, "$0.014 per search, plus the model"),
+        row("PR reviews", "The review itself, checking each finding, and judging replies to your comments.", review, null, "the largest calls; per review"),
+        row("PR reviews: coding model (optional)", "Offered on a review's start page instead of the review model, for example a model made for code on its own endpoint. A review started on it keeps using it for checking findings and replies. Empty: not offered.",
+          h("span", null, coding, " ", codingEndpoint), null, "per review, at that model's price")),
     ),
     h("div", { class: "row" }, h("label", null, "Endpoint for all of these", endpoint),
       h("button", { class: "btn primary small", onclick: async () => {
         try {
           await send("PATCH", `${HUB}/admin/settings`, { planner_model: planner.value.trim(), review_model: review.value.trim(), ask_model: ask.value.trim(),
-            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, review_endpoint: endpoint.value });
+            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, ask_web_search: web.checked, review_endpoint: endpoint.value,
+            coding_model: coding.value.trim(), coding_endpoint: codingEndpoint.value });
           flash(note, "Saved"); lastListKey = null;
         } catch (err) { flash(note, err.message, false); }
       } }, "Save"), note));
@@ -1133,6 +1796,17 @@ function endpointsCard(endpoints, cloudList) {
     if (e.last_error && !e.healthy) lines.push(`Reason: ${e.last_error}`);
     const body = [h("div", { class: "ep-head" }, h("b", null, `${i + 1}. ${e.name}`), h("span", { class: "muted" }, ` ${e.type}`), " ", health),
       ...lines.map(l => h("div", { class: "muted small" }, l))];
+    if (e.type === "agent" || e.type === "ollama") {  // one context size for every request, so the model isn't reloaded
+      const ctx = h("input", { type: "number", min: 2048, max: 131072, step: 1024, value: e.context || 8192, style: "width:8em" });
+      const note = h("span", { class: "save-note" });
+      body.push(h("div", { class: "row" },
+        h("label", { title: "Every request runs at this size, so the model stays loaded; a longer prompt is cut in the middle. Home Assistant's Ollama integration uses 8192 by default: the same size lets both share the loaded model." },
+          "Context window (tokens)", ctx),
+        h("button", { class: "btn small", onclick: async () => {
+          try { await send("PATCH", `/admin/config/endpoints/${encodeURIComponent(e.name)}`, { context: Number(ctx.value) }); flash(note, "Saved"); }
+          catch (err) { flash(note, err.message, false); }
+        } }, "Save"), note));
+    }
     if (e.type === "openai" || e.type === "anthropic") {
       const sel = modelSelect(e.model, cloudList, e.model);
       const effort = h("select", null, ["", "none", "low", "medium", "high"].map(v =>
@@ -1168,32 +1842,94 @@ function endpointsCard(endpoints, cloudList) {
     ...items);
 }
 
+// Prices and caps per model. Flash models share the overall limits only; every other model also has its own daily and
+// monthly cap (its own row, else the default for other models), so one expensive model can't use the whole budget.
+const isFlash = m => /flash/i.test(m || "");
 function pricesCard(cloud, cloudEp, cloudList) {
-  const prices = cloud.settings.prices;
-  const names = [...new Set([...Object.keys(prices), ...(cloudEp ? [cloudEp.model] : [])])].sort();
-  const inputs = {};
-  const rows = names.map(m => {
-    const pair = prices[m] || ["", ""];
-    inputs[m] = [h("input", { type: "number", min: 0, step: "0.01", value: pair[0] }), h("input", { type: "number", min: 0, step: "0.01", value: pair[1] })];
-    return h("tr", null, h("td", null, m, prices[m] ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price")),
-      h("td", null, inputs[m][0]), h("td", null, inputs[m][1]));
-  });
-  const addSel = modelSelect("", cloudList.filter(m => !names.includes(m)), "Add a model…");
+  const st = cloud.settings, prices = st.prices || {}, caps = st.model_limits || {}, spent = cloud.by_model || {};
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const num0 = (v, step) => h("input", { type: "number", min: 0, step, value: v ?? "", style: "width:6em" });
   const note = h("span", { class: "save-note" });
-  return card("Prices (USD per million tokens)",
-    "Used only to estimate spend and apply the limits. Check Google's pricing page (ai.google.dev/gemini-api/docs/pricing); thinking tokens count as output. A model without a price is counted at $2 / $12, so it reaches the limits early.",
-    h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Input", "Output"].map(t => h("th", null, t)))), h("tbody", null, rows)),
-    h("div", { class: "row" }, addSel,
+
+  // the price list: one row per model and effective day; a call is charged at its model's latest row on or before its day
+  const listId = "price-models";
+  const models = h("datalist", { id: listId }, [...new Set([...cloudList, ...(st.price_list || []).map(r => r[0])])].sort().map(m => h("option", { value: m })));
+  const tbody = h("tbody");
+  const priceRows = [];
+  const status = () => {
+    const live = {};  // each model's row in effect today
+    for (const r of priceRows) {
+      const m = r.model.value.trim(), d = r.day.value;
+      if (m && d && d <= today && (!live[m] || d > live[m].day.value)) live[m] = r;
+    }
+    for (const r of priceRows) {
+      const m = r.model.value.trim(), d = r.day.value;
+      r.badge.textContent = !m || !d ? "" : d > today ? "scheduled" : live[m] === r ? "in effect" : "earlier";
+      r.badge.className = "badge" + (d > today ? " warn" : live[m] === r ? " okb" : "");
+    }
+  };
+  const addRow = row => {
+    const r = { model: h("input", { type: "text", list: listId, value: row[0], placeholder: "model", style: "width:15em", oninput: status }),
+      day: h("input", { type: "date", value: row[1], onchange: status }),
+      price: [num0(row[2], "0.01"), num0(row[3], "0.01")], badge: h("span", { class: "badge" }) };
+    r.tr = h("tr", null, h("td", null, r.model), h("td", null, r.day), h("td", null, r.price[0]), h("td", null, r.price[1]), h("td", null, r.badge),
+      h("td", null, h("button", { class: "btn small", title: "Remove this price", onclick: () => {
+        priceRows.splice(priceRows.indexOf(r), 1); r.tr.remove(); status(); } }, "Remove")));
+    priceRows.push(r);
+    tbody.append(r.tr);
+  };
+  for (const row of st.price_list || []) addRow(row);
+  status();
+  const priceTable = h("table", { class: "grid" },
+    h("thead", null, h("tr", null, ["Model", "Effective from", "Input", "Output", "", ""].map(t => h("th", null, t)))), tbody);
+
+  // caps and spend per model
+  const names = [...new Set([...(st.price_list || []).map(r => r[0]), ...Object.keys(caps), ...(cloudEp ? [cloudEp.model] : [])])].sort();
+  const used = m => spent[m] || { today_usd: 0, month_usd: 0 };
+  const capInputs = {};
+  const capRows = names.map(m => {
+    const flash = isFlash(m), cap = caps[m] || null, u = used(m), pr = prices[m];
+    const eff = flash ? null : cap || st.other_model_limit;
+    capInputs[m] = flash ? null : [num0(cap ? cap[0] : "", "0.5"), num0(cap ? cap[1] : "", "1")];
+    if (capInputs[m]) { capInputs[m][0].placeholder = st.other_model_limit[0]; capInputs[m][1].placeholder = st.other_model_limit[1]; }
+    const over = eff && (u.today_usd >= eff[0] || u.month_usd >= eff[1]);
+    return h("tr", null,
+      h("td", null, m, pr ? "" : h("span", { class: "badge warn", style: "margin-left:6px" }, "no price"),
+        over ? h("span", { class: "badge warn", style: "margin-left:6px" }, "cap reached") : null),
+      h("td", { class: "muted small" }, pr ? `${usd(pr[0])} / ${usd(pr[1])}` : "$2 / $12 (unpriced)"),
+      flash ? h("td", { colspan: 2, class: "muted small" }, "Flash: shares the overall limits") : h("td", null, capInputs[m][0]),
+      flash ? null : h("td", null, capInputs[m][1]),
+      h("td", { class: "n" }, usd(u.today_usd), eff ? h("span", { class: "muted small" }, ` / ${usd(eff[0])}`) : null),
+      h("td", { class: "n" }, usd(u.month_usd), eff ? h("span", { class: "muted small" }, ` / ${usd(eff[1])}`) : null));
+  });
+  const other = [num0(st.other_model_limit[0], "0.5"), num0(st.other_model_limit[1], "1")];
+  capRows.push(h("tr", null, h("td", null, h("i", null, "Any other non-Flash model")), h("td", { class: "muted small" }, "unpriced: $2 / $12"),
+    h("td", null, other[0]), h("td", null, other[1]), h("td"), h("td")));
+
+  return card("Models: prices and caps",
+    "Prices are USD per million tokens (thinking tokens count as output); check Google's pricing page (ai.google.dev/gemini-api/docs/pricing). A model can have several prices, each from its own day: a call is charged at the price in effect on its day, so add a row with a future date when Google announces a change. Each call's cost is worked out when it is made and kept, so editing prices never changes earlier days or months.",
+    models, priceTable,
+    h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { addRow(["", today, "", ""]); status(); priceRows.at(-1).model.focus(); } }, "Add a price")),
+    h("h3", null, "Caps"),
+    h("p", { class: "sub" }, "Flash models share the overall daily and monthly limits above. Every other model also has its own cap per day and month (empty: the default for other models), so it can't use up the whole budget; its spend still counts toward the overall limits."),
+    h("table", { class: "grid" }, h("thead", null, h("tr", null, ["Model", "Price today", "Own cap / day", "Own cap / month", "Today", "This month"].map(t => h("th", null, t)))), h("tbody", null, capRows)),
+    h("div", { class: "row" },
       h("button", { class: "btn primary", onclick: async () => {
-        const body = {};
-        for (const [m, pair] of Object.entries(inputs)) if (pair[0].value !== "" && pair[1].value !== "") body[m] = [+pair[0].value, +pair[1].value];
-        if (addSel.value) body[addSel.value] = [0, 0];
-        try { await send("PATCH", "/admin/cloud", { prices: body }); flash(note, "Saved"); viewAdmin(); }
+        const body = { price_list: [], model_limits: {}, other_model_limit: [+other[0].value || 0, +other[1].value || 0] };
+        for (const r of priceRows) {
+          const m = r.model.value.trim();
+          if (!m && !r.price[0].value && !r.price[1].value) continue;  // an empty added row
+          body.price_list.push([m, r.day.value, +r.price[0].value || 0, +r.price[1].value || 0]);
+        }
+        for (const [m, x] of Object.entries(capInputs)) {
+          if (x) body.model_limits[m] = x[0].value !== "" && x[1].value !== "" ? [+x[0].value, +x[1].value] : null;
+        }
+        try { await send("PATCH", "/admin/cloud", body); flash(note, "Saved"); viewAdmin(); }
         catch (err) { flash(note, err.message, false); }
-      } }, "Save prices"), note));
+      } }, "Save prices and caps"), note));
 }
 
-// ---------------------------------------------------------------- notes (beta): the new note store
+// ---------------------------------------------------------------- notes: the note store
 
 const DAILY_BODY = "## Meetings\n\n\n## To-dos\n- [ ] \n\n## Notes\n\n";
 
@@ -1297,8 +2033,178 @@ function renderMarkdownLines(md, noteId, onToggle) {
 
 let notesCache = null;
 
-// The Notes view (or Import preview) still on screen, so moving between notes keeps its list: { kind, root, side, show(id) }
+// The Notes view still on screen, so moving between notes keeps its list: { kind, root, side, show(id) }
 let notesView = null;
+
+// ---- notes on this device: drafts and offline notes
+// Every change in the note editor is also kept in this browser (localStorage) until the server has it, so nothing typed
+// is lost when the server or the network is down, the page is left or the browser closes. New notes get their id here
+// (in the server's form, see NoteStore.create), so a note written offline keeps its id and link when it reaches the
+// server. What's waiting is sent when the server answers again: when the app opens, when the browser comes back online,
+// and every SYNC_SECONDS while anything waits. The notes opened lately are kept too, so they open without the server;
+// sw.js keeps the page itself, so the app opens offline.
+const PENDING_KEY = "notesPending.v1", COPIES_KEY = "notesCopies.v1", LIST_KEY = "notesList.v1";
+const OFFLINE_COPIES = 30, OFFLINE_COPY_CHARS = 300000, SYNC_SECONDS = 20, RETRY_MS = 10000;
+
+const deviceNotes = {
+  read(key, empty) { try { return JSON.parse(localStorage.getItem(key) || "null") || empty; } catch { return empty; } },
+  write(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; } },
+  pending() { return this.read(PENDING_KEY, {}); },
+  get(id) { return this.pending()[id] || null; },
+  // keep a note's text until the server has it; rev counts the changes, so a save clears only what it sent
+  put(id, entry) {
+    const all = this.pending();
+    all[id] = { ...entry, id, rev: (all[id]?.rev || 0) + 1 };
+    let ok = this.write(PENDING_KEY, all);
+    if (!ok) { this.write(COPIES_KEY, {}); ok = this.write(PENDING_KEY, all); }  // full: the copies of saved notes go first
+    syncPill();
+    return ok ? all[id] : null;
+  },
+  mark(id, fields) {
+    const all = this.pending();
+    if (all[id]) { Object.assign(all[id], fields); this.write(PENDING_KEY, all); }
+    syncPill();
+  },
+  drop(id, rev) {
+    const all = this.pending();
+    if (all[id] && (rev === undefined || all[id].rev === rev)) { delete all[id]; this.write(PENDING_KEY, all); }
+    syncPill();
+  },
+  // the notes opened lately, newest first, so they open without the server
+  copy(n) {
+    if (!n || !n.id || (n.body || "").length > OFFLINE_COPY_CHARS) return;
+    const all = this.read(COPIES_KEY, {});
+    all[n.id] = { id: n.id, title: n.title, notebook: n.notebook, tags: n.tags || [], body: n.body || "",
+                  created: n.created, modified: n.modified, kept: Date.now() };
+    const newest = Object.values(all).sort((a, b) => b.kept - a.kept);
+    for (let keep = OFFLINE_COPIES; keep > 0; keep = Math.floor(keep / 2))
+      if (this.write(COPIES_KEY, Object.fromEntries(newest.slice(0, keep).map(c => [c.id, c])))) return;
+  },
+  copyOf(id) { return this.read(COPIES_KEY, {})[id] || null; },
+  forget(id) { const all = this.read(COPIES_KEY, {}); delete all[id]; this.write(COPIES_KEY, all); },
+  saveList(r) { this.write(LIST_KEY, { at: Date.now(), notes: r.notes }); },
+  list() { return this.read(LIST_KEY, null); },
+};
+
+function newNoteId() {
+  const d = new Date(), pad = v => String(v).padStart(2, "0");
+  const hex = [...crypto.getRandomValues(new Uint8Array(3))].map(b => b.toString(16).padStart(2, "0")).join("");
+  return `n_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${hex}`;
+}
+
+// Send a kept note to the server. A new one (local) is created with its own id; when the server already has it (the
+// answer to an earlier try was lost), the text is saved over that. Any other note is saved over the version it started
+// from (base), which fails with 409 when the note was changed elsewhere since.
+// A refused save whose "other version" is text this same editor wrote before (e.trail: an answer lost when the server
+// restarted, or another tab that sent what was kept here) isn't somebody else's change: it is saved over.
+const textMark = n => {
+  const s = JSON.stringify([(n.title || "").trim(), (n.notebook || "").trim(), (n.tags || []).map(t => t.trim()), (n.body || "").trimEnd()]);
+  let a = 0x811c9dc5, b = 5381;
+  for (let i = 0; i < s.length; i++) { a = Math.imul(a ^ s.charCodeAt(i), 0x01000193); b = (Math.imul(b, 33) + s.charCodeAt(i)) | 0; }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
+};
+async function saveOver(e, fields) {
+  const put = base => send("PUT", `${HUB}/notes/${encodeURIComponent(e.id)}`, { ...fields, base_modified: base });
+  try { return await put(e.base); }
+  catch (err) {
+    if (err.status !== 409) throw err;
+    const there = await api(`${HUB}/notes/${encodeURIComponent(e.id)}`), mark = textMark(there);
+    if (mark === textMark(fields)) return there;  // already saved
+    if (!(e.trail || []).includes(mark)) throw err;
+    return await put(there.modified);
+  }
+}
+const inFlight = new Set();  // notes being sent, so the editor and the background sync never send one twice at once
+async function pushNote(e) {
+  const fields = { title: e.title, notebook: e.notebook, tags: e.tags, body: e.body };
+  inFlight.add(e.id);
+  try {
+    if (!e.local) return await saveOver(e, fields);
+    const n = await send("POST", `${HUB}/notes`, { ...fields, id: e.id, created: e.created });
+    if (!n.existed) return n;
+    if (Math.abs(n.created - e.created) > 1e-3)
+      throw Object.assign(new Error("Another note already has this note's id: copy the text into a new note."), { status: 409, taken: true });
+    return await send("PUT", `${HUB}/notes/${encodeURIComponent(e.id)}`, { ...fields, base_modified: n.modified });
+  } finally { inFlight.delete(e.id); }
+}
+
+// The note editor on screen: { id, active(), unsaved(), retry() }; its note is left to it, not to the background sync
+let noteEditor = null;
+const editingHere = id => !!noteEditor && noteEditor.active() && noteEditor.id === id;
+
+let syncing = null;
+function syncNotes() {
+  if (syncing) return syncing;
+  syncing = (async () => {
+    if (noteEditor?.active()) noteEditor.retry();
+    let changed = false;
+    for (const e of Object.values(deviceNotes.pending())) {
+      if (e.conflict || e.error || editingHere(e.id) || inFlight.has(e.id)) continue;
+      try {
+        const n = await pushNote(e);
+        deviceNotes.drop(e.id, e.rev);
+        deviceNotes.copy(n);
+        changed = true;
+      } catch (err) {
+        if (unreachable(err)) break;
+        deviceNotes.mark(e.id, err.status === 409 && !err.taken ? { conflict: true } : { error: err.message });
+        changed = true;
+      }
+    }
+    if (changed) { delete listCache[`${HUB}/notes`]; redrawNoteBadges(); }
+  })().finally(() => { syncing = null; syncPill(); });
+  return syncing;
+}
+
+function pendingBadge(e) {
+  if (!e) return null;
+  const [text, title] = e.conflict ? ["needs a choice", "Changed elsewhere too: open it to choose which text to keep"]
+    : e.error ? ["not saved", e.error]
+    : e.local ? ["on this device", "Not on the server yet: it's saved there when the server can be reached"]
+    : ["not synced", "Changes kept on this device: they're saved when the server can be reached"];
+  return h("span", { class: "badge pending" + (e.conflict || e.error ? " warn" : ""), title }, text);
+}
+function redrawNoteBadges() {
+  const pend = deviceNotes.pending();
+  document.querySelectorAll(".notes-side .note-item[data-id]").forEach(li => {
+    li.querySelector(".badge.pending")?.remove();
+    const b = pendingBadge(pend[li.dataset.id]);
+    if (b) li.querySelector(".card-title")?.append(" ", b);
+  });
+}
+
+// "2 notes waiting to sync" in the top bar (the open note says so itself, in the editor)
+function syncPill() {
+  const el = document.getElementById("sync");
+  if (!el) return;
+  const all = Object.values(deviceNotes.pending()).filter(e => !editingHere(e.id));
+  const stuck = all.filter(e => e.conflict || e.error).length;
+  el.hidden = !all.length;
+  el.textContent = stuck ? `${plural(stuck, "note")} need${stuck === 1 ? "s" : ""} you` : `${plural(all.length, "note")} waiting to sync`;
+  el.title = stuck ? "Open Notes: these couldn't be saved as they are" : "Kept on this device; saved when the server can be reached";
+  el.classList.toggle("warn", !!stuck);
+}
+
+// The note list beside the editor can be hidden for more room (wide screens; phones show one or the other already)
+function notesLayout(id) {
+  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") + (localStorage.getItem("notesSide") === "hidden" ? " side-hidden" : "") });
+  const side = h("aside", { class: "notes-side" }), main = h("section", { class: "notes-main" });
+  const toggle = h("button", { class: "side-toggle", type: "button" });
+  const label = () => {
+    const hidden = root.classList.contains("side-hidden");
+    toggle.textContent = hidden ? "›" : "‹";
+    toggle.title = hidden ? "Show the note list" : "Hide the note list";
+    toggle.setAttribute("aria-label", toggle.title);
+    toggle.setAttribute("aria-expanded", String(!hidden));
+  };
+  toggle.onclick = () => {
+    localStorage.setItem("notesSide", root.classList.toggle("side-hidden") ? "hidden" : "shown");
+    label();
+  };
+  label();
+  root.append(side, toggle, main);
+  return { root, side, main };
+}
 function reuseNotesView(kind, id) {
   const v = notesView;
   if (!v || v.kind !== kind || v.root.parentNode !== listPane || !v.fresh()) return false;
@@ -1308,15 +2214,25 @@ function reuseNotesView(kind, id) {
   return true;
 }
 
+// The Notes list's filter: every word must match. "#sop" or "tag:sop" means a tag starting with sop; other words
+// are found in the title, first line, notebook or tags.
+function noteFilter(text) {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean).map(w => {
+    const tag = w.match(/^(?:#|tag:)(.*)$/);
+    return tag ? { tag: tag[1] } : { word: w };
+  });
+  return n => {
+    const tags = (n.tags || []).map(t => t.toLowerCase());
+    const hay = [n.title, n.preview, n.notebook, ...tags].join(" ").toLowerCase();
+    return words.every(w => w.tag !== undefined ? tags.some(t => t.startsWith(w.tag)) : hay.includes(w.word));
+  };
+}
+
 async function viewNotes(params) {
-  if (params.get("preview")) return viewImportPreview(params);
   const id = params.get("id");
   if (reuseNotesView("notes", id)) return;
-  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
-  listPane.replaceChildren(root);
-  const side = h("aside", { class: "notes-side" });
-  const main = h("section", { class: "notes-main" });
-  root.append(side, main);
+  const { root, side, main } = notesLayout(id);
+  mount(root);
   const show = noteId => noteId ? openEditor(main, noteId)
     : main.replaceChildren(h("div", { class: "empty" }, "Choose a note, or start a new one."));
   notesView = { kind: "notes", root, side, show, fresh: () => !!listCache[`${HUB}/notes`] && Date.now() - listCache[`${HUB}/notes`].at < 60000 };
@@ -1347,132 +2263,113 @@ async function cachedList(path, fresh) {
 
 async function drawNoteList(side, currentId) {
   if (!listCache[`${HUB}/notes`]) loading(side);
-  let r;
-  try { r = await cachedList(`${HUB}/notes`); } catch (err) { return failed(side, err); }
+  let r, away = null;  // away: when the list kept on this device is from, when the server can't be reached
+  try { r = await cachedList(`${HUB}/notes`); deviceNotes.saveList(r); }
+  catch (err) {
+    if (!unreachable(err)) return failed(side, err);
+    const kept = deviceNotes.list();
+    r = { notes: kept?.notes || [] };
+    away = kept?.at || 0;
+  }
+  // notes waiting on this device: new ones first among their dates, changed ones with the text kept here
+  const pend = deviceNotes.pending();
+  const onServer = new Set(r.notes.map(n => n.id));
+  const summary = e => ({ id: e.id, title: e.title, notebook: e.notebook, tags: e.tags, created: e.created, modified: e.modified,
+    preview: ((e.body || "").split("\n").find(l => l.trim()) || "").replace(/^[#\s]+|[#\s]+$/g, "").slice(0, 160) });
+  r = { ...r, notes: [...Object.values(pend).filter(e => !onServer.has(e.id)).map(summary),
+                      ...r.notes.map(n => (pend[n.id] ? { ...n, ...summary(pend[n.id]) } : n))].sort((a, b) => b.modified - a.modified) };
   notesCache = r.notes;
-  const filter = h("input", { type: "search", placeholder: "Filter notes…", "aria-label": "Filter notes" });
+  const filter = h("input", { type: "search", placeholder: "Filter… #tag", "aria-label": "Filter notes",
+    title: "Words match the title, first line, notebook and tags. #sop or tag:sop shows only notes with a tag starting with sop. Several words: all must match." });
   const list = h("ul", { class: "note-list" });
+  const byTag = t => { filter.value = "#" + t; draw(); filter.focus(); };
+  const typeSel = h("select", { class: "note-type", "aria-label": "Note type", title: "Only notes of this type",
+    onchange: () => { localStorage.setItem("noteType", typeSel.value); draw(); } },
+    [["", "All notes"], ["daily", "Daily notes"], ["one_on_one", "1:1s"], ["todo", "With open to-dos"], ["note", "Other notes"]]
+      .map(([v, l]) => h("option", { value: v }, l)));
+  typeSel.value = localStorage.getItem("noteType") || "";
   const draw = () => {
-    const f = filter.value.toLowerCase();
-    list.replaceChildren(...r.notes.filter(n => (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f)).map(n =>
+    const match = noteFilter(filter.value), type = typeSel.value;
+    list.replaceChildren(...r.notes.filter(n => match(n) && (!type || (n.types || ["note"]).includes(type))).map(n =>
       h("li", { class: "note-item" + (n.id === currentId ? " selected" : ""), tabindex: 0, "data-id": n.id,
         onpointerdown: () => prefetch(`${HUB}/notes/${encodeURIComponent(n.id)}`),
         onclick: () => go("notes", { id: n.id }), onkeydown: e => { if (e.key === "Enter") go("notes", { id: n.id }); } },
-        h("div", { class: "card-title" }, n.title || "(untitled)"),
+        h("div", { class: "card-title" }, veil(n.title || "(untitled)", hubNoteDocId(n.id), true), pend[n.id] ? " " : null, pendingBadge(pend[n.id])),
         h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)),
-          n.notebook ? h("span", null, n.notebook) : null),
-        n.preview ? h("div", { class: "muted small" }, n.preview) : null)));
+          n.notebook ? h("span", null, n.notebook) : null,
+          ...(n.tags || []).map(t => h("button", { type: "button", class: "tag-chip", title: `Only notes tagged ${t}`,
+            onclick: e => { e.stopPropagation(); byTag(t); } }, "#" + t))),
+        n.preview ? veil(h("div", { class: "muted small" }, n.preview), hubNoteDocId(n.id)) : null)));
     if (!r.notes.length) list.replaceChildren(h("li", { class: "muted small", style: "padding:10px" }, "No notes yet."));
+    else if (!list.children.length) list.replaceChildren(h("li", { class: "muted small", style: "padding:10px" }, "No note matches."));
   };
   filter.addEventListener("input", draw);
   draw();
   side.replaceChildren(
-    h("div", { class: "beta" }, h("b", null, "Beta. "),
-      r.indexed ? "These notes are included in search." : "Notes here are saved on the NAS (Markdown files with history) but not searched yet. Turn that on in Admin when you're ready."),
+    away !== null
+      ? h("div", { class: "offline-note" }, h("b", null, "Can't reach the server. "),
+          away ? `This list is from ${fmtDateTime(away / 1000)}. ` : "",
+          "New notes and changes are kept on this device and saved when the server is back. Only the notes opened here lately open until then.")
+      : "",
     h("div", { class: "row-btns" },
       h("button", { class: "btn primary small", onclick: () => newNote({ title: "", body: "" }) }, "New note"),
       h("button", { class: "btn small", onclick: () => {
         const d = new Date();
         newNote({ title: `Daily ${d.getMonth() + 1}/${d.getDate()}/${String(d.getFullYear()).slice(2)}`, notebook: "Daily Notes", body: DAILY_BODY });
       } }, "New daily note")),
-    h("a", { class: "small", href: "#/notes?preview=1", title: "The Note Station import's dry run, read only" }, "Import preview from Note Station ›"),
-    filter, list);
+    h("div", { class: "note-filters" }, filter, typeSel), list);
 }
 
-// The Note Station import's dry run, read only: the report, the notes worth checking, and each note as it would look
-async function viewImportPreview(params) {
-  const id = params.get("id");
-  if (reuseNotesView("preview", id)) return;
-  const root = h("div", { class: "notes-layout" + (id ? " editing" : "") });
-  listPane.replaceChildren(root);
-  const side = h("aside", { class: "notes-side" }), main = h("section", { class: "notes-main" });
-  root.append(side, main);
-  if (!listCache[`${HUB}/notes-preview`]) loading(side);
-  const noteReq = id ? fetchNote(`${HUB}/notes-preview/${encodeURIComponent(id)}`) : null;  // at the same time as the list
-  noteReq?.catch(() => {});
-  let r;
-  try { r = await cachedList(`${HUB}/notes-preview`); } catch (err) { return failed(side, err); }
-  const back = h("a", { class: "small", href: "#/notes" }, "‹ Back to your notes");
-  if (!r.report) {
-    side.replaceChildren(back, h("p", { class: "muted" }, "No import preview yet. It's made by the importer's dry run (see the README's Where it's going)."));
-    main.replaceChildren();
-    return;
-  }
-  const rep = r.report;
-  const check = new Set((rep.spot_check || []).map(n => n.id));
-  const filter = h("input", { type: "search", placeholder: "Filter imported notes…" });
-  const onlyCheck = h("input", { type: "checkbox" });
-  const list = h("ul", { class: "note-list" });
-  const draw = () => {
-    const f = filter.value.toLowerCase();
-    const shown = r.notes.filter(n => (!onlyCheck.checked || check.has(n.id)) && (n.title + " " + n.preview + " " + n.notebook).toLowerCase().includes(f));
-    list.replaceChildren(...shown.map(n => h("li", { class: "note-item" + (n.id === id ? " selected" : ""), tabindex: 0, "data-id": n.id,
-      onpointerdown: () => prefetch(`${HUB}/notes-preview/${encodeURIComponent(n.id)}`),
-      onclick: () => go("notes", { preview: 1, id: n.id }) },
-      h("div", { class: "card-title" }, n.title || "(untitled)", check.has(n.id) ? h("span", { class: "badge" }, " worth checking") : null),
-      h("div", { class: "meta" }, h("span", null, fmtDateTime(n.modified)), n.notebook ? h("span", null, n.notebook) : null))));
-  };
-  filter.addEventListener("input", draw); onlyCheck.addEventListener("change", draw);
-  draw();
-  const line = (label, v) => h("div", null, h("b", null, label + ": "), v);
-  side.replaceChildren(back,
-    h("div", { class: "beta" }, h("b", null, "Import preview (read only). "), `Made ${fmtDateTime(rep.finished)} from Note Station. Nothing here is searched or changes your notes.`),
-    h("details", { class: "import-report", open: !id },
-      h("summary", null, `${rep.notes} notes · ${rep.new + rep.updated + rep.unchanged} imported`),
-      line("Imported", `${rep.new} new, ${rep.updated} updated, ${rep.unchanged} unchanged`),
-      line("Attachments", `${rep.attachments} copied` + (rep.missing_attachments.length ? `, ${rep.missing_attachments.length} missing` : "")),
-      line("To-dos", `${rep.todos} (added to their notes, or to "To-dos from Note Station")`),
-      line("Skipped", `${rep.encrypted.length} encrypted, ${rep.trashed} in the trash`),
-      rep.encrypted.length ? h("div", { class: "muted small" }, "Encrypted (export these from Note Station yourself): " + rep.encrypted.join(", ")) : null,
-      rep.missing_attachments.length ? h("div", { class: "muted small" }, "Missing attachments: " + rep.missing_attachments.slice(0, 20).join("; ")) : null,
-      rep.edited_since_import.length ? h("div", { class: "muted small" }, "Edited here since the import (left alone): " + rep.edited_since_import.join(", ")) : null,
-      h("div", { class: "muted small" }, "Notes with " + Object.entries(rep.features || {}).map(([k, v]) => `${k} ${v}`).join(", "))),
-    h("label", { class: "inline small" }, onlyCheck, " Only the notes worth checking (tables, images, checklists)"),
-    filter, list);
-  const show = async (noteId, req) => {
-    if (!noteId) return main.replaceChildren(h("div", { class: "empty" }, "Choose a note to see how it would look after the move. Compare it with Note Station."));
-    loading(main);
-    let n;
-    try { n = await (req || fetchNote(`${HUB}/notes-preview/${encodeURIComponent(noteId)}`)); } catch (err) { return failed(main, err); }
-    drawPreviewNote(main, noteId, n);
-  };
-  notesView = { kind: "preview", root, side, show, fresh: () => !!listCache[`${HUB}/notes-preview`] && Date.now() - listCache[`${HUB}/notes-preview`].at < 60000 };
-  return show(id, noteReq);
-}
-
-function drawPreviewNote(main, id, n) {
-  const asText = h("pre", { class: "md-code", hidden: true }, n.body);
-  const rendered = h("div", { class: "note-body md-preview" }, ...renderMarkdown(n.body, null, null, `${API}${HUB}/notes-preview/${encodeURIComponent(id)}/`));
-  main.replaceChildren(
-    h("div", { class: "ed-head" }, h("h2", { class: "page-h" }, n.title || "(untitled)"),
-      h("div", { class: "muted small" }, [n.notebook, (n.tags || []).join(", "), `created ${fmtDateTime(n.created)}`, `changed ${fmtDateTime(n.modified)}`].filter(Boolean).join(" · "))),
-    h("div", { class: "row" }, h("button", { class: "btn small", type: "button", onclick: e => {
-      const show = asText.hidden; asText.hidden = !show; rendered.hidden = show; e.target.textContent = show ? "Show formatted" : "Show the Markdown";
-    } }, "Show the Markdown")),
-    rendered, asText);
-}
 
 async function newNote(data) {
+  const now = Date.now() / 1000, id = newNoteId();
+  const fields = { title: data.title || "", notebook: data.notebook || "", tags: data.tags || [], body: data.body || "" };
   try {
-    const n = await send("POST", `${HUB}/notes`, data);
-    delete listCache[`${HUB}/notes`];
-    go("notes", { id: n.id });
-  } catch (err) { alert(err.message); }
+    const n = await send("POST", `${HUB}/notes`, { ...fields, id, created: now });
+    deviceNotes.copy(n);
+  } catch (err) {
+    if (!unreachable(err)) return alert(err.message);
+    // offline: the note starts on this device and is saved on the server when it's back
+    if (!deviceNotes.put(id, { ...fields, created: now, modified: now, local: true, base: null }))
+      return alert("Can't reach the server, and this browser couldn't keep a new note (its storage is full).");
+  }
+  delete listCache[`${HUB}/notes`];
+  go("notes", { id });
 }
 
 async function openEditor(main, id) {
   loading(main);
-  let n;
-  try { n = await fetchNote(`${HUB}/notes/${encodeURIComponent(id)}`); } catch (err) { return failed(main, err); }
-  let base = n.modified, dirty = false, timer = null, saving = false, conflict = false;
+  if (inFlight.has(id)) await syncing;  // being sent in the background: open what the server then has
+  const kept = deviceNotes.get(id);  // text kept on this device that hasn't reached the server
+  let n, reach = true;
+  try { n = await fetchNote(`${HUB}/notes/${encodeURIComponent(id)}`); deviceNotes.copy(n); }
+  catch (err) {
+    reach = !unreachable(err);
+    const copy = deviceNotes.copyOf(id);
+    if (kept?.local && (err.status === 404 || !reach)) n = { ...kept, files: [] };
+    else if (!reach && (kept || copy)) n = { files: [], ...(copy || { ...kept, modified: kept.base }) };
+    else return failed(main, reach ? err : new Error("Can't reach the server, and this note isn't kept on this device (only the notes opened here lately are). It opens when the server is back."));
+  }
+  const from = kept || n;
+  let base = kept && !kept.local ? kept.base : n.modified, local = !!kept?.local, offline = !reach, keptOk = true;
+  let dirty = false, timer = null, saving = false, conflict = false;
+  const me = { id };
+  const gone = () => noteEditor !== me || !main.isConnected;  // another note or page took its place
+  const notice = !reach
+    ? (local ? "Can't reach the server. This note is only on this device for now; it's saved on the server when it's back."
+      : `Can't reach the server. This is ${kept ? "your text kept on this device" : `the copy kept on this device from ${fmtDateTime(n.modified)}`}; changes are kept here and saved when the server is back.`)
+    : kept ? (local ? "This note hadn't reached the server yet; saving it now." : "Changes made on this device hadn't reached the server; they're back in the editor and being saved.") : "";
+  const offlineBar = h("div", { class: "ed-offline", hidden: !notice }, notice);
   const conflictBar = h("div", { class: "ed-conflict", hidden: true });
   const compare = h("div", { class: "ed-compare", hidden: true });
-  const title = h("input", { class: "ed-title", value: n.title, placeholder: "Title" });
-  const notebook = h("input", { value: n.notebook, placeholder: "Notebook", list: "nb-list" });
-  const tags = h("input", { value: n.tags.join(", "), placeholder: "Tags, comma separated" });
+  const title = h("input", { class: "ed-title", value: from.title, placeholder: "Title" });
+  const notebook = h("input", { value: from.notebook, placeholder: "Notebook", list: "nb-list" });
+  const tags = h("input", { value: (from.tags || []).join(", "), placeholder: "Tags, comma separated" });
   const body = h("textarea", { class: "ed-body", spellcheck: "true", placeholder: "Write in Markdown: # heading, - list, - [ ] to-do, **bold**, paste images…" });
-  body.value = n.body;
-  const status = h("span", { class: "muted small" }, `Saved ${fmtTime(n.modified * 1000)}`);
+  body.value = from.body;
+  const status = h("span", { class: "muted small" }, local ? "Not on the server yet" : offline ? "Kept on this device" : `Saved ${fmtTime(n.modified * 1000)}`);
+  if (route().params.get("id") === id) crumb(from.title || "(untitled)");
+  title.addEventListener("input", () => { if (!gone()) crumb(title.value || "(untitled)"); });
   const preview = h("div", { class: "note-body md-preview" });
   const fileInput = h("input", { type: "file", accept: "image/*,.pdf,.txt,.md,.docx,.xlsx,.pptx", hidden: true });
   let mode = localStorage.getItem("noteMode") || "visual";
@@ -1516,28 +2413,65 @@ async function openEditor(main, id) {
     body.value = lines.join("\n");
     changed();
   };
+  // the editor's text as it would be kept or sent
+  let trail = kept ? [...(kept.trail || []), textMark(kept)] : [];  // marks of the texts written here since the last save
+  const current = () => {
+    const e = { id, title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
+      body: body.value, base, local, created: n.created || Date.now() / 1000, modified: Date.now() / 1000 };
+    const mark = textMark(e);
+    if (trail[trail.length - 1] !== mark) trail = [...trail, mark].slice(-300);
+    return { ...e, trail };
+  };
+  const keep = () => { const e = deviceNotes.put(id, current()); keptOk = !!e; return e; };
+  const notKept = " (not kept on this device: its storage is full; don't close this page)";
   const changed = () => {
     dirty = true; draw(); clearTimeout(timer);
+    keep();
     if (conflict) { status.textContent = "Not saved: choose how to resolve the conflict above"; return; }  // autosave waits
-    status.textContent = "Editing…"; timer = setTimeout(save, 1500);
+    status.textContent = (offline ? "Kept on this device; saved when the server is back" : "Editing…") + (keptOk ? "" : notKept);
+    timer = setTimeout(save, offline ? RETRY_MS : 1500);
   };
+  // Send the text to the server. Once another note or page has taken the editor's place, only what's kept on this
+  // device is sent, once; the background sync (syncNotes) tries again after that.
   async function save() {
-    if (!dirty || saving) return;
-    saving = true; dirty = false; status.textContent = "Saving…";
+    clearTimeout(timer);
+    if ((!dirty && !local) || saving) return;
+    if (inFlight.has(id)) { timer = setTimeout(save, 1000); return; }
+    const left = gone();
+    const sent = left ? deviceNotes.get(id) : keep() || current();
+    if (!sent) { dirty = false; return; }
+    saving = true; dirty = false;
+    if (!offline) { status.textContent = "Saving…"; status.className = "muted small"; }
+    let retry = 0;
     try {
-      const r = await send("PUT", `${HUB}/notes/${encodeURIComponent(id)}`, {
-        title: title.value, notebook: notebook.value, tags: tags.value.split(",").map(t => t.trim()).filter(Boolean),
-        body: body.value, base_modified: base });
-      base = r.modified;
+      const r = await pushNote(sent);
+      base = r.modified; local = false; offline = false;
+      const now = deviceNotes.get(id);
+      if (now && now.rev !== sent.rev && !left) deviceNotes.put(id, { ...now, base, local: false });  // typed while it was sent
+      else deviceNotes.drop(id, now?.rev);
+      deviceNotes.copy(r);
+      offlineBar.hidden = true;
       delete listCache[`${HUB}/notes`];
       status.textContent = `Saved ${fmtTime(r.modified * 1000)}`;
       status.className = "muted small";
+      if (dirty) retry = 1500;
     } catch (err) {
       dirty = true;
-      status.textContent = err.message;
-      status.className = "save-note bad";
-      if (err.status === 409) showConflict();
-    } finally { saving = false; if (dirty && !conflict && status.className !== "save-note bad") { clearTimeout(timer); timer = setTimeout(save, 1500); } }
+      if (unreachable(err)) {
+        offline = true;
+        status.textContent = "Can't reach the server: kept on this device, saved when it's back" + (keptOk ? "" : notKept);
+        status.className = "save-note warn";
+        retry = RETRY_MS;
+      } else {
+        status.textContent = err.message;
+        status.className = "save-note bad";
+        if (err.status === 409 && !err.taken) showConflict();
+      }
+    } finally {
+      saving = false;
+      if (left) dirty = false;
+      else if (retry && !conflict) timer = setTimeout(save, retry);
+    }
   }
 
   // ---- changed elsewhere: show the other version, then keep mine, use theirs, or merge by hand
@@ -1572,6 +2506,7 @@ async function openEditor(main, id) {
     const mine = body.value;
     title.value = other.title; notebook.value = other.notebook; tags.value = other.tags.join(", "); body.value = other.body;
     base = other.modified; conflict = false; dirty = false; conflictBar.hidden = true;
+    deviceNotes.drop(id);
     status.textContent = `Using the version saved ${fmtTime(other.modified * 1000)}`; status.className = "muted small";
     draw();
     showCompare("Your text (not saved)", mine, other.body,
@@ -1601,16 +2536,64 @@ async function openEditor(main, id) {
     body.setRangeText(prefix, start, start, "end");
     body.focus(); changed();
   };
+  // change every line the selection touches: fn(line, index) gives the new line; the lines stay selected
+  const lineRange = () => {  // [start, end) of the whole lines the selection touches
+    const v = body.value, s0 = body.selectionStart, s1 = body.selectionEnd;
+    let end = v.indexOf("\n", s1 > s0 && v[s1 - 1] === "\n" ? s1 - 1 : s1); if (end < 0) end = v.length;
+    return [v.lastIndexOf("\n", s0 - 1) + 1, end];
+  };
+  const eachLine = fn => {
+    const v = body.value, s0 = body.selectionStart, s1 = body.selectionEnd, [start, end] = lineRange();
+    const out = v.slice(start, end).split("\n").map(fn).join("\n");
+    body.setRangeText(out, start, end, "select");
+    if (s0 === s1) body.setSelectionRange(start + out.length, start + out.length);
+    body.focus(); changed();
+  };
+  const LIST = /^(\s*)(?:[-*+] \[[ xX]\] |[-*+] |\d+\. |> )?/;
+  // a list or quote marker on each line; pressing it again where every line has it takes it off
+  const markLines = kind => {
+    const [start, end] = lineRange();
+    const has = { bullet: /^\s*[-*+] (?!\[[ xX]\] )/, numbered: /^\s*\d+\. /, todo: /^\s*[-*+] \[[ xX]\] /, quote: /^\s*> / }[kind];
+    const lines = body.value.slice(start, end).split("\n");
+    const off = lines.every(l => !l.trim() || has.test(l));
+    let n = 0;
+    eachLine(l => {
+      if (!l.trim() && lines.length > 1) return l;
+      const [, indent] = l.match(LIST); const text = l.replace(LIST, "");
+      if (off) return indent + text;
+      return indent + { bullet: "- ", numbered: `${++n}. `, todo: "- [ ] ", quote: "> " }[kind] + text;
+    });
+  };
+  const headingLines = level => eachLine(l => (level ? "#".repeat(level) + " " : "") + l.replace(/^#{1,6}\s+/, ""));
+  const indentLines = out => eachLine(l => out ? l.replace(/^( {1,2}|\t)/, "") : (l.trim() ? "  " + l : l));
+  const block = (text, own = false) => {  // on lines of its own
+    const v = body.value, s0 = body.selectionStart, s1 = body.selectionEnd;
+    const before = s0 && v[s0 - 1] !== "\n" ? "\n\n" : (s0 > 1 && v[s0 - 2] !== "\n" ? "\n" : "");
+    body.setRangeText(before + text + (v[s1] === "\n" || own ? "\n" : "\n\n"), s0, s1, "end");
+    body.focus(); changed();
+  };
+  const codeBlock = () => { const sel = body.value.slice(body.selectionStart, body.selectionEnd); block("```\n" + (sel || "code") + "\n```"); };
+  const stamp = () => new Date().toLocaleString([], { weekday: "short", month: "numeric", day: "numeric", year: "2-digit", hour: "numeric", minute: "2-digit" });
   async function uploadFile(file) {
+    if (local) await save();  // the server needs the note before its files
+    if (local) {
+      status.textContent = "Pictures and files need the server: add them when it's back";
+      status.className = "save-note warn";
+      return null;
+    }
     status.textContent = `Uploading ${file.name}…`;
     try {
       const res = await fetch(`${API}${HUB}/notes/${encodeURIComponent(id)}/files?name=${encodeURIComponent(file.name.replace(/[^\w.\- ]+/g, "_") || "pasted.png")}`,
-        { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
+        { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream", "X-Client-Id": CLIENT_ID } });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "upload failed");
       status.textContent = "Uploaded";
       return { name: data.name, link: `files/${encodeURIComponent(data.name)}` };
-    } catch (err) { status.textContent = err.message; status.className = "save-note bad"; return null; }
+    } catch (err) {
+      status.textContent = unreachable(err) ? "Pictures and files need the server: add them when it's back" : err.message;
+      status.className = "save-note bad";
+      return null;
+    }
   }
   async function upload(file) {
     const r = await uploadFile(file);
@@ -1628,6 +2611,16 @@ async function openEditor(main, id) {
   });
   body.addEventListener("keydown", e => {
     if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); clearTimeout(timer); save(); }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && ["b", "i", "k"].includes(e.key.toLowerCase())) {
+      e.preventDefault();
+      ({ b: () => insert("**", "**", "bold"), i: () => insert("_", "_", "italic"), k: () => insert("[", "](https://)", "text") })[e.key.toLowerCase()]();
+    }
+    // Tab indents list lines (or any selected lines), Shift+Tab takes the indent off; elsewhere Tab moves on as usual
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey) {
+      const v = body.value, start = v.lastIndexOf("\n", body.selectionStart - 1) + 1;
+      const many = v.slice(body.selectionStart, body.selectionEnd).includes("\n");
+      if (many || /^\s*([-*+] |\d+\. )/.test(v.slice(start))) { e.preventDefault(); indentLines(e.shiftKey); }
+    }
     if (e.key === "Enter") {
       // continue lists and checklists on Enter
       const s0 = body.selectionStart;
@@ -1648,39 +2641,93 @@ async function openEditor(main, id) {
     fileInput.value = "";
   });
   visualHost.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); clearTimeout(timer); save(); } });
-  window.onbeforeunload = () => (dirty ? "You have unsaved changes." : undefined);
+  // Links open with Ctrl+click (⌘+click on a Mac); a plain click still places the cursor to edit the link's text
+  const openLink = url => window.open(url, "_blank", "noopener,noreferrer");
+  visualHost.addEventListener("click", e => {
+    const a = e.target.closest?.("a[href]");
+    if (!a || !(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault(); e.stopPropagation(); openLink(a.href);
+  }, true);
+  visualHost.addEventListener("mouseover", e => {  // the hint goes on the frame: the editor redraws a link that's changed
+    const a = e.target.closest?.("a[href]");
+    const tip = a ? `${a.getAttribute("href")}\n${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl"}+click to open` : "";
+    if (visualHost.title !== tip) visualHost.title = tip;
+  });
+  body.addEventListener("click", e => {  // Markdown mode: the web address under the cursor
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const at = body.selectionStart, text = body.value;
+    for (const m of text.matchAll(/https?:\/\/[^\s<>()\[\]"']+/g))
+      if (m.index <= at && at <= m.index + m[0].length) { e.preventDefault(); return openLink(m[0].replace(/[.,;:!?]+$/, "")); }
+  });
+  // the text is kept on this device as it changes, so closing the page loses nothing unless that failed
+  window.onbeforeunload = () => (dirty && !keptOk ? "You have unsaved changes." : undefined);
+  noteEditor = Object.assign(me, { active: () => !gone(), unsaved: () => dirty, retry: () => { if (dirty && !conflict && !saving) save(); } });
+  syncPill();
 
   const modeBtns = h("div", { class: "seg" }, [["visual", "Visual"], ["edit", "Markdown"], ["split", "Both"], ["preview", "Preview"]].map(([m, label]) =>
     h("button", { type: "button", "data-mode": m, title: { visual: "Edit formatted text (saved as Markdown)", edit: "Edit the Markdown", split: "Markdown and preview side by side", preview: "Read only" }[m],
       onclick: () => { mode = m; localStorage.setItem("noteMode", m); draw(); if (m === "visual") ensureVisual().then(v => v.focus()).catch(() => {}); } }, label)));
-  const tool = (label, title, md, visual) => h("button", { class: "btn small tool", type: "button", title,
-    onclick: () => (mode === "visual" && vis ? visual() : md()) }, label);
+  // pressing one leaves the cursor in the text (no focus taken), so typing goes on right after, e.g. in bold
+  const tool = (label, title, md, visual) => h("button", { class: "btn small tool", type: "button", title, onmousedown: e => e.preventDefault(),
+    onclick: () => { if (mode !== "visual" || !vis) return md(); visual(); vis.focus(); } }, label);
   const askLink = () => { const href = prompt("Link address", "https://"); return href && /^(https?:|mailto:|files\/)/.test(href) ? href : null; };
+  const textStyle = h("select", { class: "tool-select", title: "Text style", "aria-label": "Text style", onmousedown: e => e.stopPropagation(),
+    onchange: () => {
+      const level = +textStyle.value; textStyle.value = "";
+      if (mode !== "visual" || !vis) return headingLines(level);
+      level ? vis.run("heading", level) : vis.run("paragraph"); vis.focus();
+    } }, [["", "Style"], ["0", "Normal text"], ["1", "Title (H1)"], ["2", "Heading (H2)"], ["3", "Subheading (H3)"], ["4", "Small heading (H4)"]].map(([v, l]) => h("option", { value: v, hidden: !v }, l)));
+  const sep = () => h("span", { class: "tool-sep", "aria-hidden": "true" });
   const toolbar = h("div", { class: "ed-toolbar" },
-    tool("H", "Heading", () => lineStart("## "), () => vis.run("heading", 2)),
-    tool("B", "Bold", () => insert("**", "**", "bold"), () => vis.run("bold")),
-    tool("I", "Italic", () => insert("_", "_", "italic"), () => vis.run("italic")),
-    tool("☐", "To-do", () => lineStart("- [ ] "), () => vis.run("todo")),
-    tool("•", "Bullet", () => lineStart("- "), () => vis.run("bullet")),
-    tool("🔗", "Link", () => insert("[", "](https://)", "text"), () => { const href = askLink(); if (href) vis.run("link", { href }); }),
+    textStyle,
+    tool("B", "Bold (Ctrl+B)", () => insert("**", "**", "bold"), () => vis.run("bold")),
+    tool("I", "Italic (Ctrl+I)", () => insert("_", "_", "italic"), () => vis.run("italic")),
+    tool(h("s", null, "S"), "Strikethrough", () => insert("~~", "~~", "text"), () => vis.run("strike")),
+    tool("</>", "Code (inline)", () => insert("`", "`", "code"), () => vis.run("code")),
+    sep(),
+    tool("•", "Bulleted list", () => markLines("bullet"), () => vis.run("bullet")),
+    tool("1.", "Numbered list", () => markLines("numbered"), () => vis.run("ordered")),
+    tool("☐", "To-do", () => markLines("todo"), () => vis.run("todo")),
+    tool("⇤", "Outdent (Shift+Tab)", () => indentLines(true), () => vis.run("outdent")),
+    tool("⇥", "Indent (Tab)", () => indentLines(false), () => vis.run("indent")),
+    sep(),
+    tool("❝", "Quote", () => markLines("quote"), () => vis.run("quote")),
+    tool("{ }", "Code block", codeBlock, () => vis.run("codeblock")),
+    tool("⊞", "Table", () => block("| Column | Column |\n| --- | --- |\n|  |  |"), () => vis.run("table")),
+    tool("―", "Divider", () => block("---", true), () => vis.run("divider")),
+    tool("📅", "Insert the date and time", () => insert(stamp()), () => vis.insertText(stamp())),
+    sep(),
+    tool("🔗", "Link (Ctrl+K)", () => insert("[", "](https://)", "text"), () => { const href = askLink(); if (href) vis.run("link", { href }); }),
     tool("🖼", "Image or file", () => fileInput.click(), () => fileInput.click()),
-    h("span", { class: "grow" }), modeBtns);
+    h("span", { class: "ed-status", role: "status" }, status), modeBtns);  // here it's in view however long the note is
   panes.append(body, preview, visualHost);
   main.replaceChildren(
     h("div", { class: "ed-head" },
       h("button", { class: "btn small back", onclick: () => go("notes", {}) }, "‹ Notes"),
-      title,
-      h("div", { class: "ed-meta" }, notebook, tags, status,
+      veil(title, hubNoteDocId(id), true),
+      h("div", { class: "ed-meta" }, notebook, tags,
+        n.edited_by === "claude" ? h("span", { class: "badge", title: "The last change came from Claude through the MCP tools; History has the version before it" }, "last change by Claude") : null,
         h("button", { class: "btn small", onclick: () => showHistory(main, id, body, changed) }, "History"),
         h("button", { class: "btn small", onclick: async () => {
+          if (local) {  // only on this device: nothing to tell the server
+            if (!confirm("Delete this note? It hasn't reached the server, so it can't be brought back.")) return;
+            dirty = false; clearTimeout(timer); deviceNotes.drop(id); go("notes", {});
+            return;
+          }
           if (!confirm("Move this note to the trash? (It stays in the notes folder's .trash.)")) return;
-          try { dirty = false; await send("DELETE", `${HUB}/notes/${encodeURIComponent(id)}`); delete listCache[`${HUB}/notes`]; go("notes", {}); }
-          catch (err) { alert(err.message); }
+          const was = dirty;
+          try {
+            dirty = false; clearTimeout(timer);
+            await send("DELETE", `${HUB}/notes/${encodeURIComponent(id)}`);
+            deviceNotes.drop(id); deviceNotes.forget(id);
+            delete listCache[`${HUB}/notes`]; go("notes", {});
+          } catch (err) { dirty = was; alert(unreachable(err) ? "Can't reach the server: delete it when it's back." : err.message); }
         } }, "Delete"))),
     h("datalist", { id: "nb-list" }, [...new Set((notesCache || []).map(x => x.notebook).filter(Boolean))].map(v => h("option", { value: v }))),
-    conflictBar, toolbar, fileInput, panes, compare);
+    offlineBar, conflictBar, toolbar, fileInput, veil(panes, hubNoteDocId(id)), compare);
   draw();
-  if (!n.body && !n.title) title.focus(); else body.focus();
+  if (!from.body && !from.title) title.focus(); else body.focus();
+  if (kept) { dirty = true; if (reach) save(); else timer = setTimeout(save, RETRY_MS); }  // kept text: send it
 }
 
 // Lines of b compared with a: [" ", line] in both, ["+", line] only in b, ["-", line] only in a (in reading order)
@@ -1722,9 +2769,201 @@ async function showHistory(main, id, body, changed) {
     view.replaceChildren(h("div", { class: "row-btns" },
       h("button", { class: "btn primary small", onclick: () => { body.value = ver.body; changed(); box.remove(); } }, "Restore this version")),
       ...renderMarkdown(ver.body, id));
-  } }, fmtDateTime(v.saved))));
+  } }, fmtDateTime(v.saved), v.by === "claude" ? h("span", { class: "badge", title: "Saved by Claude through the MCP tools" }, " by Claude") : null,
+    v.token ? h("span", { class: "badge", title: `Saved with the access token ${v.token} (Settings › Tokens)` }, v.token_name || v.token) : null)));
   box.append(h("div", { class: "history-panel" }, h("div", { class: "history-cols" }, list, view)));
   document.body.append(box);
+}
+
+// ---------------------------------------------------------------- Settings › System: what is happening right now
+// One screen for the whole pipeline (sources → hub → search index → enrichment) and the GPU PC that does the AI work.
+// It refreshes every 5 seconds while it is open.
+
+const PC_STATES = {
+  awake: ["okb", "Awake", "Checking in and taking AI jobs."],
+  waking: ["meaning", "Waking", "A wake packet went out; AI work is held for the PC."],
+  asleep: ["", "Asleep", "No agent is checking in. Work waiting for it wakes it."],
+  "no answer": ["warn", "No answer", "The PC didn't check in after the last wake; work falls back until the next try."],
+  off: ["", "Wake-on-LAN off", "Work runs on the fallback when the PC isn't checking in."],
+};
+
+function dot(kind) { return h("span", { class: "sys-dot " + kind }); }
+function secs(n) { return n == null ? "" : n < 90 ? `${n}s` : n < 5400 ? `${Math.round(n / 60)} min` : `${Math.round(n / 3600)} h`; }
+
+function systemStage(title, kind, lines) {
+  return h("section", { class: "sys-stage" }, h("h3", null, dot(kind), title), ...lines);
+}
+
+function systemPipeline(hub, idx, enr) {
+  const conns = (hub && hub.connectors) || [];
+  const bad = conns.filter(c => c.ok === 0);
+  const sources = systemStage("Sources", bad.length ? "warn" : "ok", [
+    h("div", { class: "muted small" }, `${conns.length} connectors · ${(hub && hub.collectors || []).length} collectors`),
+    h("ul", { class: "sys-list" }, conns.map(c => h("li", null,
+      dot(c.ok === 0 ? "warn" : c.ok === 1 || c.items ? "ok" : ""), h("b", null, c.name), " ",
+      h("span", { class: "muted small" }, c.ok === 0 ? (c.message || "error") : `last ${c.last_run ? "run " + ago(c.last_run) : c.last_received ? "item " + ago(c.last_received) : "run: never"}`)))),
+    (hub && hub.collectors || []).length ? h("div", { class: "muted small" }, "Collectors: ", (hub.collectors).map(c => `${c.name} (seen ${ago(c.last_seen)})`).join(", ")) : null]);
+
+  const hubStage = systemStage("Hub", hub ? "ok" : "bad", hub
+    ? [h("div", null, `${num(hub.notes)} notes in the note store`), h("div", { class: "muted small" }, hub.snapshot ? "Publishing snapshots for the search index" : "No snapshot published yet")]
+    : [h("div", { class: "error" }, "Not reachable")]);
+
+  let idxLines = [h("div", { class: "error" }, "Not reachable")], idxKind = "bad";
+  if (idx) {
+    const m = (idx.snapshot || "").match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})/);
+    const age = m ? Math.round((Date.now() - Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])) / 1000) : null;
+    idxKind = "ok";
+    idxLines = [h("div", null, `${num(idx.notes)} notes · ${num(idx.sections)} sections`),
+      h("div", { class: "muted small" }, `Last change picked up ${age == null ? "?" : secs(age) + " ago"} · ${num(idx.with_meaning_search)} sections with meaning search`)];
+  }
+  const idxStage = systemStage("Search index", idxKind, idxLines);
+
+  let enrStage;
+  if (!enr) enrStage = systemStage("Enrichment", "bad", [h("div", { class: "error" }, "Not reachable")]);
+  else {
+    const rows = OPS.filter(([n]) => enr.enrichers[n]).map(([n, label]) => {
+      const s = enr.enrichers[n];
+      const state = !s.enabled ? h("span", { class: "muted" }, "off")
+        : s.waiting ? h("span", { class: "badge meaning" }, "waiting for GPU PC")
+        : s.current ? h("span", { class: "badge okb" }, "working")
+        : s.pending ? h("span", { class: "badge" }, `${num(s.pending)} queued`)
+        : h("span", { class: "muted" }, "up to date");
+      return h("tr", null, h("td", null, label.replace(/ \(.*\)$/, "")), h("td", null, state),
+        h("td", { class: "n" }, s.enabled && s.pending ? num(s.pending) : ""),
+        h("td", { class: "n" }, num(s.processed_last_hour)),
+        h("td", { class: "n" }, s.failed ? h("span", { title: s.last_error || "" }, num(s.failed)) : ""));
+    });
+    const eps = enr.ollama.endpoints.map(e => h("span", { class: "sys-ep" }, dot(e.healthy ? "ok" : e.healthy === false ? "" : ""), e.name,
+      h("span", { class: "muted small" }, ` ${e.type}${e.healthy ? "" : e.last_error ? " · " + e.last_error : ""}`)));
+    const busy = Object.values(enr.enrichers).some(s => s.current);
+    const failing = Object.values(enr.enrichers).some(s => s.enabled && s.last_error && s.failed);
+    enrStage = systemStage("Enrichment", failing ? "warn" : "ok", [
+      h("div", { class: "muted small" }, busy ? "Working" : "Idle", enr.last_publish_seconds_ago != null ? ` · results published ${secs(enr.last_publish_seconds_ago)} ago` : ""),
+      h("table", { class: "grid sys-grid" }, h("thead", null, h("tr", null, ["Step", "Now", "Queued", "Last hour", "Failed"].map(t => h("th", null, t)))), h("tbody", null, rows)),
+      h("div", { class: "sys-eps" }, h("span", { class: "muted small" }, "AI endpoints, in order: "), eps)]);
+  }
+  return h("div", { class: "sys-flow" }, sources, h("div", { class: "sys-arrow" }, "→"), hubStage, h("div", { class: "sys-arrow" }, "→"), idxStage, h("div", { class: "sys-arrow" }, "→"), enrStage);
+}
+
+function systemGpu(enr, redraw) {
+  const g = enr && enr.gpu;
+  if (!g) return card("GPU PC", "", h("div", { class: "error" }, "The enricher isn't reachable."));
+  const w = g.wake || { state: "off", settings: {} };
+  const [cls, label, explain] = PC_STATES[w.state] || ["", w.state, ""];
+  const extra = w.state === "waking" && w.waiting_seconds != null ? ` (${secs(w.waiting_seconds)} so far, waits up to ${secs(w.settings.wait_seconds)})`
+    : w.state === "no answer" && w.retry_in_seconds != null ? ` Next try in ${secs(w.retry_in_seconds)}.` : "";
+  const agents = Object.entries(g.agent_details || {}).map(([name, a]) => {
+    const t = a.today || {};
+    const models = (a.models || []).map(m => m.name + (m.vram_mb ? ` (${(m.vram_mb / 1024).toFixed(1)} GB)` : "")).join(", ");
+    const run = (a.running || [])[0];
+    return h("div", { class: "sys-agent" },
+      h("div", null, h("b", null, name), h("span", { class: "muted small" }, ` · last check-in ${secs(a.seen_seconds_ago)} ago${a.gpu ? " · " + a.gpu : ""}${a.engine ? " · " + a.engine : a.ollama ? " · Ollama " + a.ollama : ""}${a.version ? "" : " · old agent: update agent.py for more detail"}`)),
+      h("div", { class: "small" }, run ? `Running a ${run.model} job (${secs(run.seconds)})` : "Not running a job",
+        models ? ` · loaded: ${models}` : a.version ? " · no model loaded" : ""),
+      h("div", { class: "muted small" }, `Today: ${num(t.jobs)} jobs${t.failed ? `, ${num(t.failed)} failed` : ""}, ${secs(t.seconds || 0)} of work`,
+        t.last ? ` · last: ${t.last.model}, ${t.last.seconds}s, ${ago(t.last.at)}` : ""));
+  });
+  const events = (g.events || []).slice().reverse().slice(0, 12).map(e => h("li", null, h("span", { class: "muted small" }, new Date(e.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })), " ", e.text));
+  const note = h("span", { class: "save-note" });
+  const wakeBtn = h("button", { class: "btn small", onclick: async () => {
+    try { await send("POST", "/admin/wake", {}); flash(note, "Wake packet sent"); redraw(); } catch (err) { flash(note, err.message, false); }
+  } }, "Wake now");
+  return card("GPU PC", "The machine that runs local AI work (summaries, link summaries, the sensitive check; image descriptions run in the cloud). A PC can sleep when idle; the NAS wakes it when work is waiting.",
+    h("div", { class: "sys-pc" }, h("span", { class: "badge " + cls }, label), " ", h("span", { class: "muted" }, explain + extra), " ", w.settings.mac ? wakeBtn : null, note),
+    g.has_agent_endpoint ? null : h("p", { class: "error" }, "There's no agent endpoint in AI models › AI endpoints, so no work is sent to a PC."),
+    agents.length ? agents : h("p", { class: "muted small" }, "No agent has checked in since the enricher started."),
+    jobQueue(g, redraw),
+    events.length ? h("details", { class: "sys-events", open: true }, h("summary", null, "Recent"), h("ul", null, events)) : null,
+    wakeSettings(w));
+}
+
+// The job broker: every AI job waiting for or running on the GPU PC, with what holds it up, and the controls
+function jobQueue(g, redraw) {
+  const note = h("span", { class: "save-note" });
+  const act = (method, path, body, done) => async () => {
+    try { const r = await send(method, path, body); flash(note, done(r || {})); redraw(); } catch (err) { flash(note, err.message, false); }
+  };
+  const jobs = g.jobs || [];
+  const rows = jobs.map(j => h("tr", null,
+    h("td", null, j.state === "running" ? h("span", { class: "badge okb" }, "running") : `#${j.position + 1}`),
+    h("td", null, h("div", null, j.purpose || "job", h("span", { class: "muted small" }, ` · ${j.submitter}`)), h("div", { class: "muted small" }, j.model)),
+    h("td", { class: "small" }, j.state === "running" ? `on ${j.agent} for ${secs(j.running_seconds)}` : j.blocked_by),
+    h("td", { class: "n small" }, secs(j.waited_seconds)),
+    h("td", null, h("button", { class: "linkish small", title: j.state === "running" ? "Stop waiting for it (the PC still finishes it)" : "Remove it from the queue",
+      onclick: act("DELETE", `/admin/broker/jobs/${j.id}`, undefined, () => "Cancelled") }, "Cancel"))));
+  const queued = jobs.filter(j => j.state === "queued").length;
+  return h("div", { class: "sys-queue" },
+    h("div", { class: "row" }, h("b", null, "Job queue"),
+      h("span", { class: "muted small" }, `${num(queued)} queued · ${num(g.running_jobs)} running · ${num(g.completed_jobs)} done · ${num(g.cancelled_jobs)} cancelled since the enricher started`),
+      g.paused ? h("span", { class: "badge warn" }, "paused") : null,
+      h("button", { class: "btn small", onclick: act("POST", "/admin/broker/pause", { paused: !g.paused }, r => r.paused ? "Paused" : "Resumed"),
+        title: g.paused ? "Let the PC take jobs again" : "Stop giving jobs to the PC; the enricher's work falls back to the NAS" }, g.paused ? "Resume" : "Pause"),
+      queued ? h("button", { class: "btn small", onclick: () => confirm(`Remove all ${queued} queued jobs?`) && act("POST", "/admin/broker/clear", {}, r => `Cleared ${r.cleared}`)() }, "Clear queue") : null,
+      note),
+    rows.length ? h("table", { class: "grid sys-grid" }, h("thead", null, h("tr", null, ["", "Job", "Waiting on", "Age", ""].map(t => h("th", null, t)))), h("tbody", null, rows))
+      : h("p", { class: "muted small" }, "Nothing queued."));
+}
+
+function wakeSettings(w) {
+  const s = w.settings || {};
+  const on = h("input", { type: "checkbox", checked: !!s.enabled });
+  const mac = h("input", { value: s.mac || "", placeholder: "00:11:22:33:44:55", size: 18 });
+  const bcast = h("input", { value: s.broadcast || "", placeholder: "192.168.1.255", size: 15 });
+  const wait = h("input", { type: "number", min: 10, max: 3600, value: s.wait_seconds, style: "width:5em" });
+  const retry = h("input", { type: "number", min: 1, max: 1440, value: s.retry_minutes, style: "width:4em" });
+  const fb = h("select", null, Object.entries(w.fallbacks || {}).map(([k, v]) => h("option", { value: k, selected: k === s.fallback }, v)));
+  const note = h("span", { class: "save-note" });
+  const save = h("button", { class: "btn small", onclick: async () => {
+    try {
+      await send("PATCH", "/admin/config/wake", { enabled: on.checked, mac: mac.value.trim(), broadcast: bcast.value.trim(),
+        wait_seconds: +wait.value, retry_minutes: +retry.value, fallback: fb.value });
+      flash(note, "Saved");
+    } catch (err) { flash(note, err.message, false); }
+  } }, "Save");
+  return h("details", { class: "sys-wake", open: !s.mac },
+    h("summary", null, "Wake-on-LAN settings"),
+    h("p", { class: "muted small" }, "offload/install-windows.ps1 or install-linux.sh on the PC prints the two addresses. While the PC wakes, AI work waits for it; after the wait it runs on the fallback below."),
+    h("div", { class: "row" }, h("label", null, on, " Wake the PC when AI work is waiting")),
+    h("div", { class: "row" }, h("label", null, "Network-card address ", mac), h("label", null, "Broadcast address ", bcast)),
+    h("div", { class: "row" }, h("label", null, "Wait up to ", wait, " seconds"), h("label", null, "After no answer, try again in ", retry, " min")),
+    h("div", { class: "row" }, h("label", null, "When the PC isn't there, run AI work on ", fb)),
+    h("div", { class: "row" }, save, note));
+}
+
+async function systemCard(root, nav) {
+  const body = h("div");
+  let timer = null, editing = false;
+  const draw = async () => {
+    if (timer && !document.body.contains(body)) return clearInterval(timer);  // the page was left
+    // don't replace the settings form while it's being edited
+    if (editing || body.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
+    const [hub, idx, enr] = await Promise.all([api(`${HUB}/admin`).catch(() => null), api("/status").catch(() => null), api("/admin/status").catch(() => null)]);
+    const openWake = body.querySelector(".sys-wake")?.open;
+    body.replaceChildren(
+      card("Pipeline", "Where your notes go: collectors send them to the hub, the search index picks them up, and enrichment adds summaries, meaning search and the sensitive check. Refreshes every 5 seconds.",
+        systemPipeline(hub, idx, enr)),
+      systemGpu(enr, draw), moduleSettingsCard(hub));
+    if (openWake !== undefined) { const d = body.querySelector(".sys-wake"); if (d) d.open = openWake; }
+  };
+  body.addEventListener("focusin", () => { editing = true; });
+  body.addEventListener("focusout", () => { editing = false; });
+  await draw();
+  timer = setInterval(draw, 5000);
+  return body;
+}
+
+// Settings › System: the modules' limits (catalog traversal depth and size, ...), shared by everyone
+function moduleSettingsCard(hub) {
+  const rows = (hub && hub.module_settings) || [];
+  if (!rows.length) return "";
+  const note = h("span", { class: "save-note" });
+  const inputs = rows.map(r => [r, h("input", { type: "number", min: r.min, max: r.max, value: hub.settings[r.key], style: "width:6em" })]);
+  return card("Modules", "Limits of the modules that run. Shared by everyone.",
+    ...inputs.map(([r, input]) => h("div", { class: "row" }, h("label", null, `${r.label} (${r.min}-${r.max})`, input))),
+    h("div", { class: "row" }, h("button", { class: "btn primary small", onclick: async () => {
+      try { await send("PATCH", `${HUB}/admin/settings`, Object.fromEntries(inputs.map(([r, i]) => [r.key, Number(i.value)]))); flash(note, "Saved"); }
+      catch (err) { flash(note, err.message, false); }
+    } }, "Save"), note));
 }
 
 // ---------------------------------------------------------------- admin: sources and connectors (hub)
@@ -1744,29 +2983,48 @@ async function sourcesCard() {
   catch (err) { return card("Sources and connectors", null, h("div", { class: "error" }, err.message)); }
   const s = hub.settings;
   const note = h("span", { class: "save-note" });
-  const toggleNotes = h("input", { type: "checkbox", checked: s.index_notes, onchange: async e => {
-    try { await send("PATCH", `${HUB}/admin/settings`, { index_notes: e.target.checked }); flash(note, "Saved"); }
+  const toggle = key => h("input", { type: "checkbox", checked: s[key], onchange: async e => {
+    try { await send("PATCH", `${HUB}/admin/settings`, { [key]: e.target.checked }); flash(note, "Saved"); }
     catch (err) { flash(note, err.message, false); e.target.checked = !e.target.checked; }
   } });
+  const toggleStation = toggle("index_note_station");
+  const toggleWrite = toggle("mcp_write_notes"), toggleFocus = toggle("mcp_focus_actions");
+  const perHour = h("input", { type: "number", min: 0, max: 1000, step: 1, style: "width:5em", value: s.mcp_writes_per_hour,
+    onchange: async e => {
+      const v = Number(e.target.value);
+      try { await send("PATCH", `${HUB}/admin/settings`, { mcp_writes_per_hour: v }); s.mcp_writes_per_hour = v; flash(note, "Saved"); }
+      catch (err) { flash(note, err.message, false); e.target.value = s.mcp_writes_per_hour; }
+    } });
   const editor = h("div");
   let repos = [];
   try { repos = (await api(`${HUB}/admin/repos`)).repos; } catch { /* shown per connector as none */ }
   const rows = hub.connectors.map(c => connectorRow(c, hub, editor, s, repos));
   // repositories whose connector was deleted
   const names = new Set(hub.connectors.map(c => c.name));
-  const orphans = repos.filter(r => !names.has(r.connector));
+  const orphans = repos.filter(r => r.mine && !names.has(r.connector));
+  const others = repos.filter(r => !r.mine);  // found by someone else's connector in one of your organizations
   const collectors = hub.collectors.length
-    ? hub.collectors.map(c => h("div", { class: "muted small" }, `${c.name}: last checked in ${ago(c.last_seen)} · ${c.platform || "unknown system"}`))
+    ? hub.collectors.map(c => h("div", { class: "muted small" }, `${c.name}: last checked in ${ago(c.last_seen)} · ${c.platform || "unknown system"}`,
+        c.status && c.status.update_needed ? h("div", { class: "badge sev-major" }, "Update needed: " + c.status.summary.replace(/^[^:]*:\s*/, "")) : null))
     : [h("div", { class: "muted small" }, "No collector has checked in yet.")];
   return card("Sources and connectors",
     "Connectors pull email, calendar, Teams chats, meeting transcripts, Confluence pages and Azure DevOps items into search. Each runs on a collector: \"nas\" (the container on the NAS) or another computer such as your work PC. Sign-in prompts appear here.",
-    h("div", { class: "row" }, h("label", { class: "inline" }, toggleNotes, " Search the new notes (beta Notes tab)"), note),
+    hub.user && hub.user.admin ? h("div", { class: "row" }, h("label", { class: "inline", title: "Off: Note Station is no longer read, and its notes leave search (for everyone) within a few minutes. On again: they are read and searched again." },
+      toggleStation, " Search Note Station notes")) : null,
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: create notes, add to them, change exact passages and attach files. Never delete; every change is in the note's history, marked \"by Claude\"; limited per hour (below)." },
+      toggleWrite, " Let Claude write notes (Notes tab only; never deletes)"), note),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Through the MCP tools: mark Focus items done, snooze, pin or set their priority, and add notes about what you did. Each change is in the change log; limited per hour (below)." },
+      toggleFocus, " Let Claude change Focus items (done, snooze, pin, priority, notes)")),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "One limit for everything Claude changes through the MCP tools: notes, Focus items and recorded reviews. When it's reached, Claude is told to try again later. Your own changes are never counted. 0 stops all changes from Claude." },
+      "Claude may make at most ", perHour, " changes an hour")),
     h("h3", { class: "sub-h" }, "Collectors"), ...collectors,
     collectorSetup(hub),
     h("h3", { class: "sub-h" }, "Connectors"),
     rows.length ? h("div", { class: "conn-list" }, rows) : h("p", { class: "muted" }, "No connectors yet."),
     orphans.length ? h("details", { class: "conn-repos" }, h("summary", null, `Repositories from removed connectors (${num(orphans.length)})`),
       reposPanel(orphans, repos)) : null,
+    others.length ? h("details", { class: "conn-repos" }, h("summary", null, `Repositories others in your organizations found (${num(others.length)})`),
+      reposPanel(others, repos)) : null,
     h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => connectorForm(editor, hub, null) }, "Add a connector")),
     editor,
     h("h3", { class: "sub-h" }, "Recently received"), await recentItems());
@@ -1795,7 +3053,7 @@ function connectorRow(c, hub, editor, settings, repos = []) {
       : h("details", { class: "conn-repos", open: !!choose },
           h("summary", null, choose ? h("b", null, `Repositories: ${num(rc.found)} found, none chosen yet`) : `Repositories · ${num(rc.chosen)} of ${num(rc.found)} collected`),
           choose ? h("div", { class: "alert info" }, "Nothing is collected from them until you tick the ones you want.") : null,
-          reposPanel(repos.filter(r => r.connector === c.name), repos))) : null,
+          reposPanel(repos.filter(r => r.mine && r.connector === c.name), repos))) : null,
     h("div", { class: "row" },
       h("label", { class: "inline" }, h("input", { type: "checkbox", checked: searched, onchange: async e => {
         try { await send("PATCH", `${HUB}/admin/settings`, { index_connectors: { [c.name]: e.target.checked } }); flash(note, "Saved"); }
@@ -1917,7 +3175,12 @@ function connectorForm(editor, hub, existing) {
       ...Object.entries(t.settings).map(([k, def]) => {
         const v = current[k] ?? def;
         let input;
-        if (typeof def === "boolean") input = h("input", { type: "checkbox", checked: v });
+        if (k === "organization") {  // required: its members will see this connector's code
+          const orgs = hub.orgs || [], pick = v || (orgs.length === 1 ? orgs[0].id : 0);
+          input = h("select", null, h("option", { value: 0, disabled: true, selected: !pick }, "Choose an organization"),
+            orgs.map(o => h("option", { value: o.id, selected: o.id === pick }, `${o.name}${o.role === "admin" ? "" : " (member)"}`)));
+        }
+        else if (typeof def === "boolean") input = h("input", { type: "checkbox", checked: v });
         else if (Array.isArray(def)) input = h("input", { value: v.join(", "), size: 40 });
         else if (typeof def === "number") input = h("input", { type: "number", value: v });
         else input = h("input", { value: v, size: 40 });
@@ -1982,85 +3245,67 @@ async function recentItems() {
   } catch (err) { return h("p", { class: "error" }, err.message); }
 }
 
-// ---------------------------------------------------------------- code search
+// ---------------------------------------------------------------- admin: organizations
 
-let repoCache = null;
-
-async function viewCode(params) {
-  const q = params.get("q") || "", repo = params.get("repo") || "", path = params.get("path") || "", language = params.get("lang") || "";
-  if (!repoCache) repoCache = await api("/repos").then(r => r.repos).catch(() => []);
-  const input = h("input", { type: "search", name: "q", value: q, placeholder: "Identifiers or text, e.g. TransferService FailOpen", autocomplete: "off", "aria-label": "Search code" });
-  const groups = {};
-  for (const r of repoCache) (groups[r.project || "Other repositories"] ||= []).push(r);
-  const repoSel = h("select", { name: "repo" }, h("option", { value: "" }, "All repositories"),
-    Object.entries(groups).sort(([a], [b]) => a.localeCompare(b)).map(([g, rs]) => h("optgroup", { label: g },
-      rs.map(r => h("option", { value: r.key, selected: r.key === repo }, `${r.label}${r.status !== "active" ? ` (${r.status})` : ""} · ${r.full_name}`)))));
-  const form = h("form", { onsubmit: e => { e.preventDefault(); go("code", Object.fromEntries(new FormData(form))); } },
-    h("div", { class: "searchbar" }, input, h("button", { class: "btn primary", type: "submit" }, "Search code")),
-    h("div", { class: "filters" },
-      h("label", null, "Repository", repoSel),
-      h("label", null, "Path contains", h("input", { name: "path", value: path, placeholder: "e.g. src/Payments or .sql" })),
-      h("label", null, "Language", h("input", { name: "lang", value: language, placeholder: "e.g. C#", size: 10 }))));
-  repoSel.addEventListener("change", () => q && form.requestSubmit());
-  const out = h("div");
-  listPane.replaceChildren(h("div", { class: "list-inner" }, form, out));
-  if (!repoCache.length) {
-    out.replaceChildren(h("div", { class: "empty" }, "No repositories are searchable yet. Choose them in Admin › Repositories."));
-    return;
-  }
-  if (!q) {
-    input.focus();
-    out.replaceChildren(h("div", { class: "panel-title" }, "Searchable repositories"),
-      h("ul", { class: "results" }, repoCache.map(r => h("li", { class: "card", onclick: () => { repoSel.value = r.key; input.focus(); } },
-        h("div", { class: "card-title" }, r.label, h("span", { class: "heading" }, ` · ${r.full_name}`)),
-        h("div", { class: "meta" }, r.project ? h("span", null, `${r.project} ${r.version}`.trim()) : null,
-          r.status !== "active" ? h("span", { class: "badge warn" }, r.status) : null,
-          h("span", null, `branch ${r.branch || r.default_branch}`), h("span", null, r.files ? `${num(r.files)} files` : "not indexed yet"),
-          r.aliases.length ? h("span", null, "aka " + r.aliases.join(", ")) : null),
-        r.description || r.source_description ? h("div", { class: "snippet" }, r.description || r.source_description) : null))));
-    return;
-  }
-  loading(out, "Searching code…");
-  try {
-    const r = await api("/code/search", { q, repo, path, language, limit: 30 });
-    if (!r.results.length) return out.replaceChildren(h("div", { class: "empty" }, "No files matched. Each term must appear in the file (3+ characters)."));
-    const words = q.toLowerCase().match(/"[^"]+"|\S+/g).map(w => w.replace(/"/g, "")).filter(w => w.length > 1);
-    out.replaceChildren(h("div", { class: "summary-line" }, `${r.total} file${r.total === 1 ? "" : "s"}, best first`),
-      h("ul", { class: "results" }, r.results.map(f => h("li", { class: "card code-card" },
-        h("div", { class: "card-title" }, h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(f.repo, f.path, f.snippets[0]?.line, words); } }, f.path)),
-        h("div", { class: "meta" }, h("span", { class: "badge meaning" }, f.repo_label),
-          f.project ? h("span", null, `${f.project} ${f.version}`.trim()) : null,
-          f.status !== "active" ? h("span", { class: "badge warn" }, f.status) : null,
-          f.language ? h("span", null, f.language) : null, h("span", null, `${f.matches} matching lines`),
-          f.url ? h("a", { href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open ↗") : null),
-        f.snippets.map(sn => codeBlock(sn.text, sn.line, words))))));
-  } catch (err) { failed(out, err); }
+// Settings › Organizations: who is in each organization (code and other shared data are the organization's). A hub
+// admin makes organizations and adds people; an organization's admins manage its members.
+async function orgsCards() {
+  let d, users = [];
+  try { d = await api(`${HUB}/admin/orgs`); } catch (err) { return [h("div", { class: "error" }, err.message)]; }
+  try { users = (await api(`${HUB}/admin/users`)).users; } catch { /* only admins see everyone */ }
+  const redraw = () => viewAdmin();
+  const cards = d.orgs.map(o => {
+    const note = h("span", { class: "save-note" });
+    const call = async (method, path, body) => { try { await send(method, `${HUB}/admin/orgs/${o.id}${path}`, body); redraw(); } catch (err) { flash(note, err.message, false); } };
+    const name = h("input", { value: o.name, size: 30, disabled: !o.admin });
+    const inOrg = new Set(o.members.map(m => m.user));
+    const who = h("select", null, users.filter(u => !inOrg.has(u.id)).map(u => h("option", { value: u.id }, u.name || `Person ${u.id}`)));
+    const role = h("select", null, h("option", { value: "member" }, "member"), h("option", { value: "admin" }, "admin"));
+    return card(o.name, `${o.members.length} member${o.members.length === 1 ? "" : "s"}. Members see the organization's code and other shared data; its admins also manage its members and its repositories' settings.`,
+      o.admin ? h("div", { class: "row" }, h("label", null, "Name", name), h("button", { class: "btn small", onclick: () => call("PATCH", "", { name: name.value }) }, "Rename"), note) : null,
+      h("table", { class: "plain" }, h("tbody", null, o.members.map(m => h("tr", null,
+        h("td", null, m.name || `Person ${m.user}`),
+        h("td", null, o.admin ? h("select", { onchange: e => call("PUT", `/members/${m.user}`, { role: e.target.value }) },
+          ["member", "admin"].map(r => h("option", { value: r, selected: r === m.role }, r))) : m.role),
+        h("td", null, o.admin ? h("button", { class: "btn small", onclick: () => confirm(`Take ${m.name || "this person"} out of ${o.name}?`) && call("DELETE", `/members/${m.user}`) }, "Remove") : null))))),
+      o.admin && who.options.length ? h("div", { class: "row" }, h("label", null, "Add", who), h("label", null, "as", role),
+        h("button", { class: "btn small", onclick: () => call("PUT", `/members/${who.value}`, { role: role.value }) }, "Add")) : null);
+  });
+  if (!d.hub_admin) return cards.length ? cards : [h("p", { class: "muted" }, "You aren't in an organization yet. An admin adds you.")];
+  const note = h("span", { class: "save-note" });
+  const orgName = h("input", { placeholder: "e.g. Contoso", size: 24 });
+  const person = h("input", { placeholder: "e.g. Sam Rivera", size: 24 });
+  const personEmail = h("input", { type: "email", placeholder: "sam@example.com (optional)", size: 26 });
+  const act = fn => async () => { try { await fn(); redraw(); } catch (err) { flash(note, err.message, false); } };
+  return [...cards, await peopleCard(users), card("Add", "New organizations, and new people (then add them to an organization above).",
+    h("div", { class: "row" }, h("label", null, "Organization", orgName), h("button", { class: "btn small", onclick: act(() => send("POST", `${HUB}/admin/orgs`, { name: orgName.value })) }, "Make it")),
+    h("div", { class: "row" }, h("label", null, "Person", person), h("label", null, "Signs in as", personEmail),
+      h("button", { class: "btn small", onclick: act(() => send("POST", `${HUB}/admin/users`, { name: person.value, sign_in: personEmail.value.trim() })) }, "Add them"), note))];
 }
 
-function codeBlock(text, firstLine, words, focusLine) {
-  const re = words && words.length ? new RegExp(`(${words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi") : null;
-  return h("pre", { class: "code" }, text.split("\n").map((line, i) => h("div", { class: "code-line" + (firstLine + i === focusLine ? " focus" : ""), "data-line": firstLine + i },
-    h("span", { class: "ln" }, String(firstLine + i)),
-    h("span", { class: "lc" }, re ? line.split(re).map((part, j) => (j % 2 ? h("mark", null, part) : part)) : line))));
-}
-
-async function showCodeFile(repo, path, line, words) {
-  openPeek();
-  notePane.hidden = false;
-  layout.classList.add("reading");
-  loading(notePane);
-  try {
-    const f = await api("/code/file", { repo, path });
-    const block = codeBlock(f.text, 1, words, line);
-    notePane.replaceChildren(
-      h("div", { class: "note-tools" },
-        h("button", { class: "btn small", onclick: closeNote }, "✕ Close"),
-        f.url ? h("a", { class: "btn small", href: f.url, target: "_blank", rel: "noopener noreferrer" }, "Open in host ↗") : null),
-      h("header", { class: "note-head" }, h("h1", null, f.path), h("div", { class: "note-meta" }, h("span", null, f.repo_label), h("span", null, f.language || ""), h("span", null, `${num(f.lines)} lines`))),
-      block);
-    const target = block.querySelector(`[data-line="${line}"]`);
-    if (target) target.scrollIntoView({ block: "center" });
-  } catch (err) { failed(notePane, err); }
+// Settings › Organizations › People (a hub admin): the e-mail each person signs in with through the sign-in gate, and
+// whether someone signing in with an e-mail nobody has becomes a new person.
+async function peopleCard(users) {
+  let s = {};
+  try { s = (await api(`${HUB}/admin`)).settings; } catch { /* the switch shows as off */ }
+  const note = h("span", { class: "save-note" });
+  const create = h("input", { type: "checkbox", checked: !!s.signin_create_people, onchange: async e => {
+    try { await send("PATCH", `${HUB}/admin/settings`, { signin_create_people: e.target.checked }); flash(note, "Saved"); }
+    catch (err) { flash(note, err.message, false); e.target.checked = !e.target.checked; }
+  } });
+  const row = u => {
+    const email = h("input", { type: "email", value: u.sign_in || "", size: 28, placeholder: "No sign-in" });
+    const rowNote = h("span", { class: "save-note" });
+    return h("tr", null, h("td", null, u.name || `Person ${u.id}`), h("td", { class: "muted small" }, `${u.id}${u.admin ? " · admin" : ""}`),
+      h("td", null, email),
+      h("td", null, h("button", { class: "btn small", onclick: async () => {
+        try { await send("PATCH", `${HUB}/admin/users/${u.id}`, { sign_in: email.value.trim() }); flash(rowNote, "Saved"); }
+        catch (err) { flash(rowNote, err.message, false); }
+      } }, "Save"), rowNote));
+  };
+  return card("People", "Who signs in with which e-mail (the e-mail of their Synology account). Someone who signs in with an e-mail nobody has here becomes a new person when the switch is on; they see nothing but their own until you add them to an organization.",
+    h("div", { class: "row" }, h("label", null, create, " Add people on their first sign-in"), note),
+    h("table", { class: "plain" }, h("tbody", null, users.map(row))));
 }
 
 // ---------------------------------------------------------------- admin: repositories
@@ -2084,7 +3329,11 @@ function reposPanel(mine, all) {
   const bulk = on => async () => {
     const shown = visible();
     if (!shown.length || !confirm(`${on ? "Collect" : "Stop collecting"} ${shown.length} repositor${shown.length === 1 ? "y" : "ies"}?`)) return;
-    try { await send("PATCH", `${HUB}/admin/repos`, { keys: shown.map(r => r.key), changes: { searchable: on } }); flash(note, "Saved"); viewAdmin(); }
+    try {
+      for (const org of new Set(shown.filter(r => r.can_edit).map(r => r.org)))
+        await send("PATCH", `${HUB}/admin/repos`, { org, keys: shown.filter(r => r.can_edit && r.org === org).map(r => r.key), changes: { searchable: on } });
+      flash(note, "Saved"); viewAdmin();
+    }
     catch (err) { flash(note, err.message, false); }
   };
   return h("div", { class: "repos-panel" },
@@ -2104,22 +3353,24 @@ function repoRow(r, keys, all) {
   const version = h("input", { value: r.version, placeholder: "v1, v2…", size: 5 });
   const branch = h("input", { value: r.branch, placeholder: r.default_branch || "default", size: 12 });
   const status = h("select", null, ["active", "legacy", "deprecated", "archived"].map(s => h("option", { value: s, selected: s === r.status }, s)));
-  const sameAs = h("select", null, h("option", { value: "" }, "—"), all.filter(o => o.key !== r.key).map(o => h("option", { value: o.key, selected: o.key === r.same_as }, `${o.label} (${o.full_name})`)));
+  const sameAs = h("select", null, h("option", { value: "" }, "—"), all.filter(o => o.key !== r.key && o.org === r.org).map(o => h("option", { value: o.key, selected: o.key === r.same_as }, `${o.label} (${o.full_name})`)));
   const desc = h("textarea", { rows: 2, placeholder: "What it is, what replaced it, how it relates to other repositories" });
   desc.value = r.description;
   const qnote = h("span", { class: "save-note" });
   const quick = h("input", { type: "checkbox", checked: r.searchable, title: "Collect this repository's pull requests, issues and code",
     onclick: e => e.stopPropagation(), onchange: async () => {
       try {
-        await send("PATCH", `${HUB}/admin/repos`, { keys: [r.key], changes: { searchable: quick.checked } });
+        await send("PATCH", `${HUB}/admin/repos`, { org: r.org, keys: [r.key], changes: { searchable: quick.checked } });
         r.searchable = searchable.checked = quick.checked;
         flash(qnote, quick.checked ? "Collected from the next run" : "No longer collected");
       } catch (err) { flash(qnote, err.message, false); quick.checked = !quick.checked; }
     } });
-  const code = r.files ? `${num(r.files)} files from ${r.indexed_commit.slice(0, 7)}${r.indexed_at ? ", " + ago(r.indexed_at) : ""}` : (r.searchable && r.index_code ? "waiting for the next connector run" : "not indexed");
+  if (!r.can_edit) for (const el of [quick, searchable, indexCode, aliases, project, version, branch, status, sameAs, desc]) el.disabled = true;
+  const code = r.files ? `${num(r.files)} files from ${(r.indexed_commit || "").slice(0, 7)}${r.indexed_at ? ", " + ago(r.indexed_at) : ""}` : (r.searchable && r.index_code ? "waiting for the next connector run" : "not indexed");
   return h("details", { class: "repo" + (r.searchable ? " on" : "") },
     h("summary", null,
-      h("span", { class: "repo-name" }, quick, " ", h("span", { class: "badge" }, r.host === "ado" ? "ADO" : "GitHub"), " ", h("b", null, r.label), h("span", { class: "muted" }, ` ${r.full_name}`)),
+      h("span", { class: "repo-name" }, quick, " ", h("span", { class: "badge" }, r.host === "ado" ? "ADO" : "GitHub"), " ", h("b", null, r.label), h("span", { class: "muted" }, ` ${r.full_name}`),
+        r.org_name ? h("span", { class: "badge", title: r.can_edit ? "Its organization" : "Its organization (only its admins change it)" }, r.org_name) : null),
       h("span", { class: "muted small" }, [r.project && `${r.project} ${r.version}`.trim(), r.status !== "active" && r.status, r.same_as && "duplicate", r.archived && "archived on host", r.searchable ? `collected · ${code}` : "not collected"].filter(Boolean).join(" · ")), qnote),
     h("div", { class: "repo-form" },
       h("label", { class: "inline" }, searchable, " Collect (pull requests, issues and code)"),
@@ -2132,7 +3383,7 @@ function repoRow(r, keys, all) {
       r.code_message ? h("div", { class: "muted small wide" }, `Last code sync: ${r.code_message}`) : null,
       h("div", { class: "row wide" }, h("button", { class: "btn primary small", onclick: async () => {
         try {
-          await send("PATCH", `${HUB}/admin/repos`, { keys: [r.key], changes: {
+          await send("PATCH", `${HUB}/admin/repos`, { org: r.org, keys: [r.key], changes: {
             searchable: searchable.checked, index_code: indexCode.checked, aliases: aliases.value.split(",").map(x => x.trim()).filter(Boolean),
             project: project.value, version: version.value, status: status.value, branch: branch.value.trim(), same_as: sameAs.value, description: desc.value } });
           flash(note, "Saved");
@@ -2145,47 +3396,153 @@ function repoRow(r, keys, all) {
 const SEV_CLASS = { blocker: "sev-blocker", major: "sev-major", minor: "sev-minor", nit: "sev-nit", question: "sev-question" };
 let reviewPoll = null;
 
+// The Reviews page in sections, like Settings: start a review and what's waiting on you; past reviews; rules; settings
+const REVIEW_SECTIONS = [["new", "Review a PR"], ["mine", "My PRs"], ["past", "Past reviews"], ["rules", "Rules"], ["settings", "Settings"]];
+let reviewsLimit = 50;
+
 async function viewReviews(params) {
   clearTimeout(reviewPoll);
   const id = params.get("id");
   const root = h("div", { class: "list-inner" });
-  listPane.replaceChildren(root);
+  mount(root);
   if (id) return showReview(root, id);
+  if (params.get("start")) return reviewStart(root, params.get("start"), params.get("focus") || "");
+  const section = params.get("section") || "new";
+  loading(root);
   const url = h("input", { type: "url", placeholder: "Pull request link (GitHub or Azure DevOps), or owner/repo#12", required: true });
   const focus = h("textarea", { rows: 2, placeholder: "Optional: what to focus on, e.g. \"check the retry logic against what we agreed in the design review\"" });
   const note = h("span", { class: "save-note" });
   let data, rules;
-  try { [data, rules] = await Promise.all([api(`${HUB}/reviews`), api(`${HUB}/review-rules`)]); }
+  try { [data, rules] = await Promise.all([api(`${HUB}/reviews`, { limit: reviewsLimit }), section === "rules" ? api(`${HUB}/review-rules`) : null]); }
   catch (err) { return failed(root, err); }
-  const pick = sourcePicker(data.settings.review_sources || {});
-  const form = h("form", { class: "review-start", onsubmit: async e => {
+  const unread = data.reviews.reduce((n, r) => n + (r.unread || 0), 0);
+  const nav = h("div", { class: "seg admin-nav" }, REVIEW_SECTIONS.map(([k, label]) =>
+    h("button", { type: "button", class: k === section ? "on" : "", onclick: () => go("reviews", k === "new" ? {} : { section: k }) },
+      label, k === "past" && unread ? h("span", { class: "tab-badge" }, String(unread)) : null)));
+  if (section === "past") return root.replaceChildren(nav, pastReviews(data.reviews, params.get("q") || ""));
+  if (section === "mine") return root.replaceChildren(nav, myPrs());
+  if (section === "rules") return root.replaceChildren(nav, rulesSection(rules.rules));
+  if (section === "settings") return root.replaceChildren(nav, reviewSettings(data.settings),
+    h("p", { class: "muted small" }, h("a", { href: `${API}${HUB}/reviews/export`, download: "pr-reviews.jsonl" }, "Download review history for training (JSON lines)"),
+      " · one record per finding: the PR, rules and context used, the model's suggestion, what you posted or changed, your rating, and the replies."));
+  const form = h("form", { class: "review-start", onsubmit: e => {
     e.preventDefault();
-    try { const r = await send("POST", `${HUB}/reviews`, { pr_url: url.value.trim(), focus: focus.value.trim(), sources: pick.value() }); go("reviews", { id: r.id }); }
-    catch (err) { flash(note, err.message, false); }
-  } }, h("div", { class: "searchbar" }, url, h("button", { class: "btn primary", type: "submit" }, "Review")), focus,
-    h("details", { class: "sources-pick" }, h("summary", { class: "muted small" }, "What to search for context: ", pick.summary), pick.el), note);
-  root.replaceChildren(
+    go("reviews", { start: url.value.trim(), ...(focus.value.trim() ? { focus: focus.value.trim() } : {}) });
+  } }, h("div", { class: "searchbar" }, url, h("button", { class: "btn primary", type: "submit" }, "Review")), focus, note);
+  const recent = data.reviews.slice(0, 3);
+  root.replaceChildren(nav,
     h("h2", { class: "page-h" }, "Review a pull request"),
     h("p", { class: "muted small" }, "Your rules are applied, and your notes, transcripts, chats, email, pages and other repositories are searched for decisions that bear on the change. Nothing is posted until you choose comments and click Post."),
     form,
     reviewRequests(),
-    h("div", { class: "panel-title" }, "Past reviews"),
-    data.reviews.length ? h("ul", { class: "results" }, data.reviews.map(r => h("li", { class: "card", onclick: () => go("reviews", { id: r.id }) },
-      h("div", { class: "card-title row" }, h("span", { class: "grow" }, r.title || r.pr_url),
-        r.status !== "running" ? h("button", { class: "btn small icon", title: "Remove this review", onclick: e => { e.stopPropagation(); removeReview(r); } }, "✕") : null),
-      h("div", { class: "meta" }, h("span", null, fmtDateTime(r.created)), h("span", null, r.repo_key),
-        h("span", { class: "badge " + (r.status === "failed" ? "warn" : r.status === "done" ? "okb" : "meaning") }, r.status === "running" ? r.step : r.status),
-        r.unread ? h("span", { class: "badge sev-major" }, `${r.unread} new`) : null,
-        r.watch ? h("span", { class: "muted small" }, "watching") : null,
-        r.pr_state && !["open", "active"].includes(r.pr_state) ? h("span", { class: "muted small" }, r.pr_state) : null))))
-      : h("p", { class: "muted" }, "No reviews yet."),
-    rulesSection(rules.rules),
-    reviewSettings(data.settings),
-    h("p", { class: "muted small" }, h("a", { href: `${API}${HUB}/reviews/export`, download: "pr-reviews.jsonl" }, "Download review history for training (JSON lines)"),
-      " · one record per finding: the PR, rules and context used, the model's suggestion, what you posted or changed, your rating, and the replies."));
+    recent.length ? h("div", { class: "row" }, h("div", { class: "panel-title grow" }, "Your latest reviews"),
+      h("button", { class: "btn small", onclick: () => go("reviews", { section: "past" }) }, `All past reviews${unread ? ` · ${unread} new` : ""}`)) : null,
+    recent.length ? reviewCards(recent) : null);
+}
+
+// A review done outside Priority Hub: only the mark, or what the reviewer recorded (Claude through the MCP server)
+const OUTCOME = { approved: ["okb", "approved"], changes_requested: ["sev-major", "changes requested"], commented: ["meaning", "commented"] };
+function externalReview(r) {
+  const res = r.result, again = h("div", { class: "row" },
+    h("button", { class: "btn small", onclick: () => go("reviews", { start: r.pr_url }) }, "Review it with Priority Hub too"));
+  if (!res || !res.verdict) return h("section", { class: "admin admin-card" },
+    h("p", null, `You marked this pull request reviewed on ${fmtDateTime(r.created)}. You reviewed it outside Priority Hub, so there are no findings here.`), again);
+  const [cls, word] = OUTCOME[res.verdict] || ["", res.verdict];
+  const md = text => h("div", { class: "note-body" }, renderLines(text.split("\n")));
+  return h("div", { class: "external-review" },
+    h("section", { class: "admin admin-card" },
+      h("div", { class: "row" }, h("span", { class: "badge " + cls }, word),
+        res.risk ? h("span", { class: "badge meaning" }, `${res.risk} risk`) : null,
+        h("span", { class: "muted small" }, `Reviewed by ${res.by} outside Priority Hub, recorded ${fmtDateTime(r.finished || r.created)}. Nothing was posted to the pull request from here.`)),
+      res.summary ? md(res.summary) : null),
+    h("div", { class: "panel-title" }, `${res.findings.length} finding${res.findings.length === 1 ? "" : "s"}`),
+    ...(res.findings.length ? res.findings.map(f => h("div", { class: "finding" },
+      h("div", { class: "finding-head" }, h("span", { class: "badge " + (SEV_CLASS[f.severity] || "") }, f.severity),
+        h("b", null, f.title || "(finding)"),
+        f.file ? h("span", { class: "muted small" }, `${f.file}${f.line ? ":" + f.line : ""}`) : null),
+      md(f.comment),
+      f.rationale ? h("details", { class: "enrich" }, h("summary", null, "Why"), md(f.rationale)) : null))
+      : [h("p", { class: "muted" }, "No findings.")]),
+    res.notes ? h("div", null, h("div", { class: "panel-title" }, "Notes"), md(res.notes)) : null,
+    again);
+}
+
+function reviewCards(list) {
+  return h("ul", { class: "results" }, list.map(r => h("li", { class: "card", onclick: () => go("reviews", { id: r.id }) },
+    h("div", { class: "card-title row" }, h("span", { class: "grow" }, r.title || r.pr_url),
+      r.status !== "running" ? h("button", { class: "btn small icon", title: "Remove this review", onclick: e => { e.stopPropagation(); removeReview(r); } }, "✕") : null),
+    h("div", { class: "meta" }, h("span", null, fmtDateTime(r.created)), h("span", null, r.repo_key),
+      h("span", { class: "badge " + (r.status === "failed" ? "warn" : ["done", "reviewed"].includes(r.status) ? "okb" : "meaning") },
+        r.status === "running" ? r.step : r.status === "reviewed" ? (r.step ? `reviewed by ${r.step}` : "reviewed elsewhere") : r.status),
+      r.unread ? h("span", { class: "badge sev-major" }, `${r.unread} new`) : null,
+      r.watch ? h("span", { class: "muted small" }, "watching") : null,
+      r.pr_state && !["open", "active"].includes(r.pr_state) ? h("span", { class: "muted small" }, r.pr_state) : null))));
+}
+
+// My PRs: your open pull requests, what each needs from you first (changes requested, new comments, failing checks,
+// conflicts, ready to merge), then the ones waiting on others
+function myPrs() {
+  const box = h("div", null, h("div", { class: "loading" }, "Checking GitHub and Azure DevOps…"));
+  const VOTE = { approved: ["okb", "approved"], changes: ["sev-major", "changes requested"], rejected: ["sev-blocker", "rejected"], waiting: ["sev-major", "waiting for you"], dismissed: ["", "dismissed"] };
+  const card = x => h("li", { class: "card req" + (x.needs.length ? " needs-you" : "") },
+    h("div", { class: "card-title" }, h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.title || `#${x.number}`)),
+    h("div", { class: "meta" },
+      h("span", { class: "badge" }, x.host === "ado" ? "ADO" : "GitHub"), h("span", null, `${x.repo} #${x.number}`),
+      x.draft ? h("span", { class: "badge" }, "draft") : null,
+      ...x.votes.map(v => h("span", { class: "badge " + (VOTE[v.state] || ["", v.state])[0] }, `${v.who}: ${(VOTE[v.state] || ["", v.state])[1]}`)),
+      x.waiting_on.length ? h("span", { class: "muted small" }, `waiting on ${x.waiting_on.join(", ")}`) : null,
+      x.checks ? h("span", { class: "muted small" }, x.checks.failed.length ? "" : x.checks.pending ? `checks running (${x.checks.pending})` : x.checks.total ? "checks passed" : "") : null,
+      x.activity ? h("span", { class: "muted small" }, `active ${ago(Date.parse(x.activity) / 1000)}`) : null),
+    x.needs.length ? h("div", { class: "needs" }, x.needs.map(n => h("span", { class: "badge sev-major" }, n.text))) : h("div", { class: "muted small" }, "Nothing needed from you right now."),
+    x.new.length ? h("ul", { class: "new-comments" }, x.new.map(c => h("li", null, h("b", null, c.who), " ", h("span", { class: "muted small" }, c.at ? ago(Date.parse(c.at) / 1000) : ""), ": ",
+      c.url ? h("a", { href: c.url, target: "_blank", rel: "noopener noreferrer" }, inline(c.body.slice(0, 280))) : inline(c.body.slice(0, 280))))) : null);
+  const load = refresh => api(`${HUB}/reviews/mine`, refresh ? { refresh: 1 } : {}).then(d => {
+    const needs = d.prs.filter(x => x.needs.length), rest = d.prs.filter(x => !x.needs.length);
+    box.replaceChildren(
+      h("div", { class: "row" }, h("h2", { class: "page-h grow" }, `My pull requests · ${d.prs.length}`), listChecked(d, box, load),
+        h("button", { class: "btn small", onclick: () => { box.querySelector(".results")?.classList.add("dim"); load(true); } }, "Refresh")),
+      ...d.problems.map(p => h("div", { class: "alert" }, p)),
+      needs.length ? h("div", { class: "panel-title" }, `Need you · ${needs.length}`) : null,
+      needs.length ? h("ul", { class: "results" }, needs.map(card)) : null,
+      rest.length ? h("div", { class: "panel-title" }, `Waiting on others · ${rest.length}`) : null,
+      rest.length ? h("ul", { class: "results" }, rest.map(card)) : null,
+      !d.prs.length ? h("p", { class: "muted" }, "You have no open pull requests.") : null,
+      h("p", { class: "muted small" }, "Your open pull requests on GitHub and Azure DevOps, checked live with the connectors' tokens. The ones that need you are also in Focus."));
+  }).catch(err => box.replaceChildren(h("div", { class: "error" }, err.message)));
+  load(false);
+  return box;
+}
+
+// Past reviews: searchable by title, repository or link; ones with new replies first in their own group
+function pastReviews(all, q) {
+  const input = h("input", { type: "search", value: q, placeholder: "Find a review by title, repository or link", enterkeyhint: "search" });
+  const out = h("div");
+  const draw = () => {
+    const words = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const hit = r => words.every(w => `${r.title} ${r.repo_key} ${r.pr_url}`.toLowerCase().includes(w));
+    const shown = all.filter(hit), fresh = shown.filter(r => r.unread), rest = shown.filter(r => !r.unread);
+    out.replaceChildren(
+      !all.length ? h("p", { class: "muted" }, "No reviews yet.") : !shown.length ? h("p", { class: "muted" }, "No review matches.") : null,
+      fresh.length ? h("div", { class: "panel-title" }, `With new replies · ${fresh.length}`) : null,
+      fresh.length ? reviewCards(fresh) : null,
+      fresh.length && rest.length ? h("div", { class: "panel-title" }, "Others") : null,
+      rest.length ? reviewCards(rest) : null,
+      all.length >= reviewsLimit ? h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { reviewsLimit += 50; refresh(); } }, "Show older reviews"),
+        h("span", { class: "muted small" }, `the latest ${all.length}`)) : null);
+  };
+  input.addEventListener("input", draw);
+  draw();
+  return h("div", null, h("div", { class: "searchbar" }, input), out);
 }
 
 // Open PRs waiting on your review: requested from you (or your teams) and not yet reviewed, voted on or declined
+
+// When a PR list was checked; while a newer one is being fetched (the kept one is shown at once), load it again
+// shortly, so the page catches up without waiting
+function listChecked(d, box, load) {
+  if (d.refreshing) setTimeout(() => { if (box.isConnected) load(false); }, 4000);
+  return h("span", { class: "muted small" }, d.refreshing ? "Checking for changes…" : d.at ? `checked ${ago(d.at)}` : "");
+}
 
 function reviewRequests() {
   const box = h("div", { class: "requests" }, h("div", { class: "panel-title" }, "Waiting on your review"),
@@ -2201,7 +3558,7 @@ function drawRequests(box, d, load) {
   const shown = d.prs;
   const daysOld = x => x.created ? Math.floor((Date.now() - Date.parse(x.created)) / 86400000) : null;
   box.replaceChildren(
-    h("div", { class: "row" }, h("div", { class: "panel-title grow" }, `Waiting on your review · ${shown.length}`),
+    h("div", { class: "row" }, h("div", { class: "panel-title grow" }, `Waiting on your review · ${shown.length}`), listChecked(d, box, load),
       h("button", { class: "btn small", onclick: () => { box.querySelector(".req-list")?.classList.add("dim"); load(true); } }, "Refresh")),
     ...d.problems.map(p => h("div", { class: "alert" }, p)),
     shown.length ? h("ul", { class: "results req-list" }, shown.map(x => {
@@ -2217,19 +3574,41 @@ function drawRequests(box, d, load) {
           x.reason === "reviewer" ? h("span", { class: "badge okb" }, "reviewer") : null,
           x.tagged ? h("span", { class: "badge meaning", title: `In "${x.tagged.chat}" at ${x.tagged.when}` }, `tagged by ${x.tagged.by}`) : null,
           h("span", { class: "grow" }),
+          h("button", { class: "btn small", title: "You reviewed it elsewhere: keep it in Past reviews and take it off this list", onclick: async e => {
+            e.target.disabled = true;
+            try {
+              const r = await send("POST", `${HUB}/reviews/reviewed`, { pr_url: x.url, title: x.title || `#${x.number}`, author: x.author || "", repo: x.repo || "" });
+              d.prs = d.prs.filter(y => y !== x);
+              d.marked = [{ ...x, marked_id: r.id, marked_at: r.created }, ...(d.marked || [])];
+              drawRequests(box, d, load);
+            } catch (err) { e.target.disabled = false; alert(err.message); }
+          } }, "Reviewed"),
           x.review_id ? h("button", { class: "btn small", onclick: () => go("reviews", { id: x.review_id }) }, "Open my Priority Hub review")
-            : h("button", { class: "btn small primary", onclick: async e => {
-                e.target.disabled = true;
-                try { const r = await send("POST", `${HUB}/reviews`, { pr_url: x.url, focus: "" }); go("reviews", { id: r.id }); }
-                catch (err) { e.target.disabled = false; alert(err.message); }
-              } }, "Review with Priority Hub")));
+            : h("button", { class: "btn small primary", onclick: () => go("reviews", { start: x.url }) }, "Review with Priority Hub")));
     })) : h("p", { class: "muted" }, "Nothing is waiting on your review."),
-    h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. Checked live; refreshed at most once a minute."));
+    (d.marked || []).length ? h("details", { class: "marked-reviewed" }, h("summary", { class: "muted small" }, `Marked reviewed, still open · ${d.marked.length}`),
+      h("ul", { class: "results" }, d.marked.map(x => h("li", { class: "card req" },
+        h("div", { class: "card-title" }, h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.title || `#${x.number}`)),
+        h("div", { class: "meta" }, h("span", { class: "badge" }, x.host === "ado" ? "ADO" : "GitHub"), h("span", null, `${x.repo} #${x.number}`),
+          h("span", null, `by ${x.author}`), h("span", { class: "muted small" }, `marked reviewed ${fmtDateTime(x.marked_at)}`), h("span", { class: "grow" }),
+          h("button", { class: "btn small", title: "Put it back on the list (the mark is removed from Past reviews)", onclick: async e => {
+            e.target.disabled = true;
+            try {
+              await send("DELETE", `${HUB}/reviews/${x.marked_id}`);
+              d.marked = d.marked.filter(y => y !== x);
+              const { marked_id, marked_at, ...back } = x;
+              d.prs = [...d.prs, back].sort((a, b) => (a.created || "").localeCompare(b.created || ""));
+              drawRequests(box, d, load);
+            } catch (err) { e.target.disabled = false; alert(err.message); }
+          } }, "Undo")))))) : null,
+    h("p", { class: "muted small" }, "Open pull requests you haven't reviewed (GitHub) or voted on (Azure DevOps) yet, and haven't marked Reviewed here, where you're a reviewer yourself, or someone named you in a Teams chat message with the link in the last 14 days. Requests only to a team you're on aren't listed. The last list is shown at once; when it's over a minute old it's checked again in the background, and Refresh waits for a fresh one."));
 }
 
 async function removeReview(r) {
-  if (!confirm(`Remove your Priority Hub review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
-  try { await send("DELETE", `${HUB}/reviews/${r.id}`); lastListKey = null; go("reviews", {}); render(); }
+  if (!confirm(r.status === "reviewed"
+    ? `Remove the "reviewed" mark on "${r.title || r.pr_url}"?\n\nIf your review is still requested, it goes back on "Waiting on your review". Nothing on the pull request changes.`
+    : `Remove your Priority Hub review of "${r.title || r.pr_url}"?\n\nIts findings, ratings and reply history are deleted here. Nothing on the pull request changes.`)) return;
+  try { await send("DELETE", `${HUB}/reviews/${r.id}`); if (route().params.get("id")) go("reviews", { section: "past" }); else refresh(); }
   catch (err) { alert(err.message); }
 }
 
@@ -2240,7 +3619,35 @@ function rulesSection(rules) {
   } }, "Add a rule"));
   draw();
   return h("section", { class: "admin admin-card", style: "margin-top:18px" }, h("h2", null, "Review rules"),
-    h("p", { class: "sub" }, "Checked on every review they apply to. Scope: all repositories, project:<name> (from Admin › Repositories), or repo:<key> such as repo:github:acme/payments."), list);
+    h("p", { class: "sub" }, "Checked on every review they apply to. Scope: all repositories, project:<name> (from Admin › Repositories), or repo:<key> such as repo:github:acme/payments."),
+    skillImport(rules, draw), list);
+}
+
+// Import a skill (a .zip with SKILL.md and references/*.md, or one .md) as a rule: its instructions become the rule and
+// its other files the documents the rule cites. Kept here on your hub, not in any repository; nothing in it is run.
+function skillImport(rules, redraw) {
+  const file = h("input", { type: "file", accept: ".zip,.md" });
+  const scope = h("input", { placeholder: "all", size: 26, title: "all, project:<name> or repo:<key>" });
+  const note = h("span", { class: "save-note" });
+  const go_ = h("button", { class: "btn small primary", type: "button", onclick: async () => {
+    const f = file.files[0];
+    if (!f) return flash(note, "Choose a .zip or .md file", false);
+    go_.disabled = true;
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      const r = await send("POST", `${HUB}/review-rules/import`, { filename: f.name, data: btoa(bin), scope: scope.value.trim() });
+      const at = rules.findIndex(x => x.id === r.id);
+      if (at >= 0) rules[at] = r; else rules.push(r);
+      redraw();
+      flash(note, `${r.replaced ? "Replaced" : "Added"} "${r.name}" with ${Math.round(r.reference_chars / 1000)} KB of reference`);
+      file.value = "";
+    } catch (err) { flash(note, err.message, false); }
+    go_.disabled = false;
+  } }, "Import");
+  return h("details", { class: "skill-import" }, h("summary", null, "Import a skill as a rule"),
+    h("p", { class: "muted small" }, "A Claude skill (.zip with SKILL.md and references, or a single .md): its instructions become the rule, and its reference files are given to reviews in its scope, so findings can cite their clauses. Importing a skill with the same name again updates it. It is stored on your hub only."),
+    h("div", { class: "row" }, file, h("label", { class: "inline" }, "Scope ", scope), go_, note));
 }
 
 function ruleEditor(r, redraw, rules) {
@@ -2250,9 +3657,13 @@ function ruleEditor(r, redraw, rules) {
   const text = h("textarea", { rows: 3, placeholder: "What to check, in your words." });
   text.value = r.text;
   const note = h("span", { class: "save-note" });
+  if ((r.text || "").length > 300) text.rows = 8;
   return h("div", { class: "rule" },
     h("div", { class: "row" }, h("label", { class: "grow" }, "Name", name), h("label", null, "Scope", scope), h("label", { class: "inline" }, enabled, " On")),
     text,
+    r.reference_chars ? h("div", { class: "muted small" }, `Reference: ${Math.round(r.reference_chars / 1000)} KB`,
+      r.reference_files && r.reference_files.length ? ` (${r.reference_files.map(f => f.split("/").pop()).join(", ")})` : "",
+      r.source ? ` · ${r.source}` : "", " · included in reviews in this rule's scope; import the skill again to update it") : null,
     h("div", { class: "row" },
       h("button", { class: "btn primary small", onclick: async () => {
         try {
@@ -2304,18 +3715,95 @@ function reviewSettings(s) {
     } }, "Save"), srcNote));
   return [sourcesCard, h("section", { class: "admin admin-card" }, h("h2", null, "Review models"),
     h("p", { class: "sub" }, "Reviews run on the named AI endpoint (normally the cloud one; small local models can't review code well) and count toward the spending limits in Admin. Set a price for the review model in Admin › Prices."),
-    h("div", { class: "row" }, h("label", null, "Review model", reviewModel), h("label", null, "Search-planning model", plannerModel), h("label", null, "Endpoint", endpoint)),
-    h("div", { class: "row" }, h("label", null, "Check PRs for replies every (minutes)", minutes),
+    h("div", { class: "row" }, sharedLabel("Review model", reviewModel), sharedLabel("Search-planning model", plannerModel), sharedLabel("Endpoint", endpoint)),
+    h("div", { class: "row" }, sharedLabel("Check PRs for replies every (minutes)", minutes),
       h("label", { class: "grow" }, "Notify webhook (Teams workflow, Slack or ntfy)", webhook),
       h("button", { class: "btn small", onclick: async () => {
-        try { await send("PATCH", `${HUB}/admin/settings`, { review_model: reviewModel.value.trim(), planner_model: plannerModel.value.trim(), review_endpoint: endpoint.value.trim(), watch_minutes: Number(minutes.value), notify_webhook: webhook.value.trim() }); flash(note, "Saved"); }
+        try { await saveSettings({ review_model: reviewModel.value.trim(), planner_model: plannerModel.value.trim(), review_endpoint: endpoint.value.trim(), watch_minutes: Number(minutes.value), notify_webhook: webhook.value.trim() }); flash(note, "Saved"); }
         catch (err) { flash(note, err.message, false); }
       } }, "Save"), note))];
+}
+
+// A review's start page: what the PR changes (its facts and a short summary), what the review will use (your rules,
+// the repository's instructions, the context to search, your focus), and which model runs it. Nothing runs until Start.
+async function reviewStart(root, prUrl, focusText) {
+  const back = h("button", { class: "btn small", onclick: () => go("reviews", {}) }, "‹ Reviews");
+  root.replaceChildren(back, h("div", { class: "loading" }, "Reading the pull request…"));
+  let p;
+  try { p = await api(`${HUB}/reviews/prepare`, { pr_url: prUrl }); } catch (err) { return root.replaceChildren(back, h("div", { class: "error" }, err.message)); }
+  if (route().params.get("start") !== prUrl) return;  // moved on while it loaded
+  const pr = p.pr;
+  crumb(pr.title || "Start a review");
+  const head = h("header", { class: "note-head" }, back,
+    h("h1", null, pr.title || prUrl),
+    h("div", { class: "note-meta" }, h("span", { class: "badge meaning" }, pr.repo_label),
+      pr.author ? h("span", null, `by ${pr.author}`) : null,
+      pr.source_branch ? h("span", null, `${pr.source_branch} → ${pr.target_branch}`) : null,
+      h("span", null, `${plural(pr.file_count, "file")} · +${pr.additions} −${pr.deletions}`),
+      pr.comments ? h("span", null, plural(pr.comments, "comment thread")) : null,
+      pr.state && pr.state !== "open" && pr.state !== "active" ? h("span", { class: "badge warn" }, pr.state) : null,
+      h("a", { href: pr.url || prUrl, target: "_blank", rel: "noopener noreferrer" }, "Open PR ↗")));
+
+  // 1. summary
+  const summaryBody = h("div", { class: "loading" }, `Summarizing with ${p.planner_model || "the quick model"}…`);
+  const settle = () => summaryBody.classList.remove("loading");
+  send("POST", `${HUB}/reviews/summary`, { pr_url: prUrl }).then(s => { settle(); summaryBody.replaceChildren(
+    s.summary ? h("p", null, ...inline(s.summary)) : h("p", { class: "muted" }, "The model gave no summary."),
+    s.areas.length ? h("div", null, h("div", { class: "panel-title" }, "Worth a close look"), h("ul", null, s.areas.map(a => h("li", null, ...inline(a))))) : null,
+    h("div", { class: "muted small" }, `Summary by ${s.model} (quick model, metered).`)); })
+    .catch(err => { settle(); summaryBody.replaceChildren(h("div", { class: "muted small" }, `No summary: ${err.message}`)); });
+  const summary = card("Summary", "",
+    summaryBody,
+    pr.description ? h("details", { class: "enrich" }, h("summary", null, "The author's description"), h("div", { class: "enrich-text md-preview" }, ...renderMarkdown(pr.description))) : h("p", { class: "muted small" }, "The PR has no description."),
+    h("details", { class: "enrich" }, h("summary", null, `Changed files (${pr.file_count})`),
+      h("table", { class: "grid files-table" }, h("tbody", null, pr.files.map(f => h("tr", null,
+        h("td", { class: "muted small" }, f.status), h("td", null, h("code", null, f.path)),
+        h("td", { class: "c small" }, h("span", { class: "add" }, `+${f.additions}`), " ", h("span", { class: "del" }, `−${f.deletions}`)))))),
+      pr.file_count > pr.files.length ? h("div", { class: "muted small" }, `…and ${pr.file_count - pr.files.length} more`) : null),
+    p.too_big ? h("div", { class: "alert" }, `This PR changes ${pr.file_count} files; the review reads the first ${p.max_files}.`) : null,
+    p.earlier_review ? h("div", { class: "alert" }, "You reviewed this PR before. ",
+      h("a", { href: `#/reviews?id=${encodeURIComponent(p.earlier_review)}` }, "Open that review"), " or start a new one below.") : null);
+
+  // 2. rules and details
+  const focus = h("textarea", { rows: 2, placeholder: "Optional: what to focus on, e.g. \"check the retry logic against what we agreed in the design review\"" });
+  focus.classList.add("start-focus");
+  focus.value = focusText;
+  const pick = sourcePicker(p.sources || {});
+  const details = card("Rules and details", "What the review applies and looks up. Change your rules under Reviews › Rules.",
+    h("div", { class: "panel-title" }, `Your rules for ${pr.repo_label} (${p.rules.length})`),
+    p.rules.length ? h("ol", { class: "start-rules" }, p.rules.map(r => h("li", null,
+      h("details", null, h("summary", null, h("b", null, r.name), " ", h("span", { class: "badge" }, r.scope === "all" ? "all repositories" : r.scope)),
+        h("div", { class: "muted small pre" }, r.text))))) : h("p", { class: "muted small" }, "No rules apply to this repository: the review uses general good practice."),
+    h("div", { class: "panel-title" }, "The repository's own instructions"),
+    p.conventions.length ? h("div", { class: "row" }, p.conventions.map(c => h("code", null, c))) : h("p", { class: "muted small" }, "None found (CLAUDE.md, AGENTS.md and the like)."),
+    h("div", { class: "panel-title" }, "Context to search"), pick.el,
+    h("div", { class: "panel-title" }, "Focus"), focus);
+
+  // 3. model
+  let chosen = (p.models.find(m => m.default) || p.models[0]).key;
+  const choices = h("div", { class: "model-choices" }, p.models.map(m => h("label", { class: "model-choice" },
+    h("input", { type: "radio", name: "review-model", value: m.key, checked: m.key === chosen, onchange: () => { chosen = m.key; } }),
+    h("span", null, h("b", null, m.label), " ", h("code", null, m.model), h("span", { class: "muted small" }, ` on ${m.endpoint}`)))));
+  const note = h("span", { class: "save-note" });
+  const startBtn = h("button", { class: "btn primary", onclick: async () => {
+    startBtn.disabled = true;
+    try {
+      const r = await send("POST", `${HUB}/reviews`, { pr_url: prUrl, focus: focus.value.trim(), sources: pick.value(), model: chosen });
+      go("reviews", { id: r.id });
+    } catch (err) { startBtn.disabled = false; flash(note, err.message, false); }
+  } }, "Start the review");
+  const modelCard = card("Model", "The model that writes the review, checks each finding and helps with replies. Planning the searches uses the quick model.",
+    choices,
+    p.models.some(m => m.key === "coding") ? null : h("p", { class: "muted small" }, "No coding model is set. An admin can add one in ",
+      h("a", { href: "#/admin?section=ai" }, "Settings › AI models"), "."),
+    h("div", { class: "row" }, startBtn, note));
+  root.replaceChildren(head, summary, details, modelCard);
 }
 
 async function showReview(root, id) {
   let r;
   try { r = await api(`${HUB}/reviews/${id}`); } catch (err) { return failed(root, err); }
+  if (route().params.get("id") === String(id)) crumb(r.title || "Review");
   const back = h("button", { class: "btn small", onclick: () => go("reviews", {}) }, "‹ Reviews");
   const pr = r.pr || {};
   const head = h("header", { class: "note-head" }, back,
@@ -2323,6 +3811,8 @@ async function showReview(root, id) {
     h("div", { class: "note-meta" }, pr.repo_label ? h("span", { class: "badge meaning" }, pr.repo_label) : null,
       pr.author ? h("span", null, `by ${pr.author}`) : null, pr.source_branch ? h("span", null, `${pr.source_branch} → ${pr.target_branch}`) : null,
       pr.files ? h("span", null, `${pr.files.length} files`) : null,
+      r.models && r.models.review ? h("span", { class: "muted small", title: `On ${r.models.endpoint || "the review endpoint"}` },
+        `${r.models.choice === "coding" ? "coding model" : "model"}: ${r.models.review}`) : null,
       h("a", { href: pr.url || r.pr_url, target: "_blank", rel: "noopener noreferrer" }, "Open PR ↗"),
       r.status !== "running" ? h("button", { class: "btn small", onclick: () => removeReview(r) }, "Remove") : null));
   if (r.status === "running") {
@@ -2331,6 +3821,7 @@ async function showReview(root, id) {
     return;
   }
   if (r.status === "failed") return root.replaceChildren(head, h("div", { class: "alert" }, `The review failed: ${r.error}`));
+  if (r.status === "reviewed") return root.replaceChildren(head, externalReview(r));
   const res = r.result;
   if ((r.events || []).some(e => !e.seen)) send("POST", `${HUB}/reviews/${id}/seen`).then(updateReviewBadge).catch(() => {});
   const ctxByLabel = Object.fromEntries((r.context || []).map(c => [c.label, c]));
@@ -2423,7 +3914,7 @@ function historyList(params, onOpen) {
   const more = h("div");
   let scope = { ...params }, offset = 0, timer = null;
   const scopeLabel = a => a.review_id ? "about a PR review" : a.scope === "focus" ? "about Focus" : a.scope === "todos" ? "about to-dos"
-    : (a.scope || "").startsWith("msg:") ? "about a message" : "";
+    : (a.scope || "").startsWith("msg:") ? "about a message" : (a.scope || "").startsWith("task:") ? "about a Focus item" : "";
   const load = async append => {
     if (!append) { offset = 0; list.replaceChildren(h("li", { class: "loading" }, "Loading…")); }
     let r;
@@ -2460,6 +3951,20 @@ function reviewAskSection(reviewId, res) {
       "What did we decide about this in meetings or chats, and does the PR match it?", "What should I ask the author before approving?"] });
 }
 
+// Ask boxes: Enter asks, Shift+Enter starts a new line (Ctrl+Enter still asks). Not while an input method is composing
+// a word, and a held-down Enter asks once.
+// on a phone or tablet (touch, no mouse) Enter starts a new line and the Ask button sends: no Shift key to reach for
+const TOUCH_ONLY = matchMedia("(pointer: coarse) and (hover: none)");
+const ASK_HINT = TOUCH_ONLY.matches ? "Enter for a new line · tap Ask to send" : "Enter to ask · Shift+Enter for a new line";
+function askKeys(ta, form) {
+  if (TOUCH_ONLY.matches) ta.setAttribute("enterkeyhint", "enter");
+  ta.addEventListener("keydown", e => {
+    if (TOUCH_ONLY.matches || e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!e.repeat) form.requestSubmit();
+  });
+}
+
 // An Ask box for one context: a PR review, the Focus list or the to-dos. The conversation stays in the box.
 function askPanel(o) {
   const convo = h("div");
@@ -2472,8 +3977,8 @@ function askPanel(o) {
       try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "", ...o.extra }); showThread(a.id); }
       catch (err) { flash(msg, err.message, false); }
     } }, ta, h("div", { class: "row" }, h("button", { class: "btn primary small", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
-      h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
-    ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
+      h("span", { class: "muted small kbd-hint" }, ASK_HINT), msg));
+    askKeys(ta, form);
     return { form, ta };
   };
   const showThread = async id => {
@@ -2498,10 +4003,18 @@ function askPanel(o) {
         } }, "History")),
       hist);
   };
+  const auto = async () => {
+    convo.replaceChildren(h("div", { class: "loading" }, "Loading…"));
+    try {
+      const r = await api(`${HUB}/ask`, { ...o.history, limit: 1 });
+      if (r.asks.length) return showThread(r.asks[0].id);
+      showThread((await send("POST", `${HUB}/ask`, { question: o.auto, ...o.extra })).id);
+    } catch (err) { convo.replaceChildren(h("div", { class: "error" }, err.message)); }
+  };
   const box = h("details", { class: "enrich ask-review", open: !!o.open,
     ontoggle: e => { if (e.target.open && !convo.childElementCount) drawStart(); } },
     h("summary", null, h("b", null, o.title), h("span", { class: "muted small" }, ` · ${o.note}; uses the Ask model`)), convo);
-  if (o.open) drawStart();
+  if (o.open) (o.auto ? auto : drawStart)();
   return h("div", { class: "review-ask" }, box);
 }
 
@@ -2622,7 +4135,7 @@ function watchRow(reviewId, r) {
   return h("div", { class: "row" }, h("label", { class: "inline" }, toggle, " Watch this PR for replies"),
     h("span", { class: "muted small" }, r.last_checked ? `last checked ${ago(r.last_checked)}` : "not checked yet"),
     h("button", { class: "btn small", onclick: async () => {
-      try { const out = await send("POST", `${HUB}/reviews/${reviewId}/check`); flash(msg, `${out.new} new`); if (out.new) { lastListKey = null; render(); } }
+      try { const out = await send("POST", `${HUB}/reviews/${reviewId}/check`); flash(msg, `${out.new} new`); if (out.new) { refresh(); } }
       catch (err) { flash(msg, err.message, false); }
     } }, "Check now"), msg);
 }
@@ -2667,9 +4180,124 @@ setInterval(updateFocusBadge, 120000);
 updateReviewBadge();
 setInterval(updateReviewBadge, 60000);
 
+// ---------------------------------------------------------------- live updates
+// The server says which part changed (Server-Sent Events, only this person's); the page shown asks for it again,
+// quietly, in place. Never while you're typing, editing or have just touched the page: it waits until you've paused.
+
+const LIVE_VIEWS = {  // what changed -> the pages that show it
+  items: ["today", "focus", "metrics"], focus: ["focus"], notes: ["notes", "today", "focus", "todos"],
+  reviews: ["reviews", "focus"], ask: ["ask"], today: ["today", "metrics"], documents: ["documents", "ask"], index: ["today", "todos", "browse", "people"],
+};
+// A desktop alert for new Focus items in the chosen bands, from any open page (Settings under Focus turns it on, per
+// browser). The server says when ("focus"); one alert however many pages are open (tag).
+const deskAlerts = {
+  can: () => "Notification" in window && isSecureContext,
+  on: () => deskAlerts.can() && Notification.permission === "granted" && localStorage.getItem("deskAlerts") === "on",
+  since: Date.now() / 1000,
+  async check() {
+    if (!deskAlerts.on()) return;
+    try {
+      const r = await api(`${HUB}/priorities/new`, { since: deskAlerts.since });
+      deskAlerts.since = r.now;
+      const keys = new Set(r.items.filter(i => r.notify.includes(i.band)).map(i => i.key));
+      if (!keys.size) return;
+      const items = (await api(`${HUB}/priorities`)).items.filter(i => keys.has(i.key));
+      if (!items.length) return;
+      const line = i => `${i.band}` + (r.details && !sensitiveOf(i.note_id) ? ` · ${i.title.slice(0, 120)}` : "");
+      const n = new Notification(items.length === 1 ? "New in Focus" : `${items.length} new in Focus`, { body: items.slice(0, 4).map(line).join("\n"), tag: "focus" });
+      n.onclick = () => { window.focus(); go("focus", {}); n.close(); };
+    } catch { /* the badge and the next event still show it */ }
+  },
+};
+const LIVE_BADGES = { focus: () => { updateFocusBadge(); deskAlerts.check(); }, reviews: updateReviewBadge };
+const LIVE_IDLE_MS = 15000;
+let liveStale = false, liveTimer = null, lastTouch = 0;
+["pointerdown", "keydown", "wheel", "touchstart"].forEach(t => addEventListener(t, () => { lastTouch = Date.now(); }, { passive: true, capture: true }));
+
+function liveBusy() {
+  const a = document.activeElement;
+  if (a && (/INPUT|TEXTAREA|SELECT/.test(a.tagName) || a.isContentEditable)) return true;
+  if (noteEditor?.active() && noteEditor.unsaved()) return true;  // a note not saved on the server yet
+  if (String(getSelection() || "").trim()) return true;  // selecting text
+  return Date.now() - lastTouch < LIVE_IDLE_MS;
+}
+function liveApply() {
+  clearTimeout(liveTimer); liveTimer = null;
+  if (!liveStale) return;
+  if (document.hidden || liveBusy()) { liveTimer = setTimeout(liveApply, 3000); return; }
+  liveStale = false;
+  refresh();
+}
+// On the Notes page, a change made elsewhere redraws only the list beside the open note: the note being written stays
+// as it is, and the list keeps its filter and scroll position. Not while the filter is being typed in.
+let liveListTimer = null;
+async function liveNoteList() {
+  clearTimeout(liveListTimer);
+  const v = notesView;
+  if (!v || v.kind !== "notes" || !v.root.isConnected) return;
+  if (v.side.contains(document.activeElement)) { liveListTimer = setTimeout(liveNoteList, 3000); return; }
+  const kept = v.side.querySelector("input[type=search]")?.value || "", top = v.side.querySelector(".note-list")?.scrollTop || 0;
+  await drawNoteList(v.side, route().params.get("id"));
+  const filter = v.side.querySelector("input[type=search]");
+  if (kept && filter) { filter.value = kept; filter.dispatchEvent(new Event("input")); }
+  const list = v.side.querySelector(".note-list");
+  if (list) list.scrollTop = top;
+}
+function liveEvent(e) {
+  let ev;
+  try { ev = JSON.parse(e.data); } catch { return; }
+  if (!ev.topic || ev.origin === CLIENT_ID) return;
+  LIVE_BADGES[ev.topic]?.();
+  if (ev.topic === "notes") {
+    delete listCache[`${HUB}/notes`];  // a note made or changed elsewhere (another device, or Claude): not the minute-old list
+    if (route().view === "notes") return liveNoteList();
+  }
+  if (ev.topic === "index") loadSensitive().then(changed => {  // something was found sensitive, or cleared
+    if (!changed) return;
+    liveStale = true;
+    clearTimeout(liveTimer); liveTimer = setTimeout(liveApply, 1500);
+  });
+  if (!(LIVE_VIEWS[ev.topic] || []).includes(route().view)) return;
+  liveStale = true;
+  clearTimeout(liveTimer); liveTimer = setTimeout(liveApply, 1500);  // a burst of changes: one refresh
+}
+// A new version of the page (a deploy changed its files): checked when the live connection opens (it drops and comes
+// back when the server restarts), when the tab is shown again, on every move to another screen and every 10 minutes.
+// A small note offers a reload on every screen; "Not now" hides it until the next screen. Nothing reloads by itself,
+// so nothing being written is lost.
+const pageVersion = {
+  loaded: null, ready: null, hiddenOn: null,
+  async check() {
+    let v;
+    try { v = (await api("/version")).ui; } catch { return; }
+    if (!v) return;
+    if (!this.loaded) { this.loaded = v; return; }  // the version this page loaded with
+    if (v === this.loaded) return;
+    if (v !== this.ready) { this.ready = v; this.hiddenOn = null; }
+    if (this.hiddenOn === location.hash || document.querySelector(".update-note")) return;
+    const note = h("div", { class: "update-note", role: "status" },
+      h("span", null, "A new version of Priority Hub is ready."),
+      h("button", { class: "btn small primary", type: "button", onclick: () => location.reload() }, "Reload"),
+      h("button", { class: "btn small icon", type: "button", title: "Not now", "aria-label": "Not now", onclick: () => { this.hiddenOn = location.hash; note.remove(); } }, "✕"));
+    document.body.append(note);
+  },
+};
+if (window.EventSource) {
+  const live = new EventSource(`${API}/events`);  // reconnects by itself
+  live.onmessage = liveEvent;
+  live.onopen = () => pageVersion.check();
+} else pageVersion.check();
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (liveStale) liveApply();
+  pageVersion.check();
+});
+addEventListener("hashchange", () => { liveStale = false; pageVersion.check(); });  // a new page loads fresh anyway
+setInterval(() => { if (!document.hidden) pageVersion.check(); }, 10 * 60 * 1000);
+
 // ---------------------------------------------------------------- Focus (priorities)
 
-const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report", ticket: "ADO ticket" };
+const KIND_LABEL = { todo: "to-do", ns_todo: "Note Station to-do", review_reply: "PR review", email: "email", chat: "Teams chat", next_step: "meeting next step", report: "automated report", ticket: "ADO ticket", my_pr: "your PR" };
 
 const FOCUS_DEFAULTS = { bands: "P1,P2,P3", days: 14, kinds: "todo,next_step,message,review,ticket" };
 const FOCUS_PAGE = 25;
@@ -2686,7 +4314,7 @@ function focusFilters() {
 }
 
 function focusFilterBar(f, data) {
-  const save = changes => { localStorage.setItem("focusFilters", JSON.stringify({ ...f, ...changes })); focusLimit = FOCUS_PAGE; lastListKey = null; render(); };
+  const save = changes => { localStorage.setItem("focusFilters", JSON.stringify({ ...f, ...changes })); focusLimit = FOCUS_PAGE; refresh(); };
   const sel = (value, options, onchange) => h("select", { onchange: e => onchange(e.target.value) },
     options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
   const kinds = new Set(f.kinds.split(",").filter(Boolean));
@@ -2709,7 +4337,7 @@ const focusTabs = show => h("div", { class: "seg" }, FOCUS_TABS.map(([v, l]) =>
 async function viewFocus(params) {
   const show = params.get("show") || "open";
   const root = h("div", { class: "list-inner focus" });
-  listPane.replaceChildren(root);
+  mount(root);
   if (show === "notes") return focusNotesView(root, params);
   loading(root);
   const f = focusFilters();
@@ -2734,14 +4362,15 @@ async function viewFocus(params) {
   if (show === "open" && items.length) {
     const top = items[0];
     parts.push(h("div", { class: "next-up clickable", title: "Open where it came from", onclick: () => openFocusItem(top) }, h("div", { class: "muted small" }, "Next up"),
-      h("div", { class: "next-title" }, top.title), h("div", { class: "muted small" }, `${KIND_LABEL[top.kind] || top.kind} · ${top.detail}`)));
+      h("div", { class: "next-title" }, veil(top.title, itemDocs(top), true)), h("div", { class: "muted small" }, `${KIND_LABEL[top.kind] || top.kind} · `, veil(top.detail, itemDocs(top), true, true))));
   }
   if (!items.length) parts.push(h("div", { class: "empty" }, show === "open" ? (data.total ? "Nothing matches these filters." : "Nothing waiting on you. 🎉") : `Nothing ${show}.`));
   if (show === "done") {
     parts.push(h("ul", { class: "results" }, items.map(i => h("li", { class: "card" },
-      h("div", { class: "card-title" }, i.title || i.key),
-      i.notes ? notesLine(i) : null,
-      h("div", { class: "row" }, h("span", { class: "muted small" }, i.done_at ? `done ${ago(i.done_at)}` : "done"),
+      h("div", { class: "card-title" }, veil(i.title || i.key, itemDocs(i), true)),
+      i.notes ? veil(notesLine(i), itemDocs(i)) : null,
+      h("div", { class: "row" }, i.closed_as === "duplicate" ? h("span", { class: "badge", title: "Closed as a duplicate: nothing was done for this one" }, "duplicate") : null,
+        h("span", { class: "muted small" }, (i.closed_as === "duplicate" ? "closed " : "done ") + (i.done_at ? ago(i.done_at) : "")),
         h("button", { class: "btn small", onclick: () => setPrio(i, { done: false }) }, "Reopen"),
         notesToggle(i))))));
   } else {
@@ -2760,7 +4389,7 @@ async function viewFocus(params) {
     });
     parts.push(list);
     if (show === "open" && data.matching > items.length) {
-      parts.push(h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { focusLimit += FOCUS_PAGE; lastListKey = null; render(); } },
+      parts.push(h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { focusLimit += FOCUS_PAGE; refresh(); } },
         `Show ${Math.min(FOCUS_PAGE, data.matching - items.length)} more`), h("span", { class: "muted small" }, `${items.length} of ${data.matching}`)));
     }
   }
@@ -2769,6 +4398,9 @@ async function viewFocus(params) {
 }
 
 // Open a Focus item where it came from: a chat or email preview, the note or transcript section, the review, or its link
+// The search documents a Focus item comes from (its note, chat or email), for blurring sensitive ones
+const itemDocs = it => [it.note_id, it.extra && it.extra.item_id, ((it.key || "").match(/^(?:item|ticket|nstodo):(.+)$/) || [])[1]].filter(Boolean);
+
 function openFocusItem(it) {
   document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
   document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`)?.classList.add("selected");
@@ -2797,12 +4429,12 @@ function prioRow(it, idx, items, show) {
   const row = h("div", { class: "prio prio-" + (it.band || "P4") + (it.pinned ? " pinned" : "") + (tagged ? " tagged" : ""), draggable: show === "open" ? "true" : "false", "data-key": it.key },
     h("span", { class: "grip", title: "Drag to reorder" }, "⋮⋮"),
     h("div", { class: "prio-main", onclick: open },
-      h("div", { class: "prio-title" }, it.pinned ? "📌 " : "", it.isNew ? h("span", { class: "badge new-item", title: "New since you last looked" }, "New") : null, it.isNew ? " " : "", tagged ? h("span", { class: "badge tag-you", title: `${it.extra.tagged_by} tagged you` }, "@ you") : null, tagged ? " " : "", inline(it.title)),
-      h("div", { class: "meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), h("span", null, it.detail),
+      h("div", { class: "prio-title" }, it.pinned ? "📌 " : "", it.isNew ? h("span", { class: "badge new-item", title: "New since you last looked" }, "New") : null, it.isNew ? " " : "", tagged ? h("span", { class: "badge tag-you", title: `${it.extra.tagged_by} tagged you` }, "@ you") : null, tagged ? " " : "", veil(inline(it.title), itemDocs(it), true)),
+      h("div", { class: "meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), veil(h("span", null, it.detail), itemDocs(it), true, true),
         it.due ? h("span", { class: "badge " + (it.due <= isoDay(new Date()) ? "sev-blocker" : "sev-major") }, `due ${fmtDate(it.due, false)}`) : h("span", null, fmtDate(it.date, false)),
         it.manual ? h("span", { class: "muted small" }, "set by you") : null),
-      it.reasons.length ? h("div", { class: "reasons" }, it.reasons.map(r => h("span", { class: "chip static" }, r))) : null,
-      it.notes ? notesLine(it) : null),
+      it.reasons.length ? veil(h("div", { class: "reasons" }, it.reasons.map(r => h("span", { class: "chip static" }, r))), itemDocs(it), false, true) : null,
+      it.notes ? veil(notesLine(it), itemDocs(it)) : null),
     h("div", { class: "prio-actions" },
       show === "open" ? [
         h("button", { class: "btn small", title: "Move up", disabled: idx === 0, onclick: () => move(it, items, idx - 1) }, "↑"),
@@ -2811,8 +4443,11 @@ function prioRow(it, idx, items, show) {
         h("button", { class: "btn small", title: it.pinned ? "Unpin" : "Pin to the top", onclick: () => setPrio(it, { pinned: !it.pinned }) }, it.pinned ? "Unpin" : "Pin"),
         snooze,
         notesToggle(it),
+        suggestBtn(it),
+        askBtn(it),
+        dupBtn(it),
         h("button", { class: "btn small primary", title: "Done: remove from Focus", onclick: () => setPrio(it, { done: true }) }, "Done")]
-        : [notesToggle(it), h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")]));
+        : [notesToggle(it), suggestBtn(it), askBtn(it), h("button", { class: "btn small", onclick: () => setPrio(it, { snoozed_until: null }) }, "Wake up")]));
   row.addEventListener("dragstart", e => { e.dataTransfer.setData("text/plain", it.key); row.classList.add("dragging"); });
   row.addEventListener("dragend", () => row.classList.remove("dragging"));
   row.addEventListener("dragover", e => { e.preventDefault(); row.classList.add("drop-target"); });
@@ -2824,6 +4459,46 @@ function prioRow(it, idx, items, show) {
     if (from >= 0 && from !== idx) move(items[from], items, idx);
   });
   return row;
+}
+
+// Close a Focus item as a duplicate of another: it leaves Focus like Done, but the Done tab and the day's log show that
+// nothing was done for it.
+const dupBtn = it => h("button", { class: "btn small", title: "Duplicate: remove from Focus without marking it done",
+  onclick: e => { e.stopPropagation(); setPrio(it, { duplicate: true }); } }, "Duplicate");
+
+// Suggest how to get a Focus item done: Ask researches the item (its note, related chats, work items, code) and proposes
+// the next step and a plan. Opens the item's last suggestion if there is one; "New question" asks again.
+const SUGGEST_Q = "How do I get this done? Suggest the next step and a short plan.";
+const suggestBtn = it => h("button", { class: "btn small", title: "Suggest how to get this done (Ask researches it)",
+  onclick: e => { e.stopPropagation(); showSuggest(it); } }, "💡 Suggest");
+// Ask your own question with the item as its context (the note or meeting it came from, its action notes)
+const askBtn = it => h("button", { class: "btn small", title: "Ask your own question about this item; Ask starts from the item and where it came from",
+  onclick: e => { e.stopPropagation(); showSuggest(it, true); } }, "Ask");
+
+function showSuggest(it, own = false) {
+  document.querySelectorAll(".prio.selected").forEach(x => x.classList.remove("selected"));
+  document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`)?.classList.add("selected");
+  openPeek();
+  notePane.hidden = false;
+  layout.classList.add("reading");
+  const scope = `task:${it.key}`;
+  notePane.replaceChildren(
+    h("div", { class: "note-tools" },
+      h("button", { class: "btn small", type: "button", onclick: closeNote, title: "Close (Esc)" }, "✕ Close"),
+      h("button", { class: "btn small", onclick: () => openFocusItem(it) }, "Open the item"),
+      dupBtn(it),
+      h("button", { class: "btn small", onclick: () => setPrio(it, { done: true }) }, "Done")),
+    h("header", { class: "note-head" }, h("h1", null, veil(inline(it.title), itemDocs(it), true)),
+      h("div", { class: "note-meta" }, h("span", { class: "badge" }, KIND_LABEL[it.kind] || it.kind), veil(h("span", null, it.detail), itemDocs(it), true, true),
+        it.due ? h("span", null, `due ${fmtDate(it.due, false)}`) : null, h("span", { class: "badge" }, it.band)),
+      it.reasons && it.reasons.length ? veil(h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))), itemDocs(it), false, true) : null),
+    askPanel({ title: own ? "Ask about this item" : "Suggestion", open: true, auto: own ? null : SUGGEST_Q, extra: { scope }, history: { scope },
+      note: "starts from the item and where it came from, and searches your notes, chats, work items and code",
+      placeholder: own ? "e.g. \"What did we already decide about this?\"" : "e.g. \"Who should I involve?\"",
+      examples: own ? ["What was said about this, and by whom?", "What's already been done about this?", SUGGEST_Q]
+        : [SUGGEST_Q, "Draft a short reply or update I could send.", "Break this into steps I can do today."] }));
+  notePane.scrollTop = 0;
+  if (own) notePane.querySelector(".ask-form textarea")?.focus();
 }
 
 // A chat or email from Focus: show the conversation, why it's here and what's asked, before opening it in Teams/Outlook
@@ -2866,12 +4541,14 @@ async function showFocusContext(it) {
     h("div", { class: "note-tools" },
       h("button", { class: "btn small", type: "button", onclick: closeNote, title: "Close (Esc)" }, "✕ Close"),
       c.url ? h("a", { class: "btn small primary", href: c.url, target: "_blank", rel: "noopener noreferrer" }, `Open in ${app} ↗`) : null,
-      h("button", { class: "btn small", onclick: () => { closeNote(); setPrio(it, { done: true }); } }, "Done")),
-    h("header", { class: "note-head" }, h("h1", null, c.title || "(untitled)"),
-      h("div", { class: "note-meta" }, h("span", null, it.detail), h("span", null, c.container || ""),
+      dupBtn(it),
+      h("button", { class: "btn small", onclick: () => setPrio(it, { done: true }) }, "Done")),
+    h("header", { class: "note-head" }, h("h1", null, veil(c.title || "(untitled)", itemDocs(it), true)),
+      h("div", { class: "note-meta" }, veil(h("span", null, it.detail), itemDocs(it), true, true), h("span", null, c.container || ""),
         h("span", null, fmtDateTime(c.occurred)), h("span", { class: "badge" }, it.band)),
-      it.reasons && it.reasons.length ? h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))) : null),
-    summary, report, ...body,
+      it.reasons && it.reasons.length ? veil(h("div", { class: "reasons" }, h("span", { class: "muted small" }, "In Focus because: "), it.reasons.map(r => h("span", { class: "chip static" }, r))), itemDocs(it), false, true) : null,
+      it.extra && it.extra.item_id ? sensBar(it.extra.item_id, () => showFocusContext(it)) : null),
+    veil([summary, report, ...body], itemDocs(it)),
     h("div", { class: "fx-notes" }, h("div", { class: "panel-title" }, "What I did"), notesPanel(it, { inPreview: true })),
     askPanel({ title: `Ask about this ${rep ? "report" : c.kind === "chat" ? "conversation" : "email"}`, extra: { scope: `msg:${it.key}` }, history: { scope: `msg:${it.key}` },
       note: "knows this conversation and can look up the background in your notes, meetings and other chats",
@@ -2914,7 +4591,7 @@ async function viewToday(params) {
   const today = isoDayOf(new Date());
   const day = /^\d{4}-\d\d-\d\d$/.test(params.get("d") || "") ? params.get("d") : today;
   const root = h("div", { class: "list-inner today" });
-  listPane.replaceChildren(root);
+  mount(root);
   loading(root);
   let r;
   try { r = await api(`${HUB}/day/${day}`); } catch (err) { return failed(root, err); }
@@ -2955,15 +4632,95 @@ async function viewToday(params) {
   } }, "+ Note at a time");
   const written = r.written.length ? h("section", { class: "day-card" }, h("div", { class: "day-card-head" }, h("b", null, "Notes written this day")),
     h("ul", { class: "day-written" }, r.written.map(n => h("li", null, h("a", { href: "#", onclick: ev => { ev.preventDefault(); showNote(n.note_id, null, ""); } },
-      n.daily ? "🗒 " : "", n.title), n.detail ? h("span", { class: "muted small" }, ` · ${n.detail}`) : null)))) : null;
-  root.replaceChildren(nav, summary, dayNotes, h("div", { class: "row" }, add), list, written);
+      n.daily ? "🗒 " : "", veil(n.title, n.note_id, true)), n.detail ? h("span", { class: "muted small" }, ` · ${n.detail}`) : null)))) : null;
+  root.replaceChildren(nav, summary, chatDigestCard(day, day === today, c.chats), dayNotes, h("div", { class: "row" }, add), list, written);
   if (day === today) list.querySelector(".day-now")?.scrollIntoView({ block: "center" });
+}
+
+// Chat summary: the day's chats summarized so far; each later click updates it with what changed since (decisions
+// reversed or replaced, new topics, things resolved). Earlier summaries of the day stay viewable.
+let digestPoll = null;
+const DIGEST_CHANGE = { new: ["New", "meaning"], update: ["Update", "sev-major"], reversed: ["Changed course", "sev-blocker"], resolved: ["Resolved", "ok"] };
+const DIGEST_STATUS = { new: "new", updated: "updated", resolved: "resolved", unchanged: "" };
+const hmLabel = t => t === "24:00" ? "end of day" : clock(t);
+
+function chatDigestCard(day, isToday, nChats) {
+  const body = h("div", { class: "digest-body" });
+  const card = h("section", { class: "day-card digest" }, body);
+  let list = [], showing = null;
+  const openChat = (d, label) => {
+    const c = (d.chats || {})[label]; if (!c) return;
+    showFocusContext({ key: `item:${c.item_id}`, kind: "chat", title: c.title, detail: "", reasons: [], band: "", extra: { item_id: c.item_id } });
+  };
+  const startIt = async fresh => {
+    try { await send("POST", `${HUB}/day/${day}/digest`, { fresh: !!fresh }); load(); }
+    catch (err) { body.append(h("div", { class: "error" }, err.message)); }
+  };
+  const topicDocs = (d, t) => t.chats.map(l => (d.chats[l] || {}).item_id).filter(Boolean);
+  const topicEl = (d, t) => veil(h("details", { class: "digest-topic" + (t.status === "resolved" ? " resolved" : ""), open: t.status !== "unchanged" && t.status !== "resolved" },
+    h("summary", null, h("b", null, t.title), DIGEST_STATUS[t.status] ? h("span", { class: "badge " + (t.status === "resolved" ? "ok" : "meaning") }, DIGEST_STATUS[t.status]) : null,
+      t.for_me.length ? h("span", { class: "badge tag-you" }, "for you") : null),
+    t.summary ? h("p", null, inline(t.summary)) : null,
+    t.decisions.length ? h("div", null, h("div", { class: "muted small" }, "Decisions"), h("ul", { class: "digest-decisions" }, t.decisions.map(x =>
+      h("li", { class: x.state === "current" ? "" : "superseded" },
+        x.time ? h("span", { class: "muted small" }, `${clock(x.time)} `) : null,
+        h("span", { class: "digest-dtext" }, inline(x.text)),
+        x.state !== "current" ? h("span", { class: "muted small" }, x.state === "replaced" && x.replaced_by ? ` → replaced by: ${x.replaced_by}` : " → dropped") : null,
+        x.why ? h("span", { class: "muted small" }, ` (${x.why})`) : null)))) : null,
+    t.for_me.length ? h("div", null, h("div", { class: "muted small" }, "Asked of you"), h("ul", { class: "digest-forme" }, t.for_me.map(x => h("li", null, inline(x))))) : null,
+    t.open.length ? h("div", null, h("div", { class: "muted small" }, "Open"), h("ul", null, t.open.map(x => h("li", null, inline(x))))) : null,
+    t.chats.length ? h("div", { class: "row digest-chats" }, h("span", { class: "muted small" }, "From:"),
+      t.chats.map(l => h("button", { class: "chip", type: "button", title: "Open this chat", onclick: () => openChat(d, l) }, (d.chats[l] || {}).title || l))) : null),
+    topicDocs(d, t));
+  const draw = () => {
+    const latest = list[0];
+    const d = showing ? list.find(x => x.id === showing) || latest : latest;
+    const done = list.filter(x => x.status === "done");
+    const running = latest && latest.status === "running";
+    const prevDone = done[0];
+    const btn = running ? h("button", { class: "btn small", disabled: true }, "Summarizing…")
+      : h("button", { class: "btn small primary", type: "button", title: prevDone ? `Read what arrived since ${hmLabel(prevDone.upto)} and update the summary` : "Summarize the day's chats so far",
+        onclick: () => { showing = null; startIt(false); } }, prevDone ? `Update: what's new since ${hmLabel(prevDone.upto)}` : (isToday ? "Summarize chats so far" : "Summarize the day's chats"));
+    const picker = done.length > 1 ? h("select", { title: "Earlier summaries of this day", onchange: e => { showing = e.target.value; draw(); } },
+      done.map(x => h("option", { value: x.id, selected: d && x.id === d.id }, `As of ${hmLabel(x.upto)}`))) : null;
+    const head = h("div", { class: "day-card-head" }, h("b", { class: "grow" }, "💬 Chat summary"), picker, btn,
+      prevDone && !running ? h("button", { class: "btn small", type: "button", title: "Summarize the whole day again from scratch", onclick: () => { showing = null; startIt(true); } }, "Start over") : null);
+    const parts = [head];
+    if (!d) parts.push(h("div", { class: "muted small" }, nChats ? `${nChats} chat${nChats === 1 ? "" : "s"} so far. Summarize them to see the topics, decisions and what's asked of you; click again later to see what changed.` : "No chats yet."));
+    else if (d.status === "running") parts.push(h("div", { class: "muted small loading" }, d.since ? `Reading what arrived since ${hmLabel(d.since)}…` : "Reading the day's chats…"));
+    else if (d.status === "failed") parts.push(h("div", { class: "alert" }, `Couldn't summarize: ${d.error}`));
+    else {
+      const r = d.result || {};
+      const anySens = (r.topics || []).flatMap(t => topicDocs(d, t));  // a headline or change may be about one of them
+      parts.push(h("div", { class: "muted small" }, `As of ${hmLabel(d.upto)}`, d.since ? ` · ${d.new_messages} new message${d.new_messages === 1 ? "" : "s"} since ${hmLabel(d.since)}` : ` · ${d.new_messages} messages`,
+        d.id !== (prevDone || {}).id ? " · an earlier summary" : ""));
+      if (r.headline) parts.push(veil(h("div", { class: "digest-headline" }, inline(r.headline)), anySens));
+      if (d.since) parts.push(r.changes.length ? h("div", { class: "digest-changes" }, h("div", { class: "panel-title" }, `What changed since ${hmLabel(d.since)}`),
+        h("ul", null, r.changes.map(c => { const [l, cls] = DIGEST_CHANGE[c.type] || DIGEST_CHANGE.update;
+          const t = (r.topics || []).find(x => x.title === c.topic);
+          return h("li", null, h("span", { class: "badge " + cls }, l), " ", veil([c.topic ? h("b", null, c.topic + ": ") : null, inline(c.text)], t ? topicDocs(d, t) : anySens, true)); })))
+        : h("div", { class: "muted small" }, d.new_messages ? "Nothing of substance changed." : `No new messages since ${hmLabel(d.since)}.`));
+      const topics = r.topics || [];
+      if (topics.length) parts.push(h("div", { class: "digest-topics" }, topics.map(t => topicEl(d, t))));
+      else parts.push(h("div", { class: "muted small" }, "Nothing worth summarizing yet."));
+    }
+    body.replaceChildren(...parts);
+    clearTimeout(digestPoll);
+    if (running) digestPoll = setTimeout(() => { if (document.body.contains(card)) load(); }, 3000);
+  };
+  const load = async () => {
+    try { list = (await api(`${HUB}/day/${day}/digests`)).digests; } catch (err) { return body.replaceChildren(h("div", { class: "error" }, err.message)); }
+    draw();
+  };
+  body.append(h("div", { class: "muted small" }, "Loading chat summary…"));
+  load();
+  return card;
 }
 
 // A meeting (or a recording, or a note at a time): time, title, join link, the recording, and your notes on it
 // Put an item with a meeting ("" = automatic, "none" = on its own), then redraw the day
 async function linkItem(day, itemId, target) {
-  try { await send("PUT", `${HUB}/day/${day}/link`, { item_id: itemId, target }); lastListKey = null; render(); }
+  try { await send("PUT", `${HUB}/day/${day}/link`, { item_id: itemId, target }); refresh(); }
   catch (err) { alert(err.message); }
 }
 
@@ -2982,18 +4739,20 @@ function dayEvent(day, e, isToday, editNow, targets) {
   const now = new Date();
   const live = isToday && start && end && now >= new Date(start - 15 * 60000) && now <= end;
   const range = e.type === "event" && start && end && !e.all_day ? `${clock(e.time)}–${clock(end.toTimeString().slice(0, 5))}` : e.all_day ? "All day" : clock(e.time || "");
-  const recs = (e.recordings || []).map(rec => h("details", { class: "day-rec", open: !!rec.summary && !e.notes },
+  const recs = (e.recordings || []).map(rec => veil(h("details", { class: "day-rec", open: !!rec.summary && !e.notes },
     h("summary", null, "🎥 Recorded", rec.summary ? " · summary" : "", rec.transcript_id ? " · transcript" : "", rec.next_steps.length ? ` · ${rec.next_steps.length} next step${rec.next_steps.length === 1 ? "" : "s"}` : ""),
-    rec.summary ? h("div", { class: "day-summary" }, inline(rec.summary.slice(0, 1500))) : null,
-    rec.next_steps.length ? h("ul", { class: "day-steps" }, rec.next_steps.map(s => h("li", { class: (s.mine ? "mine" : "") + (s.note_id ? " clickable" : ""),
+    rec.summary ? clamp(h("div", { class: "day-summary" }, inline(rec.summary)), `summary:${rec.summary_id || e.key}`, 5) : null,
+    rec.next_steps.length ? clamp(h("ul", { class: "day-steps" }, rec.next_steps.map(s => h("li", { class: (s.mine ? "mine" : "") + (s.note_id ? " clickable" : ""),
       title: s.note_id ? "Open the transcript where this was said" : "", onclick: s.note_id ? () => showNote(s.note_id, s.section_id || null, "") : null },
       s.text, s.owner ? h("span", { class: "muted small" }, ` · ${s.mine ? "you" : s.owner}`) : null, s.due ? h("span", { class: "muted small" }, ` · due ${fmtDate(s.due, false)}`) : null,
-      s.quote ? h("div", { class: "day-quote" }, `“${s.quote}”`, s.note_id ? h("span", { class: "muted small" }, " · open the transcript ›") : null) : null))) : null,
+      s.quote ? h("div", { class: "day-quote" }, `“${s.quote}”`, s.note_id ? h("span", { class: "muted small" }, " · open the transcript ›") : null) : null))),
+      `steps:${rec.summary_id || e.key}`, 8) : null,
     h("div", { class: "row" },
       rec.summary_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.summary_id, null, "") }, "Open the summary") : null,
       rec.transcript_id ? h("button", { class: "btn small", type: "button", onclick: () => showNote(rec.transcript_id, null, "") }, "Transcript") : null,
       rec.item_ids && rec.item_ids.length ? linkPicker(day, rec.item_ids[0], targets, e.key,
-        { automatic: true, label: rec.linked_by_hand ? "Belongs here (set by you) · change…" : "Belongs to… (matched automatically)" }) : null)));
+        { automatic: true, label: rec.linked_by_hand ? "Belongs here (set by you) · change…" : "Belongs to… (matched automatically)" }) : null)),
+    [rec.summary_id, rec.transcript_id, ...(rec.item_ids || [])]));
   const heading = `${e.time || "00:00"} · ${e.title}`;
   return h("section", { class: "day-card day-event" + (live ? " live" : "") + (e.type === "recording" ? " unplanned" : ""), "data-time": e.time || "" },
     h("div", { class: "day-card-head" },
@@ -3008,12 +4767,37 @@ function dayEvent(day, e, isToday, editNow, targets) {
     sectionBox(day, e.key, heading, e.notes || "", "Add notes…", editNow));
 }
 
+// Long text shown short: a few lines, faded, with "Show more" (only when it really is longer). What you expand stays
+// expanded when the page refreshes (key: which text this is).
+const expandedText = new Set();
+function clamp(el, key, lines = 6) {
+  const wrap = h("div", { class: "clamp", style: `--clamp-lines:${lines}` }, el);
+  const btn = h("button", { class: "linkish small clamp-toggle", type: "button", onclick: e => {
+    e.stopPropagation();
+    const open = wrap.classList.toggle("open");
+    if (open) expandedText.add(key); else expandedText.delete(key);
+    btn.textContent = open ? "Show less" : "Show more";
+  } }, "Show more");
+  if (expandedText.has(key)) { wrap.classList.add("open"); btn.textContent = "Show less"; }
+  btn.hidden = true;
+  const check = () => {
+    if (wrap.classList.contains("open")) return;
+    const over = el.offsetHeight > wrap.clientHeight + 4;
+    wrap.classList.toggle("over", over);
+    btn.hidden = !over;
+  };
+  if (window.ResizeObserver) { const ro = new ResizeObserver(check); ro.observe(wrap); ro.observe(el); }
+  else btn.hidden = false;
+  return h("div", { class: "clamp-box" }, wrap, btn);
+}
+
 // One section of the day's note: shown as text, edited in place, saved on its own
 function sectionBox(day, key, heading, text, placeholder, editNow) {
   const box = h("div", { class: "day-section" });
   let base = text || "";
   const show = () => box.replaceChildren(base
-    ? h("div", { class: "note-body md-preview day-notes-text", title: "Edit", onclick: edit }, ...renderMarkdown(base, null, null))
+    ? clamp(h("div", { class: "note-body md-preview day-notes-text", title: "Edit", onclick: edit }, ...renderMarkdown(base, null, null)),
+            `notes:${day}:${key}`, 8)
     : h("button", { class: "linkish day-add", type: "button", onclick: edit }, placeholder));
   function edit() {
     const ta = h("textarea", { rows: Math.max(3, base.split("\n").length + 1), placeholder });
@@ -3061,10 +4845,134 @@ function dayRow(e, day, targets, linkedTo) {
   return h("div", { class: "day-row" + (clickable ? " clickable" : ""), "data-time": e.time || "", onclick: clickable ? open : null },
     h("span", { class: "day-time" }, clock(e.time || "")),
     h("span", { class: "day-icon", title: DAY_KIND[e.type] || e.type }, DAY_ICON[e.type] || "•"),
-    h("span", { class: "grow day-row-text" }, h("span", null, e.title), e.detail ? h("span", { class: "muted small" }, ` · ${e.detail}`) : null),
+    h("span", { class: "grow day-row-text" }, veil(h("span", null, e.title), e.item_id, true),
+      e.type === "chat" && e.until && e.until !== e.time ? h("span", { class: "muted small" }, ` · until ${clock(e.until)}`) : null,
+      e.detail ? veil(h("span", { class: "muted small" }, ` · ${e.detail}`), e.item_id, true, true) : null),
     e.item_id && day && linkedTo ? h("button", { class: "btn small", type: "button", title: "Unlink from this meeting",
       onclick: ev => { ev.stopPropagation(); linkItem(day, e.item_id, ""); } }, "Unlink") : null,
     e.item_id && day && !linkedTo && (targets || []).length ? linkPicker(day, e.item_id, targets, null, { label: "Link…" }) : null);
+}
+
+// ---------------------------------------------------------------- Time: where the day and week went (estimates)
+
+const TIME_KINDS = { meeting: "Meetings", chat: "Chats", pr: "PRs" };
+function fmtMin(m) {
+  m = Math.round(m || 0);
+  if (m < 60) return `${m} m`;
+  return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} m` : ""}`;
+}
+const toMin = hm => Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3, 5));
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
+
+// The day as a bar: work hours shaded, each block where it happened (meetings, chats, PR sittings)
+function timeBar(s) {
+  const blocks = s.blocks || [];
+  const w0 = toMin(s.work.start), w1 = toMin(s.work.end);
+  const lo = Math.min(w0, ...blocks.map(b => toMin(b.start))), hi = Math.max(w1, ...blocks.map(b => toMin(b.end)));
+  const span = Math.max(60, hi - lo), pos = m => `${((m - lo) / span) * 100}%`;
+  return h("div", { class: "time-bar", title: `Work hours ${clock(s.work.start)}–${clock(s.work.end)}` },
+    s.workday ? h("div", { class: "time-work", style: `left:${pos(w0)};width:${((w1 - w0) / span) * 100}%` }) : null,
+    blocks.map(b => h("div", { class: `time-block ${b.kind}`, style: `left:${pos(toMin(b.start))};width:max(3px,${(Math.max(1, toMin(b.end) - toMin(b.start)) / span) * 100}%)`,
+      title: `${clock(b.start)}–${clock(b.end)} · ${b.title} · ${fmtMin(b.minutes)} (${b.basis})` })),
+    h("span", { class: "time-tick l" }, clock(`${String(Math.floor(lo / 60)).padStart(2, "0")}:${String(lo % 60).padStart(2, "0")}`)),
+    h("span", { class: "time-tick r" }, clock(`${String(Math.floor(hi / 60) % 24).padStart(2, "0")}:${String(hi % 60).padStart(2, "0")}`)));
+}
+
+function timeFacts(s) {
+  const m = s.minutes, c = s.counts;
+  const bits = [
+    [`meeting`, `Meetings ${fmtMin(m.meetings)}`, plural(c.meetings, "meeting")],
+    [`chat`, `Chats ${fmtMin(m.chats)}`, `${c.conversations_yours} of ${plural(c.conversations, "conversation")}, ${plural(c.replies, "reply", "replies")}`],
+    [`pr`, `PRs ${fmtMin(m.prs)}`, [c.prs_reviewed && `${c.prs_reviewed} reviewed`, c.prs_opened && `${c.prs_opened} opened`,
+      c.pushes && plural(c.pushes, "push", "pushes"), c.prs_merged && `${c.prs_merged} merged`, c.pr_comments && plural(c.pr_comments, "comment"),
+      c.prs_without_activity && `${c.prs_without_activity} without activity`].filter(Boolean).join(", ") || "none"],
+  ];
+  const extra = [m.longest_free != null && `Longest free stretch ${fmtMin(m.longest_free)}`,
+    m.outside_hours && `Outside work hours ${fmtMin(m.outside_hours)}`,
+    m.during_meetings && `Chats and PRs during meetings ${fmtMin(m.during_meetings)}`].filter(Boolean);
+  return [h("div", { class: "time-facts" }, bits.map(([k, label, detail]) =>
+    h("span", { class: "time-fact" }, h("i", { class: `time-dot ${k}` }), h("b", null, label), h("span", { class: "muted small" }, ` · ${detail}`)))),
+    extra.length ? h("div", { class: "muted small" }, extra.join(" · ")) : null];
+}
+
+// My metrics: one day (its bar and counts) and the week around it, all estimates
+async function viewMetrics(params) {
+  const root = h("div", { class: "list-inner time-page" });
+  mount(root);
+  loading(root);
+  const pick = /^\d{4}-\d\d-\d\d$/.test(params.get("d") || "") ? params.get("d") : isoDayOf(new Date());
+  let w, s;
+  try { [w, s] = await Promise.all([api(`${HUB}/metrics/week/${pick}`), api(`${HUB}/metrics/day/${pick}`)]); } catch (err) { return failed(root, err); }
+  const shift = n => { const d = new Date(w.start + "T12:00:00"); d.setDate(d.getDate() + n); return isoDayOf(d); };
+  const thisWeek = w.start <= isoDayOf(new Date()) && isoDayOf(new Date()) <= w.end;
+  const nav = h("div", { class: "row day-nav" },
+    h("button", { class: "btn small", type: "button", title: "Previous week", onclick: () => go("metrics", { d: shift(-7) }) }, "‹"),
+    h("h2", { class: "page-h grow" }, thisWeek ? "This week" : "Week", h("span", { class: "muted day-date" }, ` ${fmtDate(w.start, false)} – ${fmtDate(w.end, true)}`)),
+    thisWeek ? null : h("button", { class: "btn small", type: "button", onclick: () => go("metrics", {}) }, "This week"),
+    h("button", { class: "btn small", type: "button", title: "Next week", onclick: () => go("metrics", { d: shift(7) }) }, "›"));
+  const m = w.minutes, c = w.counts;
+  const tiles = h("div", { class: "time-tiles" }, [["Total", m.total, ""], ["Meetings", m.meetings, "meeting"], ["Chats", m.chats, "chat"], ["PRs", m.prs, "pr"]]
+    .map(([label, v, k]) => h("div", { class: "time-tile" }, h("div", { class: "muted small" }, k ? h("i", { class: `time-dot ${k}` }) : null, label), h("div", { class: "time-big" }, fmtMin(v)))));
+  const most = Math.max(60, ...w.days.filter(d => !d.future).map(d => d.minutes.total));
+  const days = h("div", { class: "time-days" }, w.days.map(d => {
+    const label = new Date(d.day + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric" });
+    if (d.future) return h("div", { class: "time-day future" }, h("span", { class: "time-day-label" }, label), h("span", { class: "muted small" }, "—"));
+    const seg = (k, v) => v ? h("div", { class: `time-seg ${k}`, style: `width:${(v / most) * 100}%`, title: `${TIME_KINDS[k]} ${fmtMin(v)}` }) : null;
+    return h("a", { class: "time-day" + (d.day === pick ? " picked" : ""), href: `#/metrics?d=${d.day}`, title: "Show this day" },
+      h("span", { class: "time-day-label" + (d.workday ? "" : " muted") }, label),
+      h("span", { class: "time-stack" }, seg("meeting", d.minutes.meetings), seg("chat", d.minutes.chats), seg("pr", d.minutes.prs)),
+      h("span", { class: "time-day-total small" }, fmtMin(d.minutes.total)));
+  }));
+  const facts = h("ul", { class: "time-list" },
+    h("li", null, `${plural(c.meetings || 0, "meeting")}`),
+    h("li", null, `${c.conversations_yours || 0} of ${plural(c.conversations || 0, "chat conversation")} with you in them, ${plural(c.replies || 0, "reply", "replies")} (${plural(c.messages || 0, "message")} in all)`),
+    h("li", null, `${plural(c.prs_reviewed || 0, "PR")} reviewed, ${plural(c.pr_comments || 0, "comment")}, ${plural(c.pr_votes || 0, "vote")}; ${plural(c.prs_opened || 0, "PR")} opened, ${plural(c.pushes || 0, "push", "pushes")}, ${c.prs_merged || 0} merged`),
+    m.outside_hours ? h("li", null, `Outside work hours: ${fmtMin(m.outside_hours)}`) : null,
+    m.during_meetings ? h("li", null, `Chats and PRs during meetings: ${fmtMin(m.during_meetings)} (counted once)`) : null,
+    c.prs_without_activity ? h("li", { class: "muted" }, `${plural(c.prs_without_activity, "PR")} changed without recorded activity (counted, no time): update the collector to record PR activity`) : null);
+  const top = w.top.length ? h("section", { class: "day-card" }, h("div", { class: "day-card-head" }, h("b", null, "Where the time went")),
+    h("ul", { class: "time-top" }, w.top.map(t => h("li", null, h("i", { class: `time-dot ${t.kind}` }), h("span", { class: "grow" }, t.title), h("span", { class: "muted small" }, fmtMin(t.minutes)))))) : null;
+  const isToday = pick === isoDayOf(new Date());
+  const dayCard = h("section", { class: "day-card time-card" },
+    h("div", { class: "day-card-head" }, h("b", null, isToday ? "Today" : fmtDate(pick, true)),
+      h("span", { class: "grow muted small" }, ` ${fmtMin(s.minutes.total)} · estimated`),
+      h("a", { class: "small", href: `#/today?d=${pick}` }, "Open the day ›")),
+    timeBar(s), ...timeFacts(s));
+  root.replaceChildren(nav, dayCard, h("h3", { class: "time-sub" }, "The week"), tiles, days, h("section", { class: "day-card" }, facts), top,
+    h("p", { class: "muted small" }, "Estimates: meetings by the calendar or the recording's length; chats and PRs from what you wrote, voted and pushed. ",
+      h("a", { href: "#/admin?section=time" }, "Change the estimates and work hours"), "."));
+}
+
+// Settings › Time: work hours, week start, which meetings count, and the minutes each thing is estimated at
+async function timeCard() {
+  let s;
+  try { s = (await api(`${HUB}/metrics/day/${isoDayOf(new Date())}`)).settings; } catch (err) { return card("Time", err.message); }
+  const note = h("span", { class: "save-note" });
+  const DAYS = [[1, "Mon"], [2, "Tue"], [3, "Wed"], [4, "Thu"], [5, "Fri"], [6, "Sat"], [7, "Sun"]];
+  const dayBoxes = DAYS.map(([n, label]) => h("label", { class: "inline" }, h("input", { type: "checkbox", value: n, checked: s.work_days.includes(n) }), " " + label));
+  const start = h("input", { type: "time", value: s.work_start }), end = h("input", { type: "time", value: s.work_end });
+  const week = h("select", null, [["monday", "Monday"], ["sunday", "Sunday"]].map(([v, l]) => h("option", { value: v, selected: s.week_start === v }, l)));
+  const meetings = h("select", null, [["all", "Every meeting not cancelled or declined"], ["evidence", "Only meetings with a sign I was there (a recording, notes, something linked, or my chat during it)"]]
+    .map(([v, l]) => h("option", { value: v, selected: s.meetings_count === v }, l)));
+  const NUMS = [["meeting_default_minutes", "A recorded meeting with no transcript or calendar times"], ["chat_reply_minutes", "Each chat message of yours"],
+    ["chat_min_minutes", "At least, for a conversation you wrote in"], ["pr_review_minutes", "Reviewing someone's PR (each sitting)"],
+    ["pr_comment_minutes", "Each PR comment you write"], ["pr_vote_minutes", "Each PR vote (approve, wait, reject)"],
+    ["pr_open_minutes", "Opening a PR of yours"], ["pr_push_minutes", "Each push to a PR of yours"],
+    ["pr_gap_minutes", "Your PR activity this far apart is separate sittings"]];
+  const nums = Object.fromEntries(NUMS.map(([k]) => [k, h("input", { type: "number", min: 0, max: 1440, step: 1, value: s[k], style: "width:6em" })]));
+  return card("Time", "Where your days and weeks go, on Today and the Time page. Every figure is an estimate: meetings by the calendar or the recording's real length; chats and PRs only count time for what you wrote, voted or pushed (everything is still counted). Changing these changes past weeks too.",
+    h("div", { class: "row" }, h("span", { class: "muted small" }, "Work days:"), ...dayBoxes),
+    h("div", { class: "row" }, h("label", null, "Work hours from", start), h("label", null, "to", end), h("label", null, "Week starts on", week)),
+    h("div", { class: "row" }, h("label", { class: "grow" }, "Which meetings count", meetings)),
+    h("p", { class: "sub" }, "Minutes for each:"),
+    h("div", { class: "time-settings" }, NUMS.map(([k, label]) => h("label", null, h("span", null, label), nums[k]))),
+    h("div", { class: "row" }, h("button", { class: "btn primary small", type: "button", onclick: async () => {
+      const metrics = { work_days: dayBoxes.map(l => l.querySelector("input")).filter(i => i.checked).map(i => Number(i.value)),
+        work_start: start.value, work_end: end.value, week_start: week.value, meetings_count: meetings.value,
+        ...Object.fromEntries(NUMS.map(([k]) => [k, Number(nums[k].value)])) };
+      try { await send("PATCH", `${HUB}/admin/settings`, { metrics }); flash(note, "Saved"); }
+      catch (err) { flash(note, err.message, false); }
+    } }, "Save"), note));
 }
 
 // ---------------------------------------------------------------- Focus action notes: what you did about an item
@@ -3154,13 +5062,18 @@ async function move(it, items, to) {
   const above = rest[target - 1], below = rest[target];
   try {
     await send("POST", `${HUB}/priorities/reorder`, { key: it.key, above: above ? above.key : null, below: below ? below.key : null });
-    lastListKey = null; render();
+    refresh();
   } catch (err) { alert(err.message); }
 }
 
 async function setPrio(it, changes) {
-  try { await send("POST", `${HUB}/priorities/state`, { key: it.key, changes, title: it.title || "" }); lastListKey = null; render(); }
-  catch (err) { alert(err.message); }
+  const row = document.querySelector(`.prio[data-key="${CSS.escape(it.key)}"]`);
+  const leaves = changes.done === true || changes.duplicate === true || !!changes.snoozed_until;
+  // the item leaves Focus: so does what the side panel shows about it
+  if (leaves && !notePane.hidden && (!row || row.classList.contains("selected"))) closeNote();
+  if (row && leaves) { row.style.maxHeight = row.offsetHeight + "px"; void row.offsetHeight; row.classList.add("leaving"); row.style.maxHeight = "0px"; }
+  try { await send("POST", `${HUB}/priorities/state`, { key: it.key, changes, title: it.title || "" }); refresh(); }
+  catch (err) { if (row) { row.classList.remove("leaving"); row.style.maxHeight = ""; } alert(err.message); }
 }
 
 function focusSettings(s, aiOn) {
@@ -3172,6 +5085,15 @@ function focusSettings(s, aiOn) {
   const notifyBands = ["P1", "P2", "P3", "P4"].map(b => h("label", { class: "inline" }, h("input", { type: "checkbox", value: b, checked: (s.focus_notify || []).includes(b) }), " " + b));
   const hook = h("input", { placeholder: s.notify_webhook_set ? "set (type to replace; empty field keeps it)" : "https://ntfy.sh/your-private-topic", size: 40 });
   const hookNote = h("span", { class: "save-note" });
+  const details = h("input", { type: "checkbox", checked: s.focus_notify_details });
+  const deskNote = h("span", { class: "save-note" });
+  const desk = h("input", { type: "checkbox", checked: deskAlerts.on(), disabled: !deskAlerts.can(), onchange: async () => {
+    if (!desk.checked) { localStorage.setItem("deskAlerts", "off"); return flash(deskNote, "Off"); }
+    if (await Notification.requestPermission() !== "granted") { desk.checked = false; return flash(deskNote, "This browser blocks notifications from Priority Hub: allow them in its site settings", false); }
+    localStorage.setItem("deskAlerts", "on"); deskAlerts.since = Date.now() / 1000;
+    new Notification("Priority Hub", { body: "New Focus items show up like this.", tag: "focus" });
+    flash(deskNote, "On");
+  } });
   const watch = h("input", { value: (s.report_watch || []).join(", "), placeholder: "e.g. Anomaly Report, SQL Queries Report", size: 40 });
   const dayPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_day_pct });
   const weekPct = h("input", { type: "number", min: 1, max: 1000, value: s.report_week_pct });
@@ -3187,7 +5109,11 @@ function focusSettings(s, aiOn) {
       h("a", { class: "small", href: "#/admin?section=ai" }, "All AI features and their models")),
     h("p", { class: "sub" }, "Automated reports in Teams chats (a message whose first line contains one of these): each is read once by the planner model (cached; counts toward spend), and its numbers are compared with the prior day's and the week-earlier report. A problem it flags, or a change over these thresholds, puts it in P1/P2; an all-clear stays in P4."),
     h("p", { class: "sub" }, "Tell me when a new item arrives: new items show a ", h("b", null, "New"), " tag and a count on the menu. ",
-      "To be told on your phone, send them to a notification address: the ntfy app (install it, subscribe to a private topic name, and use https://ntfy.sh/<that topic>) or a Teams workflow webhook. Notifications include item titles."),
+      "To be told on your phone, send them to a notification address: the ntfy app (install it, subscribe to a private topic name, and use https://ntfy.sh/<that topic>) or a Teams workflow webhook. Alerts go out within seconds of a message reaching Priority Hub."),
+    h("div", { class: "row" }, h("label", { class: "inline", title: deskAlerts.can() ? "" : "Browsers allow this only on an https address" }, desk,
+      " Desktop alerts in this browser, while a Priority Hub page is open" + (deskAlerts.can() ? "" : " (open Priority Hub at its https address to use this)")), deskNote),
+    h("div", { class: "row" }, h("label", { class: "inline", title: "Off: an alert says only the priority and what kind of item it is. ntfy.sh is a public service: anyone who knows the topic can read it." }, details,
+      " Put titles and text in the alerts (Focus items and PR comments)")),
     h("div", { class: "row" }, h("span", { class: "muted small" }, "Notify for new items in:"), ...notifyBands),
     h("div", { class: "row" }, h("label", { class: "grow" }, "Notification address", hook),
       h("button", { class: "btn small", type: "button", onclick: async () => {
@@ -3203,9 +5129,10 @@ function focusSettings(s, aiOn) {
         await send("PATCH", `${HUB}/admin/settings`, { vip_people: list(vips.value), urgent_words: list(words.value), my_names: list(myNames.value),
           priority_days: Number(days.value), priority_request_days: Number(reqDays.value), priority_ai: ai.checked,
           report_watch: list(watch.value), report_day_pct: Number(dayPct.value), report_week_pct: Number(weekPct.value),
+          focus_notify_details: details.checked,
           focus_notify: notifyBands.map(l => l.querySelector("input")).filter(i => i.checked).map(i => i.value),
           ...(hook.value.trim() ? { notify_webhook: hook.value.trim() } : {}) });
-        flash(note, "Saved"); lastListKey = null; setTimeout(render, 400);
+        flash(note, "Saved"); setTimeout(refresh, 400);
       } catch (err) { flash(note, err.message, false); }
     } }, "Save"), note));
 }
@@ -3215,7 +5142,8 @@ function focusSettings(s, aiOn) {
 let askPoll = null;
 const TOOL_LABEL = { search_notes: "Searched", read_note: "Read", notes_on_date: "Listed the day", open_todos: "Checked to-dos",
   meeting_next_steps: "Checked meeting next steps", whats_next: "Checked Focus", action_notes: "Read your action notes", search_code: "Searched code",
-  read_code_file: "Read code", list_repos: "Listed repositories", list_people: "Listed people" };
+  read_code_file: "Read code", list_repos: "Listed repositories", list_people: "Listed people",
+  write_document: "Wrote a document", revise_document: "Revised a document", read_document: "Read a document", list_documents: "Listed documents" };
 const EXAMPLES = [
   "What did Dana say about next year's roadmap?",
   "What did Priya and I decide about the queue redesign, and why?",
@@ -3228,7 +5156,7 @@ async function viewAsk(params) {
   clearTimeout(askPoll);
   const id = params.get("id");
   const root = h("div", { class: "list-inner ask" });
-  listPane.replaceChildren(root);
+  mount(root);
   if (id) return showAsk(root, id);
   const input = askInput(null);
   let settings = {};
@@ -3257,24 +5185,102 @@ function askSettings(st) {
   const msg = h("span", { class: "save-note" });
   return h("details", { class: "admin admin-card" }, h("summary", null, "Ask settings"),
     h("p", { class: "sub" }, "gemini-3.5-flash-lite is fastest and cheapest; gemini-3.5-flash plans more thoroughly. Spend shows in Admin as \"Ask\"."),
-    h("div", { class: "row" }, h("label", null, "Model", model), h("label", null, "Max steps per question", steps),
+    h("div", { class: "row" }, sharedLabel("Model", model), sharedLabel("Max steps per question", steps),
       h("button", { class: "btn small", onclick: async () => {
-        try { await send("PATCH", `${HUB}/admin/settings`, { ask_model: model.value.trim(), ask_max_steps: Number(steps.value) }); flash(msg, "Saved"); }
+        try { await saveSettings({ ask_model: model.value.trim(), ask_max_steps: Number(steps.value) }); flash(msg, "Saved"); }
         catch (err) { flash(msg, err.message, false); }
       } }, "Save"), msg));
 }
 
-function askInput(parentId) {
+// How hard Ask works: Fast / Balanced / Deep set the default model, steps and how much context it keeps; a model can be
+// picked over the mode's default. A conversation keeps its choice for its follow-ups (shown, and changeable, there).
+const ASK_MODES = [["fast", "Fast", "Quick answers: a small model, 4 steps, less context"],
+  ["balanced", "Balanced", "The usual: the Ask model and your step setting"],
+  ["deep", "Deep", "Harder questions and documents: the PR review model, up to 16 steps, about 3× the context, longer answers"]];
+let askModeInfo = null, askModeAt = 0;
+async function loadAskModes() {
+  if (askModeInfo && Date.now() - askModeAt < 60_000) return askModeInfo;  // a minute: the GPU agent comes and goes
+  // the models offered: each mode's default, then the ones set up in Settings › Spending and prices (not every model
+  // the account can use); any other name can still be typed
+  const [r, c] = await Promise.all([api(`${HUB}/ask`, { limit: 1 }).catch(() => ({})), api("/admin/cloud").catch(() => ({}))]);
+  const st = c.settings || {}, caps = st.model_limits || {};
+  const notes = {};
+  for (const [k, label] of ASK_MODES) { const d = (r.modes || {})[k]; if (d && d.model) notes[d.model] = [...(notes[d.model] || []), `${label} default`]; }
+  for (const m of new Set([...Object.keys(st.prices || {}), ...Object.keys(caps)])) {
+    notes[m] = notes[m] || [];
+    if (caps[m]) notes[m].push(`own cap ${usd(caps[m][0])}/day`);
+  }
+  // the GPU agent's model ("local:<model>"): free, stays on your hardware, a smaller context
+  const local = r.local || null;
+  if (local) notes[local.model] = [`your GPU${local.served ? ` (${local.served})` : ""} · free`,
+    local.available ? `${Math.round((local.context || 8192) / 1024)}k context` : `unavailable: ${local.error || "not ready"}`, ...(notes[local.model] || [])];
+  const first = [...Object.values(r.modes || {}).map(d => d.model), ...(local ? [local.model] : [])];
+  const models = [...new Set([...first, ...Object.keys(notes).sort()])].filter(Boolean);
+  askModeInfo = { modes: r.modes || {}, local, models: models.map(m => [m, (notes[m] || []).join(" · ")]) };
+  askModeAt = Date.now();
+  return askModeInfo;
+}
+
+function askChoice(current) {
+  let mode = current.mode || "balanced";
+  const listId = `ask-models-${Math.random().toString(36).slice(2)}`;
+  const model = h("input", { class: "ask-model", list: listId, value: current.model || "", size: 22, title: "Use this model for this conversation (empty: the mode's default)" });
+  const list = h("datalist", { id: listId });
+  const buttons = ASK_MODES.map(([k, label, tip]) => h("button", { type: "button", class: "chip" + (k === mode ? " on" : ""), title: tip, "aria-pressed": String(k === mode),
+    onclick: () => { mode = k; buttons.forEach((b, i) => { const on = ASK_MODES[i][0] === k; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }); hint(); } }, label));
+  const note = h("span", { class: "muted small" });
+  const panel = h("div", { class: "ask-steps-info", hidden: true });
+  const infoBtn = h("button", { type: "button", class: "linkish ask-info-btn", title: "What steps are, and how the modes differ", "aria-expanded": "false",
+    onclick: () => { panel.hidden = !panel.hidden; infoBtn.setAttribute("aria-expanded", String(!panel.hidden)); if (!panel.hidden) fillInfo(); } }, "ⓘ");
+  const pages = chars => { const p = chars / 3000; return p < 1.5 ? "about 1 page" : `about ${Math.round(p)} pages`; };
+  const fillInfo = () => {
+    const modes = (askModeInfo && askModeInfo.modes) || {};
+    panel.replaceChildren(
+      h("p", null, h("b", null, "A step is one look-up. "), "Ask searches your notes, reads a note, checks your to-dos, meetings or code, then decides whether to look again or answer. It stops as soon as it can answer, so the number of steps is a limit, not a target."),
+      h("p", null, "Each step re-reads everything found so far, so a question that uses many steps costs more than one that answers quickly."),
+      h("table", { class: "grid ask-modes-table" },
+        h("thead", null, h("tr", null, ["", "Model", "Steps, at most", "Keeps of each result", "Keeps of the research", "Earlier turns"].map(t => h("th", null, t)))),
+        h("tbody", null, ASK_MODES.map(([k, label]) => { const d = modes[k]; if (!d) return null;
+          const picked = (k === mode && model.value.trim()) || d.model, L = askModeInfo && askModeInfo.local;
+          // a local model keeps less: what fits its context
+          const m = picked.startsWith("local:") && L ? { ...d, observation: Math.min(d.observation, L.observation), transcript: Math.min(d.transcript, L.transcript),
+            earlier: Math.min(d.earlier, L.earlier) } : d;
+          return h("tr", { class: k === mode ? "on" : "" }, h("td", null, h("b", null, label)), h("td", null, picked),
+            h("td", { class: "n" }, String(m.steps)), h("td", null, pages(m.observation)), h("td", null, pages(m.transcript)), h("td", { class: "n" }, String(m.earlier))); }))),
+      h("p", { class: "muted small" }, h("b", null, "Fast"), " for quick look-ups. ", h("b", null, "Balanced"), " for most questions. ",
+        h("b", null, "Deep"), " for questions that span several people, months, or notes and code, and for writing documents: it can look further, read longer notes in full and write longer answers."),
+      askModeInfo && askModeInfo.local ? h("p", { class: "muted small" }, h("b", null, askModeInfo.local.model), ` runs on your GPU agent: free, and nothing leaves your network (no web search). Its context is ${askModeInfo.local.context || 8192} tokens (Settings › AI models), so it keeps less research and writes answers of up to ${askModeInfo.local.answer} tokens.`) : null);
+  };
+  const hint = () => {
+    const info = askModeInfo && askModeInfo.modes[mode];
+    model.placeholder = info ? info.model : "default model";
+    const L = askModeInfo && askModeInfo.local, picked = model.value.trim() || (info && info.model) || "";
+    note.textContent = (info ? `${info.steps} steps` : "") + (L && picked.startsWith("local:") ? (L.available ? " · on your GPU, free" : " · GPU unavailable") : "");
+    if (!panel.hidden) fillInfo();
+  };
+  model.addEventListener("input", () => { hint(); });
+  loadAskModes().then(info => {
+    list.replaceChildren(...info.models.map(([m, note]) => h("option", { value: m }, note)));
+    hint();
+  });
+  hint();
+  const el = h("div", { class: "row ask-choice" }, h("span", { class: "ask-modes", role: "group", "aria-label": "How hard to work" }, buttons),
+    h("label", { class: "inline small" }, "Model ", model, list), note, infoBtn, panel);
+  return { el, value: () => ({ mode, model: model.value.trim() }) };
+}
+
+function askInput(parentId, current = {}) {
   const ta = h("textarea", { rows: parentId ? 2 : 3, placeholder: parentId ? "Ask a follow-up…" : "e.g. What did we decide about contractor access, and what's still open?" });
   const msg = h("span", { class: "save-note" });
+  const choice = askChoice(current);
   const form = h("form", { class: "ask-form", onsubmit: async e => {
     e.preventDefault();
     if (!ta.value.trim()) return;
-    try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "" }); go("ask", { id: a.id }); }
+    try { const a = await send("POST", `${HUB}/ask`, { question: ta.value.trim(), parent_id: parentId || "", ...choice.value() }); go("ask", { id: a.id }); }
     catch (err) { flash(msg, err.message, false); }
-  } }, ta, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
-    h("span", { class: "muted small kbd-hint" }, "Ctrl+Enter"), msg));
-  ta.addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
+  } }, ta, choice.el, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, parentId ? "Ask follow-up" : "Ask"),
+    h("span", { class: "muted small kbd-hint" }, ASK_HINT), msg));
+  askKeys(ta, form);
   return form;
 }
 
@@ -3282,6 +5288,7 @@ async function showAsk(root, id) {
   let r;
   try { r = await api(`${HUB}/ask/${id}`); } catch (err) { return failed(root, err); }
   const thread = r.thread;
+  if (route().params.get("id") === String(id)) crumb((thread[0]?.question || "Question").slice(0, 90));
   const last = thread[thread.length - 1];
   const parts = [h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => go("ask", {}) }, "‹ Ask"), h("span", { class: "grow" }),
     h("button", { class: "btn small", onclick: () => go("ask", {}) }, "New question"))];
@@ -3289,7 +5296,7 @@ async function showAsk(root, id) {
   if (last.status === "running") {
     askPoll = setTimeout(() => { if (route().view === "ask" && route().params.get("id") === id) showAsk(root, id); }, 2000);
   } else {
-    parts.push(askInput(last.id));
+    parts.push(askInput(last.id, { mode: last.mode, model: last.model_choice }));
   }
   root.replaceChildren(...parts);
   if (last.status === "running") root.querySelector(".ask-turn:last-of-type")?.scrollIntoView({ block: "end" });
@@ -3301,25 +5308,31 @@ function askTurn(a) {
     h("ol", null, a.steps.map(st => h("li", null,
       h("b", null, `${TOOL_LABEL[st.tool] || st.tool}: `), st.summary,
       st.thought ? h("div", { class: "muted small" }, st.thought) : null))));
-  const body = [h("div", { class: "ask-q" }, a.question), steps];
+  const how = `${(ASK_MODES.find(m => m[0] === (a.mode || "balanced")) || ASK_MODES[1])[1]} · ${a.model || "default model"}`;
+  const srcDocs = Object.values(a.sources || {}).map(x => x.note_id).filter(Boolean);
+  const body = [h("div", { class: "ask-q" }, a.question, h("div", { class: "muted small ask-how" }, how)), veil(steps, srcDocs)];
   if (a.status === "running") body.push(h("div", { class: "loading" }, "Thinking…"));
   else if (a.status === "failed") body.push(h("div", { class: "alert" }, `Couldn't answer: ${a.error}`));
   else {
     const answer = h("div", { class: "note-body md-preview ask-answer" }, ...renderMarkdown(a.answer, "", null));
     citeLinks(answer, a.sources);
-    body.push(answer);
+    body.push(veil(answer, srcDocs));
+    if ((a.documents || []).length) body.push(h("div", { class: "ask-docs" }, a.documents.map(d =>
+      h("a", { class: "doc-chip", href: `#/documents?id=${encodeURIComponent(d.id)}` }, "📄 ", h("b", null, d.title),
+        h("span", { class: "muted small" }, ` · ${d.action === "written" ? "new" : "revised"}, version ${d.version}`)))));
     const labels = Object.keys(a.sources).sort((x, y) => +x.slice(1) - +y.slice(1));
     if (labels.length) body.push(h("div", { class: "src-list ask-sources" }, h("b", null, "Sources"),
-      labels.map(l => h("div", null, h("span", { class: "cite-n" }, l.slice(1)), " ", sourceAnchor(a.sources[l])))));
+      labels.map(l => h("div", null, h("span", { class: "cite-n" }, l.slice(1)), " ", veil(sourceAnchor(a.sources[l]), a.sources[l].note_id, true)))));
     body.push(askRating(a));
   }
   return h("section", { class: "ask-turn" }, ...body);
 }
 
 function sourceAnchor(src) {
-  const label = src.type === "code" ? src.title : `${src.title || "(untitled)"}${src.heading ? " › " + src.heading : ""}${src.date ? " · " + fmtDate(src.date, false) : ""}`;
+  const label = sourceOpeners[src.type] ? src.title : `${src.title || "(untitled)"}${src.heading ? " › " + src.heading : ""}${src.date ? " · " + fmtDate(src.date, false) : ""}`;
   if (src.note_id) return h("a", { href: "#", onclick: e => { e.preventDefault(); showNote(src.note_id, src.section_id || null, ""); } }, label);
-  if (src.type === "code") return h("a", { href: "#", onclick: e => { e.preventDefault(); showCodeFile(src.repo, src.path, null, []); } }, label);
+  if (sourceOpeners[src.type]) return sourceOpeners[src.type](src, label);
+  if (src.type === "document") return h("a", { href: `#/documents?id=${encodeURIComponent(src.doc_id)}` }, "📄 ", label);
   if (src.url) return h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, label);
   return h("span", null, label);
 }
@@ -3372,6 +5385,127 @@ async function status() {
   } catch { document.getElementById("status").textContent = "index unavailable"; }
 }
 
+// ---------------------------------------------------------------- quick search (the box in the header; hidden on phones)
+// Results drop down under it and open in the reading pane, so the page underneath stays. The Search page has the filters.
+const quick = (() => {
+  const box = document.getElementById("quick"), input = document.getElementById("quick-q");
+  const drop = document.getElementById("quick-drop"), list = document.getElementById("quick-list"), foot = document.getElementById("quick-foot");
+  const view = document.getElementById("quick-view");
+  let items = [], at = 0, asked = 0, timer, viewTimer, back = null;  // items: { el, href, open, hit }
+  const notes = new Map();  // note id -> its text, for the preview
+  const open = on => {
+    if (on) drop.style.width = `${Math.min(960, box.getBoundingClientRect().right - 12)}px`;  // pinned to the box's right edge: never past the window's left
+    drop.hidden = !on; input.setAttribute("aria-expanded", String(on));
+  };
+  const close = () => { clearTimeout(timer); clearTimeout(viewTimer); asked++; open(false); };
+  const choose = i => {
+    at = i;
+    items.forEach((x, n) => { x.el.setAttribute("aria-selected", String(n === i)); if (n === i) x.el.scrollIntoView({ block: "nearest" }); });
+    if (items[i]) input.setAttribute("aria-activedescendant", items[i].el.id); else input.removeAttribute("aria-activedescendant");
+    clearTimeout(viewTimer);
+    viewTimer = setTimeout(() => preview(items[i]), 150);
+  };
+  const all = () => { const q = input.value.trim(); remember("q", { q }); close(); input.blur(); go("search", { q }); };
+  const pick = i => { const x = items[i]; if (!x) return; if (!x.stay) { if (input.value.trim().length > 1) remember("q", { q: input.value.trim() }); close(); input.blur(); } x.open(); };
+  const say = (text, link) => { foot.replaceChildren(text, link ? h("button", { class: "link", type: "button", onclick: all }, "See all (Ctrl+Enter)") : ""); open(true); };
+  // a real link, so right-click, Ctrl+click and the middle button open it in a new tab or window
+  const add = (group, x, title, meta, more) => {
+    if (group && group !== add.group) list.append(h("li", { class: "quick-group", role: "presentation" }, group));
+    add.group = group || add.group;
+    const n = items.length;
+    x.el = h("li", { id: `quick-${n}`, class: "quick-item", role: "option", "aria-selected": "false", onmousemove: () => { if (at !== n) choose(n); } },
+      h("a", { href: x.href, tabindex: -1, onclick: e => { if (newTab(e)) return; e.preventDefault(); pick(n); } },
+        h("div", { class: "quick-title" }, title), meta ? h("div", { class: "muted small" }, meta) : null, more || null));
+    items.push(x); list.append(x.el);
+  };
+  const reset = () => { items = []; add.group = null; list.replaceChildren(); view.replaceChildren(); };
+  const goTo = (q, most) => { for (const p of menuMatch(q).slice(0, most)) add("Go to", { href: p.href, open: () => { location.hash = p.href; } }, p.name, p.group); };
+  const noteItem = (id, sid, q, hit) => ({ href: noteHref(id, sid, q), hit, open: () => openNote(id, sid) });
+  async function preview(x) {
+    view.replaceChildren();
+    if (!x || !x.hit || view.offsetParent === null) return;
+    const { note_id: id, section_id: sid } = x.hit;
+    try {
+      if (!notes.has(id)) { if (notes.size > 30) notes.clear(); notes.set(id, await api(`/notes/${encodeURIComponent(id)}`)); }
+    } catch { return; }
+    if (items[at] !== x || drop.hidden) return;
+    const n = notes.get(id), s = n.sections.find(y => y.section_id === sid) || n.sections[0];
+    view.replaceChildren(h("div", { class: "quick-title" }, veil([n.title || "(untitled)", s && s.heading ? ` › ${s.heading}` : ""], id, true, true)),
+      h("div", { class: "muted small" }, [fmtDate(n.date), n.notebook, n.people.slice(0, 4).join(", ")].filter(Boolean).join(" · ")),
+      h("div", { class: "quick-text note-body" }, veil(renderLines(((s ? s.text : n.text) || "").slice(0, 3000).split("\n")
+        .filter((l, i) => !(i === 0 && s && s.heading && l.replace(/^\s*#{1,6}\s+/, "").trim() === s.heading.trim())), id, terms(input.value), null), id)));
+  }
+  // nothing typed yet: the last searches and the notes opened last, kept on this device
+  function recents() {
+    reset();
+    const r = recall();
+    for (const x of r.note) add("Recently opened", noteItem(x.id, x.s, "", { note_id: x.id, section_id: x.s }), veil([x.title || "(untitled)"], x.id, true, true));
+    for (const x of r.q) add("Recent searches", { href: `#/search?${new URLSearchParams({ q: x.q })}`, stay: true, open: () => { input.value = x.q; input.focus(); search(); } }, x.q);
+    if (!items.length) return open(false);
+    choose(0); say("Type to search, or > to find a menu item.");
+  }
+  const GROUP = { note: "Notes", one_on_one: "Notes", todo: "Notes", email: "Email", chat: "Chats", meeting: "Meetings", transcript: "Meetings",
+    page: "Confluence", work_item: "Work items", pull_request: "Pull requests", document: "Documents", ai_document: "Documents", action_note: "Focus notes" };
+  async function search() {
+    const q = input.value.trim(), mine = ++asked;
+    if (!q) return recents();
+    if (q.startsWith(">")) {  // the menu's items only, no search
+      reset(); goTo(q.slice(1), 50);
+      if (items.length) choose(0);
+      return say(items.length ? "Menu items. Enter opens the chosen one." : "No menu item matches.");
+    }
+    reset(); goTo(q, 5);  // shown at once; the search's results join them when they come
+    if (items.length) { choose(0); say(""); }
+    if (q.length < 2) { if (!items.length) open(false); return; }
+    const moduleAsks = q.length > 2 ? quickProviders.map(p => p(q).catch(() => null)) : [];  // shown last, when they're there
+    let r;
+    try { r = await api("/search", { q, limit: 8 }); }
+    catch (err) { if (mine === asked) { reset(); say(err.message); } return; }
+    if (mine !== asked) return;  // typed on since
+    const kept = items[at]?.href;  // the menu item chosen while the search ran stays chosen
+    reset(); goTo(q, 5);
+    const groups = new Map();  // in the order of each group's best result
+    for (const hit of r.results) { const g = GROUP[hit.kind] || "Other"; groups.has(g) ? groups.get(g).push(hit) : groups.set(g, [hit]); }
+    for (const [g, hits] of groups) for (const hit of hits) add(g, noteItem(hit.note_id, hit.section_id, q, hit),
+      veil([hit.title || "(untitled)", hit.heading ? h("span", { class: "heading" }, ` › ${hit.heading}`) : ""], hit.note_id, true, true),
+      [fmtDate(hit.date), hit.notebook].filter(Boolean).join(" · "),
+      hit.snippet ? h("div", { class: "snippet small" }, veil([marked(hit.snippet)], hit.note_id, true, true)) : null);
+    choose(Math.max(0, items.findIndex(x => x.href === kept && x.open && !x.hit)));
+    say(r.results.length ? `${r.total} matching. ` : items.length ? "" : "Nothing matched. ", true);
+    const more = (await Promise.all(moduleAsks)).filter(g => g && g.items.length);
+    if (mine !== asked || drop.hidden || !more.length) return;
+    let added = 0;
+    for (const g of more) for (const it of g.items) { add(g.label, it.target, it.title, it.detail); added++; }
+    if (items.length === added) { choose(0); say(`Only in ${more.map(g => g.label.toLowerCase()).join(" and ")}. `, true); }
+  }
+  let due = false;  // typed, and the list hasn't caught up yet
+  input.addEventListener("input", () => { clearTimeout(timer); asked++; due = true; timer = setTimeout(() => { due = false; search(); }, 200); });
+  input.addEventListener("focus", () => { if (drop.hidden) search(); });
+  input.addEventListener("keydown", e => {
+    if (e.isComposing) return;
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && items.length) {
+      e.preventDefault(); choose((at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) return all();
+      if (due) {  // Enter right after typing: the list for what's typed now, its menu items at once
+        clearTimeout(timer); due = false;
+        const s = search();
+        return items[at] && !items[at].hit ? pick(at) : s;
+      }
+      if (timer && drop.hidden) return search();
+      pick(at);
+    }
+    else if (e.key === "Escape") {
+      e.preventDefault(); e.stopPropagation(); close(); input.blur();
+      if (back && document.contains(back)) back.focus();  // where you were, e.g. in a note
+    }
+  });
+  document.addEventListener("pointerdown", e => { if (!box.contains(e.target)) close(); });
+  return { shown: () => box.offsetParent !== null,
+    focus: () => { if (document.activeElement !== input) back = document.activeElement; input.focus(); input.select(); } };
+})();
+
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && !drawer.hidden) return setMenu(false);
   if (e.key === "Escape") {
@@ -3379,14 +5513,132 @@ document.addEventListener("keydown", e => {
     if (box) return box.remove();
     if (!notePane.hidden) closeNote();
   }
-  if (e.key === "/" && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)) {
+  const on = document.activeElement;  // typing somewhere: a text box, or an editor such as the notes' Visual mode
+  const typing = on && (/INPUT|TEXTAREA|SELECT/.test(on.tagName) || on.isContentEditable);
+  if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) {
     e.preventDefault();
+    return drawer.hidden || document.activeElement !== menuFilter ? setMenu(true, true) : setMenu(false);  // again closes it
+  }
+  if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && quick.shown()) {
+    e.preventDefault();
+    return quick.focus();  // also while typing in a note
+  }
+  if (e.key === "/" && DISPLAY.slash !== "off" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    if (quick.shown() && route().view !== "search") return quick.focus();
     if (route().view !== "search") go("search", {});
     setTimeout(() => document.querySelector(".searchbar input")?.focus(), 0);
   }
 });
 
+// The modules that run: their menu entries, then their scripts (each adds itself through Hub). Without an answer (the
+// server is down) only the core pages show.
+async function loadModules() {
+  let mods = [];
+  try { mods = (await api("/modules")).modules || []; } catch { return; }
+  for (const m of mods) {
+    for (const n of m.nav) {
+      if (drawer.querySelector(`a[data-view="${n.view}"]`)) continue;
+      const a = h("a", { href: `#/${n.view}`, "data-view": n.view }, n.label);
+      const after = n.after && drawer.querySelector(`a[data-view="${n.after}"]:not([data-section])`);
+      after ? after.after(a) : drawer.append(a);
+    }
+    if (m.script) await new Promise(done => {
+      const el = document.createElement("script");
+      el.src = m.script; el.onload = el.onerror = done;
+      document.head.append(el);
+    });
+  }
+}
+
 window.addEventListener("hashchange", render);
-me().then(r => { DISPLAY = { ...DISPLAY, ...(r.display || {}) }; }).finally(render);
+Promise.all([me().then(r => { DISPLAY = { ...DISPLAY, ...(r.display || {}) }; }), loadSensitive(), loadModules()]).finally(render);
 status();
 setInterval(status, 60000);
+// notes kept on this device go to the server when it answers (see "notes on this device"); sw.js keeps the page itself
+syncPill();
+syncNotes();
+addEventListener("online", () => syncNotes());
+addEventListener("hashchange", () => setTimeout(syncPill));  // the note just left counts again
+setInterval(() => { if (Object.keys(deviceNotes.pending()).length) syncNotes(); }, SYNC_SECONDS * 1000);
+if ("serviceWorker" in navigator && window.isSecureContext) navigator.serviceWorker.register("sw.js").catch(() => {});
+
+// ---------------------------------------------------------------- Documents: what Ask wrote (cleaned when saved)
+
+async function viewDocuments(params) {
+  if (params.get("id")) return viewDocument(params.get("id"), params.get("v"));
+  const root = h("div", { class: "list-inner docs-page" });
+  mount(root);
+  const q = params.get("q") || "";
+  const box = h("input", { type: "search", placeholder: "Search titles and summaries", value: q });
+  let timer;
+  box.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => go("documents", { q: box.value.trim() }, true), 350); });
+  const list = h("div", { class: "docs-list" });
+  root.replaceChildren(h("h2", { class: "page-h" }, "Documents"),
+    h("p", { class: "muted small" }, "Written by Ask when you ask for a document. Open one to read it, print it to PDF or download it."),
+    h("div", { class: "row" }, box), list);
+  loading(list);
+  let r;
+  try { r = await api(`${HUB}/documents`, { q, limit: 200 }); } catch (err) { return failed(list, err); }
+  if (!r.documents.length) return list.replaceChildren(h("div", { class: "empty" }, q ? "No documents match." : "No documents yet. Ask for one, e.g. “Write a one-page brief on …”.", " ", h("a", { href: "#/ask" }, "Open Ask ›")));
+  list.replaceChildren(h("div", { class: "muted small" }, plural(r.total, "document")), ...r.documents.map(d =>
+    h("a", { class: "doc-row", href: `#/documents?id=${d.id}` },
+      h("div", { class: "doc-row-head" }, h("span", { class: "doc-icon" }, "📄"), h("b", { class: "grow" }, d.title),
+        h("span", { class: "muted small" }, fmtDate(new Date(d.updated * 1000).toISOString().slice(0, 10), false))),
+      d.summary ? h("div", { class: "muted small doc-summary" }, d.summary) : null,
+      h("div", { class: "muted small" }, `Version ${d.version} · ${Math.max(1, Math.round(d.size / 1000))} KB`))));
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+}
+
+async function viewDocument(id, version) {
+  const root = h("div", { class: "list-inner docs-page" });
+  mount(root);
+  loading(root);
+  let d;
+  try { d = await api(`${HUB}/documents/${encodeURIComponent(id)}`, version ? { version } : null); } catch (err) { return failed(root, err); }
+  if (route().params.get("id") === String(id)) crumb(d.title);
+  const old = d.shown_version !== d.version;
+  const dl = (fmt, label, extra = "") => h("a", { class: "btn small", href: `${API}${HUB}/documents/${d.id}/download/${fmt}?${old ? `version=${d.shown_version}&` : ""}${extra}`, download: "" }, label);
+  const csv = d.tables === 1 ? [dl("csv", "CSV")] : Array.from({ length: d.tables }, (_, i) => dl("csv", `CSV table ${i + 1}`, `table=${i + 1}`));
+  const rename = async () => {
+    const title = prompt("Title", d.title);
+    if (!title || title.trim() === d.title) return;
+    try { await send("PATCH", `${HUB}/documents/${d.id}`, { title: title.trim() }); refresh(); } catch (err) { alert(err.message); }
+  };
+  const remove = async () => {
+    if (!confirm(`Delete “${d.title}” and all its versions?`)) return;
+    try { await send("DELETE", `${HUB}/documents/${d.id}`); go("documents", {}); } catch (err) { alert(err.message); }
+  };
+  const restore = async () => {
+    if (!confirm(`Make version ${d.shown_version} the current version? (The current one stays in the history.)`)) return;
+    try { await send("POST", `${HUB}/documents/${d.id}/restore`, { version: d.shown_version }); go("documents", { id: d.id }); } catch (err) { alert(err.message); }
+  };
+  const versions = d.versions.length > 1 ? h("select", { title: "Versions", onchange: e => go("documents", { id: d.id, v: e.target.value === String(d.version) ? "" : e.target.value }) },
+    d.versions.map(v => h("option", { value: v.version, selected: v.version === d.shown_version },
+      `Version ${v.version}${v.version === d.version ? " (current)" : ""} · ${fmtDate(new Date(v.created * 1000).toISOString().slice(0, 10), false)}${v.note ? " · " + v.note : ""}`))) : null;
+  const sheet = h("article", { class: "doc-sheet note-body md-preview" }, h("h1", { class: "doc-title" }, d.title), ...renderMarkdown(d.body, "", null));
+  root.replaceChildren(
+    h("div", { class: "row doc-actions" }, h("a", { class: "btn small", href: "#/documents" }, "‹ Documents"), h("span", { class: "grow" }),
+      dl("md", "Markdown"), dl("txt", "Text"), ...csv,
+      h("button", { class: "btn small", type: "button", onclick: () => printDocument() }, "Print / PDF")),
+    h("div", { class: "row doc-actions" }, h("span", { class: "muted small grow" },
+      `Version ${d.shown_version}${old ? ` of ${d.version}` : ""} · changed ${fmtDate(new Date(d.updated * 1000).toISOString().slice(0, 10), false)}`,
+      d.ask_id ? [" · ", h("a", { href: `#/ask?id=${d.ask_id}` }, "the conversation that wrote it")] : null),
+      versions,
+      old ? h("button", { class: "btn small primary", type: "button", onclick: restore }, "Restore this version") : null,
+      h("button", { class: "btn small", type: "button", onclick: rename }, "Rename"),
+      h("button", { class: "btn small", type: "button", onclick: remove }, "Delete")),
+    d.summary ? h("div", { class: "doc-about muted small" }, h("b", null, "About: "), d.summary) : null,
+    old ? h("div", { class: "alert" }, `You're looking at version ${d.shown_version}. `, h("a", { href: `#/documents?id=${d.id}` }, "Show the current version")) : null,
+    sheet);
+}
+
+// Print only the document (the browser's Print can save it as a PDF)
+function printDocument() {
+  document.body.classList.add("print-doc");
+  const done = () => { document.body.classList.remove("print-doc"); window.removeEventListener("afterprint", done); };
+  window.addEventListener("afterprint", done);
+  window.print();
+  setTimeout(done, 1000);
+}

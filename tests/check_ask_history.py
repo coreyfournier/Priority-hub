@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 tmp = Path(tempfile.mkdtemp())
 db = HubDB(tmp / "hub.db")
-pub = Publisher(db, None, tmp / "pub"); pub.notes = NoteStore(tmp / "notes", ZoneInfo("America/Chicago"), on_change=pub.notes_changed)
+pub = Publisher(db, None, tmp / "pub"); pub.notes = NoteStore(tmp / "notes", ZoneInfo("Europe/London"), on_change=pub.notes_changed)
 ask = Ask(db, db.settings, "http://x", "", "http://x", "a" * 40, None, today=lambda: date(2026, 12, 5))
 c = TestClient(build_app(db, pub.notes, pub, "a" * 40, "i" * 40, ask=ask)); A = {"Authorization": "Bearer " + "a" * 40}
 rows = [("a1", "", "Who handles Issue 3?", "Sam Rivera handles it [S1].", "msg:item:c1"),
@@ -18,7 +18,7 @@ rows = [("a1", "", "Who handles Issue 3?", "Sam Rivera handles it [S1].", "msg:i
         ("a3", "", "What first today?", "The ledger transfers.", "focus"),
         ("a4", "", "Bursting transfers?", "Repeated transfers within 2 seconds.", "")]
 for i, (id_, parent, q, ans, scope) in enumerate(rows):
-    db.conn.execute("INSERT INTO asks (id, parent_id, question, status, answer, created, scope) VALUES (?, ?, ?, 'done', ?, ?, ?)",
+    db.conn.execute("INSERT INTO asks (id, user_id, parent_id, question, status, answer, created, scope) VALUES (?, 1, ?, ?, 'done', ?, ?, ?)",
                     (id_, parent, q, ans, 1000 + i, scope))
 db.conn.commit()
 r = c.get("/ask", headers=A).json()

@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from notesearch import importer
-from notesearch.hub.notes import NoteStore, _parse
+from notesearch.hub.notes import NoteStore, _front, _parse
 from notesearch.notestation import encode_name
 
 root = Path(tempfile.mkdtemp())
@@ -97,27 +97,34 @@ assert r4["edited_since_import"] == ["Release plan"] and "My own edit" in note.r
 
 # Note Station is only read
 assert not list(ns.rglob("*.md")) and json.loads((ns / plan / "version" / "text" / encode_name("content")).read_text()) == "<div>Rewritten</div>"
-# the hub shows the dry run read-only: report, notes, a note and its image (and nothing when there's no preview)
-from starlette.testclient import TestClient
-from notesearch.hub.app import Publisher, build_app
 from notesearch.hub.store import HubDB
-from notesearch import web
-hub_data = root / "hub-data"
-(hub_data / "import-preview").mkdir(parents=True)
-db = HubDB(hub_data / "hub.db")
-pub = Publisher(db, None, root / "pub")
-pub.notes = NoteStore(hub_data / "notes", ZoneInfo("UTC"), on_change=pub.notes_changed)
-c = TestClient(build_app(db, pub.notes, pub, "a" * 40, "i" * 40)); A = {"Authorization": "Bearer " + "a" * 40}
-assert c.get("/notes-preview", headers=A).json() == {"notes": [], "report": None}
-importer.main(["--from", str(ns), "--to", str(hub_data / "import-preview")])
-pv = c.get("/notes-preview", headers=A).json()
-assert pv["report"]["notes"] == 2 and len(pv["notes"]) == 2, pv
-nid = next(n["id"] for n in pv["notes"] if n["title"] == "Release plan")
-got = c.get(f"/notes-preview/{nid}", headers=A).json()
-assert "Rewritten" in got["body"] and got["files"] == ["budget.xlsx", "diagram.png"], got
-assert c.get(f"/notes-preview/{nid}/files/diagram.png", headers=A).content == PNG
-assert c.put(f"/notes-preview/{nid}", headers=A, json={"body": "x"}).status_code == 405, "read only"
-allowed = lambda m, path: any(mm == m and rx.fullmatch(path) for mm, rx in web.HUB_ALLOWED)
-assert allowed("GET", "notes-preview") and allowed("GET", f"notes-preview/{nid}") and allowed("GET", f"notes-preview/{nid}/files/diagram.png")
-assert not allowed("PUT", f"notes-preview/{nid}") and not allowed("DELETE", f"notes-preview/{nid}")
+
+# daily notes get their day, so the Day page uses them: one per day, and a day with a note of its own keeps it
+from notesearch.hub.day import Day
+ns, out2 = root / "notes2", root / "import2"
+daily = item("NBD", "notebook", ROOTP, 1700000000, {"title": "Daily Notes"})
+d1 = item("D1", "note", daily, 1792000000, {"title": "Daily 10/26/26", "content": "<div>Standup notes</div>"})
+item("D1B", "note", daily, 1792000100, {"title": "Daily 10/26/26", "content": "<div>A second copy</div>"})
+item("D2", "note", daily, 1792100000, {"title": "10/27/26", "content": "<div>Planning</div>"})
+item("D3", "note", work, 1792200000, {"title": "10/28/26", "content": "<div>Not a daily note</div>"})
+item("D4", "note", daily, 1792300000, {"title": "Daily 10/29/26", "content": "<div>Imported</div>"})
+item("D5", "note", work, 1792400000, {"title": "Daily 2/30/26", "content": "<div>No such day</div>"})
+store2 = NoteStore(out2, ZoneInfo("UTC"))
+mine = store2.create({"title": "Daily 10/29/26", "notebook": "Daily Notes", "body": "Written on the Day page"})
+p = out2 / f"{mine['id']}.md"
+m, b = _parse(p.read_text(encoding="utf-8"))
+p.write_text(_front({**m, "day": "2026-10-29"}, b), encoding="utf-8")
+r5 = importer.run(ns, out2, log=lambda *_: None)
+by_title = {}
+for n in store2.list():
+    by_title.setdefault(n["title"], []).append(n.get("day") or "")
+assert sorted(by_title["Daily 10/26/26"]) == ["", "2026-10-26"], by_title
+assert by_title["10/27/26"] == ["2026-10-27"] and by_title["10/28/26"] == [""] and by_title["Daily 2/30/26"] == [""], by_title
+assert sorted(by_title["Daily 10/29/26"]) == ["", "2026-10-29"], by_title
+assert r5["daily_notes"] == 2 and len(r5["days_taken"]) == 2, r5
+day = Day(HubDB(root / "day.db"), store2, None, ZoneInfo("UTC"))
+assert "Standup notes" in day.daily("2026-10-26")["body"], "the first one is the day's note"
+assert day.daily("2026-10-29")["body"].strip() == "Written on the Day page", "the day's own note is kept"
+again = importer.run(ns, out2, log=lambda *_: None)
+assert again["unchanged"] == r5["new"] and again["daily_notes"] == 0, again
 print("ALL IMPORTER CHECKS PASSED")

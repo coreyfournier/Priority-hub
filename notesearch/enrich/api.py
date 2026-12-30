@@ -1,5 +1,7 @@
-"""Admin REST API of the enricher. Every route except /health needs 'Authorization: Bearer <ADMIN_TOKEN>', apart
-from /agent/* (AGENT_TOKEN) and /setup/cloud-key (a one-time code from POST /setup/code)."""
+"""Admin REST API of the enricher. Every route except /health needs 'Authorization: Bearer <ADMIN_TOKEN>' (the
+enricher's admin token: settings, prices, keys), apart from /agent/* (AGENT_TOKEN), POST and GET /broker/jobs (also
+BROKER_TOKEN: other projects' AI jobs for the GPU PC), /llm/* (also LLM_TOKEN: model calls only, for the hub) and
+/setup/cloud-key (a one-time code from POST /setup/code)."""
 import hmac
 import logging
 import os
@@ -19,13 +21,15 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from .. import users
 from .db import DEFAULTS, EnrichDB
+from .ollama import CONTEXT_RANGE, as_user
 from .worker import Worker
 
 
 ENDPOINT_FIELDS = {
-    "ollama": {"name", "type", "url", "token", "num_thread"},
-    "agent": {"name", "type"},
+    "ollama": {"name", "type", "url", "token", "num_thread", "context"},
+    "agent": {"name", "type", "context"},
     "anthropic": {"name", "type", "api_key", "model", "effort"},
     "openai": {"name", "type", "api_key", "base_url", "model", "reasoning_effort"},
 }
@@ -91,6 +95,13 @@ def _validate_endpoints(body, current: list[dict]) -> list[dict]:
                                            or num_thread < 1):
                 raise ValueError(f"{name}: num_thread must be a positive whole number")
             clean["num_thread"] = num_thread
+        if kind in ("ollama", "agent"):  # one context size for every request: see ollama.LOCAL_CONTEXT
+            context = e.get("context", known.get(name, {}).get("context"))
+            lo, hi = CONTEXT_RANGE
+            if context is not None and (not isinstance(context, int) or isinstance(context, bool)
+                                        or not lo <= context <= hi):
+                raise ValueError(f"{name}: context must be a whole number of tokens from {lo} to {hi}")
+            clean["context"] = context
         if kind == "anthropic":
             for key in ("model", "effort"):
                 if key in e and not isinstance(e[key], str):
@@ -115,11 +126,31 @@ def _validate_endpoints(body, current: list[dict]) -> list[dict]:
     return out
 
 
+def _agent_info(info: dict | None) -> dict | None:
+    """What an agent says about itself, trimmed to small, known fields (it is shown on the System page)."""
+    if not info:
+        return None
+    out = {}
+    for key in ("version", "gpu", "ollama", "engine"):
+        if isinstance(info.get(key), str):
+            out[key] = info[key][:120]
+    if isinstance(info.get("woke"), bool):
+        out["woke"] = info["woke"]
+    models = info.get("models")
+    if isinstance(models, list):
+        out["models"] = [{"name": str(m.get("name", ""))[:80],
+                          "vram_mb": int(m["vram_mb"]) if isinstance(m.get("vram_mb"), (int, float)) else None}
+                         for m in models[:8] if isinstance(m, dict)]
+    return out
+
+
 def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list[dict],
-              agent_token: str = "", today=None) -> Starlette:
+              agent_token: str = "", today=None, broker_token: str = "", llm_token: str = "") -> Starlette:
     today = today or (lambda: datetime.now().date())
     expected = f"Bearer {token}".encode()
+    expected_llm = f"Bearer {llm_token}".encode() if llm_token else None
     expected_agent = f"Bearer {agent_token}".encode() if agent_token else None
+    expected_broker = f"Bearer {broker_token}".encode() if broker_token else None
 
     def _known(name: str):
         if name not in DEFAULTS:
@@ -201,9 +232,14 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
                                            "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
                 for f in ("requests", "input_tokens", "output_tokens", "cost_usd"):
                     agg[f] += r[f]
-        daily = {}
+        daily, by_model = {}, {}
         for r in rows:
             daily[r["day"]] = daily.get(r["day"], 0.0) + r["cost_usd"]
+            m = by_model.setdefault(r["model"], {"today_usd": 0.0, "month_usd": 0.0})
+            if r["day"] == day.isoformat():
+                m["today_usd"] += r["cost_usd"]
+            if r["day"] >= month:
+                m["month_usd"] += r["cost_usd"]
         meter = worker.ollama.meter
         return JSONResponse({
             "settings": edb.cloud_settings(),
@@ -212,7 +248,41 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             "blocked": meter.blocked() if meter else None,
             "this_month_by_operation": sorted(by_op.values(), key=lambda a: -a["cost_usd"]),
             "daily_usd": [{"day": d, "cost_usd": c} for d, c in sorted(daily.items())],
+            "by_model": by_model,
         })
+
+    async def get_cloud_monthly(request: Request):
+        """Spending by month: the month as a whole and each person's part (user 0: work for everyone, such as links),
+        with each person's models and operations. ?months=1..24 (default 12), counting this month."""
+        try:
+            months = max(1, min(24, int(request.query_params.get("months") or 12)))
+        except ValueError:
+            return JSONResponse({"error": "months must be a number from 1 to 24"}, 400)
+        first = _month_start()
+        for _ in range(months - 1):
+            first = (first - timedelta(days=1)).replace(day=1)
+        out: dict[str, dict] = {}
+        for r in edb.usage_by_month(first.isoformat()):
+            m = out.setdefault(r["month"], {"month": r["month"], "cost_usd": 0.0, "requests": 0, "people": {}})
+            p = m["people"].setdefault(r["user_id"], {"user_id": r["user_id"], "cost_usd": 0.0, "requests": 0,
+                                                      "input_tokens": 0, "output_tokens": 0, "by_model": {},
+                                                      "by_operation": {}})
+            m["cost_usd"] += r["cost_usd"]
+            m["requests"] += r["requests"]
+            for f in ("cost_usd", "requests", "input_tokens", "output_tokens"):
+                p[f] += r[f]
+            for group, name in (("by_model", r["model"]), ("by_operation", r["operation"])):
+                g = p[group].setdefault(name, {"name": name, "cost_usd": 0.0, "requests": 0})
+                g["cost_usd"] += r["cost_usd"]
+                g["requests"] += r["requests"]
+        result = []
+        for m in sorted(out.values(), key=lambda m: m["month"], reverse=True):
+            people = sorted(m["people"].values(), key=lambda p: -p["cost_usd"])
+            for p in people:
+                for group in ("by_model", "by_operation"):
+                    p[group] = sorted(p[group].values(), key=lambda g: -g["cost_usd"])
+            result.append({**m, "people": people})
+        return JSONResponse({"months": result, "since": first.isoformat()})
 
     async def patch_cloud(request: Request):
         try:
@@ -256,14 +326,38 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
                 raise ValueError("prompt is required")
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
+        user = users.parse(request.headers.get(users.HEADER)) or 0  # whose spending (the hub says)
         try:
             text = await run_in_threadpool(
+                as_user, user,
                 worker.ollama.generate_on, str(b.get("endpoint") or "cloud"), b["prompt"], str(b.get("system") or ""),
                 int(b.get("max_tokens") or 4000), str(b.get("purpose") or "other")[:40], str(b.get("model") or ""),
                 bool(b.get("json")))
         except Exception as e:  # unavailable endpoint, spending limit, provider error
             return JSONResponse({"error": str(e)[:500]}, 503)
         return JSONResponse({"text": text})
+
+    async def llm_endpoints(request: Request):
+        """The AI endpoints as the hub may see them (for choosing a local model): no keys or addresses."""
+        return JSONResponse({"endpoints": await run_in_threadpool(worker.ollama.summary)})
+
+    async def llm_web_search(request: Request):
+        """A web search for the hub's Ask (Gemini's Google Search tool), on a named endpoint, metered."""
+        try:
+            b = await request.json()
+            if not isinstance(b, dict) or not isinstance(b.get("query"), str) or not b["query"].strip():
+                raise ValueError("query is required")
+            if len(b["query"]) > 2000:
+                raise ValueError("query is too long")
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        user = users.parse(request.headers.get(users.HEADER)) or 0
+        try:
+            r = await run_in_threadpool(as_user, user, worker.ollama.web_search_on, str(b.get("endpoint") or "cloud"),
+                                        b["query"].strip(), str(b.get("model") or ""))
+        except Exception as e:  # unavailable endpoint, not Gemini, spending limit, provider error
+            return JSONResponse({"error": str(e)[:500]}, 503)
+        return JSONResponse(r)
 
     async def agent_claim(request: Request):
         """Long poll for remote agents: returns the next AI job, or 204 when none arrived within ~25 seconds."""
@@ -272,14 +366,109 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         except ValueError:
             body = {}
         agent = str(body.get("name") or request.client.host)[:64]
-        job = await run_in_threadpool(worker.ollama.queue.claim, agent, 25)
+        info = body.get("info") if isinstance(body.get("info"), dict) else None
+        job = await run_in_threadpool(worker.ollama.queue.claim, agent, 25, _agent_info(info))
         return JSONResponse(job) if job else Response(status_code=204)
 
     async def agent_result(request: Request):
         body = await request.json()
         agent = str(body.get("name") or request.client.host)[:64]
-        ok = worker.ollama.queue.complete(agent, str(body.get("id")), body.get("response"), body.get("error"))
+        model = body.get("model") if isinstance(body.get("model"), str) else ""
+        ok = worker.ollama.queue.complete(agent, str(body.get("id")), body.get("response"), body.get("error"), model)
         return JSONResponse({"accepted": ok}, 200 if ok else 404)
+
+    async def get_wake(request: Request):
+        waker = getattr(worker.ollama, "waker", None)
+        return JSONResponse(waker.describe() if waker else {"state": "off", "settings": edb.wake_settings()})
+
+    async def patch_wake(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("body must be a JSON object")
+            edb.update_wake_settings(body)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        worker.wake.set()
+        return await get_wake(request)
+
+    async def wake_now(request: Request):
+        waker = getattr(worker.ollama, "waker", None)
+        error = waker.wake_now() if waker else "waking is not available"
+        if error:
+            return JSONResponse({"error": error}, 400)
+        return JSONResponse({"sent": True})
+
+    # ------------------------------------------------------------ the job broker (ollama.AgentQueue)
+
+    async def broker_submit(request: Request):
+        """Another project's AI job for the GPU PC: waits for the answer (wakes the PC if needed). BROKER_TOKEN."""
+        try:
+            b = await request.json()
+            if not isinstance(b, dict):
+                raise ValueError("body must be a JSON object")
+            for key in ("model", "prompt", "submitter"):
+                if not isinstance(b.get(key), str) or not b[key].strip():
+                    raise ValueError(f"{key} is required")
+            images = b.get("images") or []
+            if not isinstance(images, list) or not all(isinstance(i, str) for i in images):
+                raise ValueError("images must be a list of base64 strings")
+            max_tokens = int(b.get("max_tokens") or 300)
+            context = int(b.get("context") or 4096)
+            timeout = min(float(b.get("timeout_seconds") or 900), 3600)
+        except (ValueError, TypeError) as e:
+            return JSONResponse({"error": str(e)}, 400)
+        queue = worker.ollama.queue
+        if not worker.ollama.has_agent():
+            return JSONResponse({"error": "no agent endpoint is set up"}, 503)
+        payload = {"model": b["model"][:120], "prompt": b["prompt"], "system": str(b.get("system") or ""),
+                   "max_tokens": max(1, min(max_tokens, 8192)), "context": max(512, min(context, 131072)),
+                   "images": images[:8]}
+        waker = getattr(worker.ollama, "waker", None)
+        hold = (lambda: not queue.paused and waker.hold()) if waker else None
+        started = time.monotonic()
+        try:
+            text = await run_in_threadpool(queue.run, payload, timeout, b["submitter"].strip(),
+                                           str(b.get("purpose") or ""), hold)
+        except Exception as e:  # no agent, cancelled, timed out, the agent's error
+            return JSONResponse({"error": str(e)[:500]}, 503)
+        return JSONResponse({"text": text, "seconds": round(time.monotonic() - started, 1)})
+
+    async def broker_jobs(request: Request):
+        q = worker.ollama.queue
+        return JSONResponse({"jobs": q.list_jobs(), "paused": q.paused})
+
+    async def broker_cancel(request: Request):
+        ok = worker.ollama.queue.cancel(request.path_params["id"])
+        return JSONResponse({"cancelled": ok}, 200 if ok else 404)
+
+    async def broker_clear(request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        submitter = body.get("submitter") if isinstance(body, dict) else None
+        return JSONResponse({"cleared": worker.ollama.queue.clear(submitter if isinstance(submitter, str) else None)})
+
+    async def broker_pause(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or not isinstance(body.get("paused"), bool):
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": 'body must be {"paused": true|false}'}, 400)
+        worker.ollama.queue.pause(body["paused"])
+        worker.wake.set()
+        return JSONResponse({"paused": body["paused"]})
+
+    def gpu() -> dict:
+        """The GPU PC as the System page shows it: wake state, what its agents said, recent events."""
+        waker = getattr(worker.ollama, "waker", None)
+        queue = worker.ollama.queue
+        return {"wake": waker.describe() if waker else None,
+                "has_agent_endpoint": worker.ollama.has_agent() if hasattr(worker.ollama, "has_agent") else False,
+                **queue.describe(), "jobs": queue.list_jobs(),
+                "events": worker.ollama.events.list() if hasattr(worker.ollama, "events") else []}
 
     async def status(request: Request):
         out = {}
@@ -292,6 +481,9 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             "ollama": {"available": worker.ollama.available(), "pulling": worker.ollama.pulling,
                        "endpoints": worker.ollama.describe()},
             "notes_snapshot": worker.snapshot_id,
+            "gpu": await run_in_threadpool(gpu),
+            "last_publish_seconds_ago": None if getattr(worker, "last_publish", None) is None
+            else round(time.monotonic() - worker.last_publish),
         })
 
     async def reprocess(request: Request):
@@ -383,11 +575,22 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         Route("/storage", get_storage, methods=["GET"]),
         Route("/cloud", patch_cloud, methods=["PATCH"]),
         Route("/cloud/models", cloud_models, methods=["GET"]),
+        Route("/cloud/monthly", get_cloud_monthly, methods=["GET"]),
         Route("/llm/generate", llm_generate, methods=["POST"]),
+        Route("/llm/web_search", llm_web_search, methods=["POST"]),
+        Route("/llm/endpoints", llm_endpoints, methods=["GET"]),
         Route("/status", status),
         Route("/enrichers/{name}/reprocess", reprocess, methods=["POST"]),
         Route("/enrichers/{name}/purge", purge, methods=["POST"]),
         Route("/items", items),
+        Route("/config/wake", get_wake, methods=["GET"]),
+        Route("/config/wake", patch_wake, methods=["PATCH"]),
+        Route("/wake", wake_now, methods=["POST"]),
+        Route("/broker/jobs", broker_submit, methods=["POST"]),
+        Route("/broker/jobs", broker_jobs, methods=["GET"]),
+        Route("/broker/jobs/{id:str}", broker_cancel, methods=["DELETE"]),
+        Route("/broker/clear", broker_clear, methods=["POST"]),
+        Route("/broker/pause", broker_pause, methods=["POST"]),
         Route("/agent/claim", agent_claim, methods=["POST"]),
         Route("/agent/result", agent_result, methods=["POST"]),
     ])
@@ -399,6 +602,11 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
             if scope["path"].startswith("/agent/"):
                 # agents get their own token: it can take AI jobs and return results, nothing else
                 ok = expected_agent is not None and hmac.compare_digest(given, expected_agent)
+            elif scope["path"] == "/broker/jobs" and scope["method"] in ("GET", "POST") and expected_broker \
+                    and hmac.compare_digest(given, expected_broker):
+                ok = True  # other projects: submit jobs and see the queue, nothing else
+            elif scope["path"].startswith("/llm/") and expected_llm and hmac.compare_digest(given, expected_llm):
+                ok = True  # the hub: model calls (metered, within the limits), nothing else
             else:
                 ok = hmac.compare_digest(given, expected)
             if not ok:

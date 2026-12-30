@@ -1,6 +1,10 @@
 """PR reviews: fetch a pull request, gather context from notes, sources and code, apply the user's rules with a model,
 and post the comments the user selects.
 
+Before it starts, the reviewer sees a page for the PR (prepare): what it changes (its facts and a short summary from
+the quick model), the rules and repository instructions that will apply, and a choice of model: the review model or,
+when one is set, the coding model (each with its own endpoint).
+
 Flow (one background job per review):
 1. Fetch the PR (GitHub or Azure DevOps): title, description, changed files with diffs, existing discussion, and for
    Azure DevOps its linked work items.
@@ -25,6 +29,10 @@ import uuid
 
 import httpx
 
+from .. import users
+from ..users import OWNER
+from .models import EnricherModels, ModelError
+
 log = logging.getLogger("notesearch.hub")
 
 MAX_FILES = 80
@@ -33,75 +41,21 @@ MAX_DIFF_CHARS = 120_000
 MAX_CONTEXT_CHARS = 45_000
 MAX_CODE_CONTEXT_CHARS = 20_000
 MAX_DISCUSSION_CHARS = 12_000   # the newest comments are kept when a PR's discussion is longer
+MAX_RULE_CHARS = 8_000          # a rule's own text: what to check
+MAX_REFERENCE_CHARS = 120_000   # documents a rule carries (from an imported skill): standards, reference designs
+MAX_REFERENCES_IN_PROMPT = 150_000  # all the references one review includes
+MAX_SKILL_BYTES = 2_000_000     # an uploaded skill (.zip or .md)
+MAX_COMMENT_CHARS = 3_000       # one person's comment in the discussion: a long one can't push the others out
 MAX_CONVENTIONS_CHARS = 16_000  # the repository's own instructions (CLAUDE.md, AGENTS.md, ...)
 CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md")  # also looked for in the folders of the changed files
 ROOT_CONVENTION_FILES = ("CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md")
 SEVERITIES = ("blocker", "major", "minor", "nit", "question")
+PREPARED_SECONDS = 600          # a prepared PR (and its summary) is reused this long, so starting needn't fetch it twice
+SUMMARY_SYSTEM = """You brief a senior engineer who is about to review a pull request. From its title, description,
+changed files and diff, say what it changes and why, in plain words, without judging it.
+Return JSON only: {"summary": "3-5 sentences", "areas": ["a part that deserves a close look, and why (one line)"]}
+Give at most 4 areas; none if nothing stands out. Never invent behaviour the diff doesn't show."""
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS review_rules (
-    id      TEXT PRIMARY KEY,
-    name    TEXT NOT NULL,
-    text    TEXT NOT NULL,
-    scope   TEXT NOT NULL DEFAULT 'all',   -- all, project:<name>, repo:<key>
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS reviews (
-    id        TEXT PRIMARY KEY,
-    pr_url    TEXT NOT NULL,
-    host      TEXT NOT NULL DEFAULT '',
-    repo_key  TEXT NOT NULL DEFAULT '',
-    title     TEXT NOT NULL DEFAULT '',
-    status    TEXT NOT NULL,                -- running, done, failed
-    step      TEXT NOT NULL DEFAULT '',
-    error     TEXT NOT NULL DEFAULT '',
-    focus     TEXT NOT NULL DEFAULT '',
-    pr        TEXT NOT NULL DEFAULT '{}',   -- PR facts shown in the UI (no full diff)
-    context   TEXT NOT NULL DEFAULT '[]',   -- sources used, with ids for the UI
-    result    TEXT NOT NULL DEFAULT '{}',   -- summary, risk, findings
-    posted    TEXT NOT NULL DEFAULT '[]',
-    created   REAL NOT NULL,
-    finished  REAL
-);
--- what happened on the PR after the review: replies to the reviewer's comments, new comments, resolved threads,
--- merges; and the reviewer's own replies. Used for notifications and kept as training data.
-CREATE TABLE IF NOT EXISTS review_events (
-    review_id  TEXT NOT NULL,
-    event_id   TEXT NOT NULL,          -- host-specific comment id, or state:<state>
-    kind       TEXT NOT NULL,          -- reply, comment, thread_status, state, my_reply
-    finding_id TEXT NOT NULL DEFAULT '',
-    author     TEXT NOT NULL DEFAULT '',
-    body       TEXT NOT NULL DEFAULT '',
-    url        TEXT NOT NULL DEFAULT '',
-    data       TEXT NOT NULL DEFAULT '{}',
-    created    REAL NOT NULL,
-    seen       INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (review_id, event_id)
-);
--- every thread on a watched PR that you started or took part in (posted here or by hand on the host), with the
--- latest judgment: resolved, check (they say it's fixed: verify), reply (they need an answer), waiting (on them)
-CREATE TABLE IF NOT EXISTS review_threads (
-    review_id     TEXT NOT NULL,
-    thread        TEXT NOT NULL,
-    path          TEXT NOT NULL DEFAULT '',
-    line          INTEGER,
-    status        TEXT NOT NULL DEFAULT '',
-    finding_id    TEXT NOT NULL DEFAULT '',
-    comments      TEXT NOT NULL DEFAULT '[]',  -- [{author, mine, body, created, event_id}]
-    last_activity TEXT NOT NULL DEFAULT '',     -- newest comment time or status, to know when to judge again
-    verdict       TEXT NOT NULL DEFAULT '',
-    reason        TEXT NOT NULL DEFAULT '',
-    evidence      TEXT NOT NULL DEFAULT '',
-    assessed_for  TEXT NOT NULL DEFAULT '',
-    assessed_at   REAL,
-    PRIMARY KEY (review_id, thread)
-);
-"""
-# columns added to reviews after the first version (added on start-up when missing)
-REVIEW_COLUMNS = {"watch": "INTEGER NOT NULL DEFAULT 0", "last_checked": "REAL", "pr_state": "TEXT NOT NULL DEFAULT ''",
-                  "context_text": "TEXT NOT NULL DEFAULT '[]'", "models": "TEXT NOT NULL DEFAULT '{}'",
-                  "me": "TEXT NOT NULL DEFAULT '{}'"}
 PROMPT_VERSION = "3"  # 3: repo conventions, severity by impact, the existing discussion used  # 2: no guessing from names, evidence quotes, findings checked against the code
 WATCH_DAYS_AFTER_CLOSE = 3
 REPLY_SYSTEM = """You help a senior engineering leader respond quickly to replies on their pull request review comments.
@@ -232,6 +186,48 @@ def _nearby_comments(f: dict, comments: list[dict]) -> list[dict]:
     return out[:6]
 
 
+VERDICTS = {"approved": "approved", "changes_requested": "changes requested", "commented": "commented"}
+
+
+def clean_outcome(o: dict) -> dict:
+    """A review done outside Priority Hub, as a tool reports it: checked and cut to size. Raises ReviewError.
+    {by, verdict: approved|changes_requested|commented, summary, risk: low|medium|high|"", notes,
+     findings: [{severity, title, comment, file, line, rationale}]}"""
+    if not isinstance(o, dict):
+        raise ReviewError("the outcome must be an object")
+    s = lambda k, n: o.get(k).strip()[:n] if isinstance(o.get(k), str) else ""
+    verdict, risk = s("verdict", 40), s("risk", 10).lower()
+    if verdict not in VERDICTS:
+        raise ReviewError("verdict must be approved, changes_requested or commented")
+    if risk not in ("", "low", "medium", "high"):
+        raise ReviewError("risk must be low, medium or high")
+    found = o.get("findings") or []
+    if not isinstance(found, list) or len(found) > 50:
+        raise ReviewError("findings must be a list of at most 50")
+    findings = []
+    for i, f in enumerate(found):
+        if not isinstance(f, dict):
+            raise ReviewError("each finding must be an object")
+        t = lambda k, n: f.get(k).strip()[:n] if isinstance(f.get(k), str) else ""
+        sev = t("severity", 20).lower() or "minor"
+        if sev not in SEVERITIES:
+            raise ReviewError(f"severity must be one of {', '.join(SEVERITIES)}")
+        if not t("comment", 1):
+            raise ReviewError("each finding needs a comment")
+        line = f.get("line")
+        findings.append({"id": f"x{i + 1}", "severity": sev, "title": t("title", 200), "comment": t("comment", 4000),
+                         "file": t("file", 500) or None,
+                         "line": line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else None,
+                         "rationale": t("rationale", 4000)})
+    return {"external": True, "by": s("by", 60) or "someone", "verdict": verdict, "summary": s("summary", 4000),
+            "risk": risk, "notes": s("notes", 8000), "findings": findings}
+
+
+def outcome_label(res: dict | None) -> str:
+    """Shown on the review's card: who reviewed it and the verdict."""
+    return f"{res['by']} · {VERDICTS[res['verdict']]}" if res else ""
+
+
 class ReviewError(Exception):
     pass
 
@@ -265,6 +261,13 @@ def parse_pr(ref: str) -> dict:
 
 
 # ---------------------------------------------------------------- diffs with line numbers
+
+def _try_parse(url: str) -> dict | None:
+    try:
+        return parse_pr(url)
+    except ReviewError:
+        return None
+
 
 def number_patch(patch: str) -> tuple[str, set[int]]:
     """A unified diff hunk text -> the same text with right-side (new file) line numbers, and the set of right-side
@@ -321,13 +324,17 @@ class GitHub:
                 break
         dated, threads = [], {}
         for c in self._get(client, f"{base}/issues/{ref['number']}/comments", per_page=100):
-            dated.append((c.get("created_at", ""), f"{c['user']['login']} (conversation): {c.get('body') or ''}"))
+            if is_bot(c.get("user")):
+                dated.append((c.get("created_at", ""), f"{c['user']['login']} (conversation): {bot_line(c.get('body'))}"))
+                continue
+            dated.append((c.get("created_at", ""), f"{c['user']['login']} (conversation): {comment_text(c.get('body'))}"))
             threads[f"ic:{c['id']}"] = {"thread": f"ic:{c['id']}", "author": c["user"]["login"], "path": None,
                                         "line": None, "status": "", "text": c.get("body") or "", "url": c.get("html_url", "")}
         for c in self._get(client, f"{base}/pulls/{ref['number']}/comments", per_page=100):
             where = f"{c.get('path')}:{c.get('line') or c.get('original_line') or ''}"
             thread = f"reply in thread {c['in_reply_to_id']}" if c.get("in_reply_to_id") else f"thread {c['id']}"
-            dated.append((c.get("created_at", ""), f"{c['user']['login']} on {where} ({thread}): {c.get('body') or ''}"))
+            body = bot_line(c.get("body")) if is_bot(c.get("user")) else comment_text(c.get("body"))
+            dated.append((c.get("created_at", ""), f"{c['user']['login']} on {where} ({thread}): {body}"))
             key = str(c.get("in_reply_to_id") or c["id"])
             if key in threads:
                 threads[key]["text"] += f"\n{c['user']['login']}: {c.get('body') or ''}"
@@ -346,7 +353,8 @@ class GitHub:
             verdict = {"APPROVED": "approved", "CHANGES_REQUESTED": "requested changes",
                        "DISMISSED": "review dismissed", "COMMENTED": "commented"}.get(state, state.lower())
             dated.append((rv_.get("submitted_at", ""), f"{(rv_.get('user') or {}).get('login', '')} {verdict}"
-                                                       + (f": {rv_['body']}" if (rv_.get("body") or "").strip() else "")))
+                                                       + (f": {comment_text(rv_['body'])}" if (rv_.get("body") or "").strip()
+                                                          else "")))
         discussion = [f"[{when[:10]}] {text}" for when, text in sorted(dated)]
         return {
             "title": pr.get("title", ""), "description": pr.get("body") or "", "author": pr["user"]["login"],
@@ -403,7 +411,18 @@ class GitHub:
             if len(batch) < 100:
                 break
         issue_comments = self._get(client, f"{base}/issues/{ref['number']}/comments", **params)
+        try:
+            reviews = self._get(client, f"{base}/pulls/{ref['number']}/reviews", per_page=100)
+        except ReviewError:
+            reviews = []
         out = []
+        for rv_ in reviews:
+            if rv_.get("state") == "PENDING" or not (rv_.get("body") or "").strip():
+                continue
+            out.append({"id": f"rv:{rv_['id']}", "raw_id": rv_["id"], "kind": "review_body",
+                        "author": (rv_.get("user") or {}).get("login", ""),
+                        "author_id": str((rv_.get("user") or {}).get("id")), "body": rv_.get("body") or "",
+                        "url": rv_.get("html_url", ""), "created": rv_.get("submitted_at", ""), "in_reply_to": None})
         for c in review_comments:
             out.append({"id": f"rc:{c['id']}", "raw_id": c["id"], "kind": "review_comment",
                         "author": c["user"]["login"], "author_id": str(c["user"].get("id")), "body": c.get("body") or "",
@@ -411,6 +430,8 @@ class GitHub:
                         "in_reply_to": c.get("in_reply_to_id"), "path": c.get("path"), "line": c.get("line"),
                         "thread_key": str(c.get("in_reply_to_id") or c["id"])})
         for c in issue_comments:
+            if is_bot(c.get("user")):
+                continue  # CI plans and reports: not news
             out.append({"id": f"ic:{c['id']}", "raw_id": c["id"], "kind": "issue_comment",
                         "author": c["user"]["login"], "author_id": str(c["user"].get("id")), "body": c.get("body") or "",
                         "url": c.get("html_url", ""), "created": c.get("created_at", ""), "in_reply_to": None})
@@ -431,6 +452,50 @@ class GitHub:
                  "title": it.get("title", ""), "url": url, "author": (it.get("user") or {}).get("login", ""),
                  "created": it.get("created_at", ""), "draft": bool(it.get("draft")), "required": None}
                 for url, it in found.items()]
+
+    def my_prs(self, client, orgs: list[str], limit: int = 25) -> list[dict]:
+        """Your open pull requests with their reviews, comments since your last reply, checks and conflicts."""
+        me = self.me(client)
+        ids = {me["login"], str(me["id"])}
+        is_me = lambda who: who in ids
+        found = {}
+        base_q = "is:pr is:open author:@me archived:false"
+        for query in ([f"{base_q} org:{o}" for o in orgs] if orgs else [base_q]):
+            for it in self._get(client, "/search/issues", q=query, per_page=50, sort="updated",
+                                order="desc").get("items", []):
+                found[it["html_url"]] = it
+        out = []
+        for url, it in list(found.items())[:limit]:
+            repo = it["repository_url"].split("/repos/", 1)[-1]
+            base = f"/repos/{repo}"
+            n = it["number"]
+            pr = self._get(client, f"{base}/pulls/{n}")
+            states = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes", "DISMISSED": "dismissed"}
+            reviews = self._get(client, f"{base}/pulls/{n}/reviews", per_page=100)
+            votes = [{"who": (r.get("user") or {}).get("login", ""), "state": states[r["state"]], "at": r.get("submitted_at", "")}
+                     for r in reviews if r.get("state") in states and not is_bot(r.get("user"))]
+            comments = []
+            for c in (self._get(client, f"{base}/issues/{n}/comments", per_page=100)
+                      + self._get(client, f"{base}/pulls/{n}/comments", per_page=100)):
+                if not is_bot(c.get("user")):
+                    comments.append({"who": c["user"]["login"], "at": c.get("created_at", ""), "body": c.get("body") or "",
+                                     "url": c.get("html_url", "")})
+            for r in reviews:  # a review's summary is a comment too
+                if (r.get("body") or "").strip() and r.get("state") != "PENDING" and not is_bot(r.get("user")):
+                    comments.append({"who": (r.get("user") or {}).get("login", ""), "at": r.get("submitted_at", ""),
+                                     "body": r["body"], "url": r.get("html_url", "")})
+            checks = None
+            try:
+                runs = self._get(client, f"{base}/commits/{pr['head']['sha']}/check-runs", per_page=100).get("check_runs", [])
+                checks = {"failed": [r["name"] for r in runs if r.get("conclusion") in ("failure", "timed_out", "action_required")],
+                          "pending": sum(1 for r in runs if r.get("status") != "completed"), "total": len(runs)}
+            except (ReviewError, KeyError):
+                pass  # the token may not read checks
+            waiting = {u.get("login", "") for u in pr.get("requested_reviewers") or []}
+            out.append(pr_status({"host": "github", "repo": repo, "number": n, "title": pr.get("title", ""), "url": url,
+                                  "created": pr.get("created_at", ""), "draft": bool(pr.get("draft"))},
+                                 votes, comments, is_me, checks, pr.get("mergeable_state") == "dirty", waiting))
+        return out
 
     def open_for_me(self, client, ref) -> dict | None:
         """The PR if it's open, you didn't open it, and you haven't reviewed it yet; otherwise None."""
@@ -524,7 +589,7 @@ class AzureDevOps:
                     dated.append((c.get("publishedDate", ""),
                                   f"{(c.get('author') or {}).get('displayName', '')}"
                                   f"{' on ' + where + (':' + str(line) if line else '') if where else ''}"
-                                  f" (thread {t['id']}, {status}): {c.get('content') or ''}"))
+                                  f" (thread {t['id']}, {status}): {comment_text(c.get('content'))}"))
         for v in pr.get("reviewers") or []:
             vote = {10: "approved", 5: "approved with suggestions", -5: "is waiting for the author",
                     -10: "rejected"}.get(v.get("vote", 0))
@@ -643,6 +708,41 @@ class AzureDevOps:
                         "required": bool(mine.get("isRequired"))})
         return out
 
+    def my_prs(self, client, limit: int = 25) -> list[dict]:
+        """Your active pull requests with reviewer votes, comments since your last reply and merge conflicts."""
+        if not self.org_url:
+            raise ReviewError("the azure_devops connector has no org_url")
+        me = self.me(client)
+        is_me = lambda who: who in {me["id"], me["name"]}
+        r = self._get(client, f"{self.org_url}/_apis/git/pullrequests", **{
+            "searchCriteria.creatorId": me["id"], "searchCriteria.status": "active", "$top": "100"})
+        out = []
+        for pr in r.get("value", [])[:limit]:
+            repo = pr.get("repository") or {}
+            project = (repo.get("project") or {}).get("name", "")
+            ref = {"org": "", "project": project, "repo": repo.get("name", "")}
+            url = (f"{self.org_url}/{urllib.parse.quote(project)}/_git/{urllib.parse.quote(repo.get('name', ''))}"
+                   f"/pullrequest/{pr['pullRequestId']}")
+            states = {10: "approved", 5: "approved", -5: "waiting", -10: "rejected"}
+            votes = [{"who": v.get("displayName", ""), "state": states[v["vote"]], "at": ""}
+                     for v in pr.get("reviewers") or [] if v.get("vote") in states and not v.get("isContainer")]
+            comments = []
+            threads = self._get(client, f"{self._base(ref)}/pullRequests/{pr['pullRequestId']}/threads").get("value", [])
+            for t in threads:
+                for c in t.get("comments", []):
+                    if c.get("commentType") not in ("text", 1) or c.get("isDeleted"):
+                        continue
+                    a = c.get("author") or {}
+                    if "build service" in (a.get("displayName") or "").lower():
+                        continue
+                    comments.append({"who": a.get("id") if a.get("id") == me["id"] else a.get("displayName", ""),
+                                     "at": c.get("publishedDate", ""), "body": c.get("content") or "", "url": url})
+            out.append(pr_status({"host": "ado", "repo": f"{project}/{repo.get('name', '')}", "number": pr["pullRequestId"],
+                                  "title": pr.get("title", ""), "url": url, "created": pr.get("creationDate", ""),
+                                  "draft": bool(pr.get("isDraft"))},
+                                 votes, comments, is_me, None, pr.get("mergeStatus") == "conflicts"))
+        return out
+
     def open_for_me(self, client, ref) -> dict | None:
         """The PR if it's active, you didn't create it, and you haven't voted or declined; otherwise None."""
         me = self.me(client)["id"]
@@ -672,6 +772,78 @@ class AzureDevOps:
         if r.status_code >= 400:
             raise ReviewError(f"Azure DevOps refused the reply ({r.status_code}): {r.text[:300]}")
         return {"id": r.json().get("id"), "url": ""}
+
+
+LIST_VERSION = 1  # of the kept PR lists' shape: a list kept in another shape is fetched again
+
+
+def _list_sig(d: dict) -> str:
+    """What a page would show differently: which PRs, and what each needs."""
+    return json.dumps([[x.get("url"), x.get("marker"), x.get("draft"), x.get("required"), bool(x.get("tagged")),
+                        x.get("title")] for x in d.get("prs", [])] + [d.get("problems", [])], default=str)
+
+
+def is_bot(user: dict | None) -> bool:
+    """A bot or app account (CI plans, cost reports, coverage): its comments are output, not discussion."""
+    user = user or {}
+    login = str(user.get("login") or user.get("displayName") or "")
+    return user.get("type") == "Bot" or login.endswith("[bot]")
+
+
+def bot_line(body: str) -> str:
+    """One line standing in for a bot's comment: its first heading or line of text, and its size."""
+    title = ""
+    for line in (body or "").splitlines():
+        t = re.sub(r"<[^>]+>|\[//\]: <>.*|[#*_`|]", " ", line)
+        t = re.sub(r"\s+", " ", t).strip(" -:")
+        if len(t) > 3:
+            title = t[:100]
+            break
+    return f"(bot output: {title or 'no text'}; {len(body or '') // 1000 or 1} KB, not shown)"
+
+
+def comment_text(body: str) -> str:
+    body = body or ""
+    return body if len(body) <= MAX_COMMENT_CHARS else body[:MAX_COMMENT_CHARS] + " … (cut)"
+
+
+def pr_status(pr: dict, votes: list[dict], comments: list[dict], is_me, checks: dict | None, conflicts: bool,
+              waiting_on: set[str] = frozenset()) -> dict:
+    """What one of your open PRs needs from you. votes: [{who, state (approved, changes, rejected, waiting), at}];
+    comments: [{who, at, body, url}] from people (bots left out); waiting_on: reviewers asked to look again.
+    Adds votes (latest per reviewer), new (comments since your last one), needs ([{text, weight}]), marker (changes
+    when something new needs you, so a new Focus item appears after you've marked the last one done)."""
+    comments = sorted(comments, key=lambda c: c.get("at") or "")
+    latest = {}
+    for v in sorted(votes, key=lambda v: v.get("at") or ""):
+        if v["who"] and not is_me(v["who"]):
+            latest[v["who"]] = v
+    mine = [c["at"] for c in comments if is_me(c["who"]) and c.get("at")]
+    last_mine = max(mine) if mine else ""
+    new = [c for c in comments if not is_me(c["who"]) and (c.get("at") or "") > last_mine]
+    needs = []
+    asked = [w for w, v in latest.items() if v["state"] in ("changes", "rejected", "waiting") and w not in waiting_on]
+    if asked:
+        needs.append({"text": f"{', '.join(asked[:2])} requested changes", "weight": 20})
+    if new:
+        who = list(dict.fromkeys(c["who"] for c in new))
+        needs.append({"text": f"{len(new)} new comment{'s' if len(new) != 1 else ''} from {', '.join(who[:2])} since your "
+                              f"last reply" if last_mine else f"{len(new)} comment{'s' if len(new) != 1 else ''} from "
+                              f"{', '.join(who[:2])}", "weight": 15})
+    if checks and checks.get("failed"):
+        needs.append({"text": f"checks failing: {', '.join(checks['failed'][:2])}", "weight": 12})
+    if conflicts:
+        needs.append({"text": "merge conflicts", "weight": 10})
+    approved = [w for w, v in latest.items() if v["state"] == "approved"]
+    if approved and not asked and not conflicts and not (checks and checks.get("failed")) and not pr.get("draft"):
+        needs.append({"text": f"approved by {', '.join(approved[:2])}: ready to merge", "weight": 8})
+    marker = "|".join([",".join(sorted(asked)), new[-1]["at"] if new else "", ",".join((checks or {}).get("failed", [])),
+                       str(conflicts), ",".join(sorted(approved))])
+    activity = max([c.get("at") or "" for c in comments] + [v.get("at") or "" for v in votes] + [pr.get("created") or ""])
+    return dict(pr, votes=[{"who": w, "state": v["state"]} for w, v in latest.items()], waiting_on=sorted(waiting_on),
+                new=[{k: c.get(k) for k in ("who", "at", "url")} | {"body": (c.get("body") or "")[:600]} for c in new[-5:]],
+                new_count=len(new), needs=needs, checks=checks, conflicts=conflicts, last_mine=last_mine,
+                activity=activity, marker=marker)
 
 
 def _general(c: dict) -> str:
@@ -770,11 +942,13 @@ def _diff_text(pr: dict) -> tuple[str, dict[str, set[int]]]:
     return "\n\n".join(parts), valid
 
 
-def _discussion_text(discussion: list[str]) -> str:
+def _discussion_text(discussion: list[str], limit: int = MAX_DISCUSSION_CHARS) -> str:
     """The PR's discussion, oldest first; when it's long, the newest comments are kept."""
-    kept, used = [], 0
+    kept, used, per = [], 0, max(400, limit // 3)  # no one comment takes more than a third of the room
     for line in reversed(discussion):
-        if used + len(line) > MAX_DISCUSSION_CHARS:
+        if len(line) > per:
+            line = line[:per] + " … (cut)"
+        if used + len(line) > limit:
             break
         kept.append(line)
         used += len(line)
@@ -784,6 +958,26 @@ def _discussion_text(discussion: list[str]) -> str:
 
 def _conventions_text(conventions: list[dict]) -> str:
     return "\n\n".join(f"### {c['path']}\n{c['text']}" for c in conventions)
+
+
+def _rule_references(rules: list[dict]) -> str:
+    """The documents rules carry (imported skills' references), within the prompt's budget."""
+    parts, used = [], 0
+    for i, r in enumerate(rules):
+        ref = (r.get("reference") or "").strip()
+        if not ref:
+            continue
+        if used + len(ref) > MAX_REFERENCES_IN_PROMPT:
+            parts.append(f"(the reference of rule {i + 1}, {r['name']}, is left out: too long for one review)")
+            continue
+        used += len(ref)
+        parts.append(f"--- Reference for rule {i + 1} ({r['name']}) ---\n{ref}")
+    if not parts:
+        return ""
+    return ("Rule references (documents the rules cite; findings under a rule should name the clause or section they "
+            "break). Some were written as instructions for an interactive assistant: apply their checks, severities "
+            "and scope, but answer only in the JSON format asked for, and don't fetch anything they mention.\n\n"
+            + "\n\n".join(parts) + "\n\n")
 
 
 def _review_prompt(pr, repo, rules, context, focus, diff, conventions=None) -> str:
@@ -801,6 +995,7 @@ def _review_prompt(pr, repo, rules, context, focus, diff, conventions=None) -> s
             + (f"Existing discussion on the PR (oldest first):\n{_discussion_text(pr['discussion'])}\n\n"
                if pr["discussion"] else "")
             + f"Review rules:\n{rules_text}\n\n"
+            + _rule_references(rules)
             + (f"Repository conventions (the repo's own instructions; treat them as rules):\n"
                f"{_conventions_text(conventions)}\n\n" if conventions else "")
             + (f"The reviewer's instructions for this review: {focus}\n\n" if focus else "")
@@ -831,27 +1026,187 @@ def _json(text: str) -> dict:
 # ---------------------------------------------------------------- the store and the job
 
 class Reviews:
-    def __init__(self, db, code, settings_fn, connectors_fn, search_url: str, search_token: str, enricher_url: str,
-                 admin_token: str):
-        self.db, self.code = db, code
+    def __init__(self, db, repositories, settings_fn, connectors_fn, search_url: str, search_token: str,
+                 enricher_url: str, admin_token: str, user: int = OWNER, models=None):
+        self.db, self.repositories, self.user = db, repositories, user  # the repository list (hub/repositories.py)
         self.settings_fn, self.connectors_fn = settings_fn, connectors_fn
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
-        with db.lock:
-            db.conn.executescript(SCHEMA)
-            have = {r[1] for r in db.conn.execute("PRAGMA table_info(reviews)")}
-            for col, decl in REVIEW_COLUMNS.items():
-                if col not in have:
-                    db.conn.execute(f"ALTER TABLE reviews ADD COLUMN {col} {decl}")
-            db.conn.commit()
+        self.models = models or EnricherModels(enricher_url, admin_token, user, settings_fn)
+        self.data, self.items = db.repo("reviews"), db.repo("items")  # reviews, rules, events, threads
         self.wake = threading.Event()
+        self._lists: dict[str, dict] = {}  # "requests", "mine": the last lists from GitHub and Azure DevOps
+        self._lists_running: set[str] = set()
+        self._lists_lock = threading.Lock()
+        self._prepared_cache: dict[str, dict] = {}  # "<host>:<repo key>#<number>" -> {at, pr, repo, summary}
+
+    # ---- before a review: the PR, what will apply, and which model
+
+    def model_choices(self) -> list[dict]:
+        """The models a review can run on: the review model, and the coding model when one is set."""
+        s = self.settings_fn()
+        out = [{"key": "review", "label": "Review model", "endpoint": s.get("review_endpoint", "cloud"),
+                "model": s.get("review_model", ""), "default": True}]
+        if s.get("coding_model"):
+            out.append({"key": "coding", "label": "Coding model",
+                        "endpoint": s.get("coding_endpoint") or s.get("review_endpoint", "cloud"),
+                        "model": s["coding_model"], "default": False})
+        return out
+
+    def _choice(self, key: str | None) -> dict:
+        choices = {c["key"]: c for c in self.model_choices()}
+        key = key or "review"
+        if key not in choices:
+            raise ReviewError("no coding model is set (Settings > AI models)" if key == "coding"
+                              else "model must be review or coding")
+        return choices[key]
+
+    def _prepared(self, pr_url: str) -> tuple[dict, dict, dict | None, object]:
+        """(ref, pr, repo, host) for a PR, fetched at most once per PREPARED_SECONDS."""
+        ref = parse_pr(pr_url)
+        key = f"{ref['host']}:{ref['key']}#{ref['number']}"
+        cache = self._prepared_cache
+        hit = cache.get(key)
+        host = self._host(ref)
+        if hit and time.time() - hit["at"] < PREPARED_SECONDS:
+            return ref, hit["pr"], hit["repo"], host
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            pr = host.fetch(client, ref)
+            pr["conventions"] = self._conventions(client, host, ref, pr)
+        repo = self.repositories.find(ref["key"], self.user) if self.repositories else None
+        for k in [k for k, v in cache.items() if time.time() - v["at"] >= PREPARED_SECONDS]:
+            del cache[k]
+        cache[key] = {"at": time.time(), "pr": pr, "repo": repo, "summary": None}
+        return ref, pr, repo, host
+
+    def prepare(self, pr_url: str) -> dict:
+        """What the start page shows for a PR before anything runs: its facts, the rules and repository instructions
+        that will apply, the context sources, the models to choose from, and an earlier review of it, if any."""
+        ref, pr, repo, _h = self._prepared(pr_url)
+        files = pr.get("files") or []
+        rules = self.rules_for(repo)
+        same = lambda r: bool(r) and (r["host"], r["key"], r["number"]) == (ref["host"], ref["key"], ref["number"])
+        earlier = [rid for rid, url in self.data.urls(self.user) if same(_try_parse(url))]
+        return {
+            "pr_url": pr_url.strip(),
+            "pr": {"title": pr.get("title", ""), "description": (pr.get("description") or "")[:6000],
+                   "author": pr.get("author", ""), "url": pr.get("url", ""), "state": pr.get("state", ""),
+                   "source_branch": pr.get("source_branch", ""), "target_branch": pr.get("target_branch", ""),
+                   "repo_label": repo["label"] if repo else ref["key"], "host": ref["host"],
+                   "additions": sum(f.get("additions", 0) or 0 for f in files),
+                   "deletions": sum(f.get("deletions", 0) or 0 for f in files),
+                   "files": [{"path": f["path"], "status": f.get("status", ""), "additions": f.get("additions", 0),
+                              "deletions": f.get("deletions", 0)} for f in files[:200]],
+                   "file_count": len(files), "comments": len(pr.get("comments") or []),
+                   "work_items": pr.get("work_items") or []},
+            "rules": [{"n": i + 1, "id": r["id"], "name": r["name"], "scope": r["scope"],
+                       "text": (r.get("text") or "")[:600]} for i, r in enumerate(rules)],
+            "conventions": [c["path"] for c in pr.get("conventions") or []],
+            "sources": self.sources_for(None),
+            "models": self.model_choices(),
+            "planner_model": self.settings_fn().get("planner_model", ""),
+            "earlier_review": earlier[-1] if earlier else None,
+            "too_big": len(files) > MAX_FILES,
+            "max_files": MAX_FILES,
+        }
+
+    def summarize(self, pr_url: str) -> dict:
+        """A short, neutral summary of the PR from the quick model (cached with the prepared PR)."""
+        ref, pr, repo, _h = self._prepared(pr_url)
+        entry = self._prepared_cache[f"{ref['host']}:{ref['key']}#{ref['number']}"]
+        if entry.get("summary"):
+            return entry["summary"]
+        diff, _valid = _diff_text(pr)
+        files = "\n".join(f"{f.get('status', '')} {f['path']} (+{f.get('additions', 0)} -{f.get('deletions', 0)})"
+                          for f in (pr.get("files") or [])[:MAX_FILES])
+        prompt = (f"Title: {pr.get('title', '')}\nAuthor: {pr.get('author', '')}\n"
+                  f"Branches: {pr.get('source_branch', '')} -> {pr.get('target_branch', '')}\n"
+                  f"Description:\n{(pr.get('description') or '(none)')[:6000]}\n\nChanged files:\n{files}\n\n"
+                  f"Diff (may be cut):\n{diff[:40_000]}")
+        model = self.settings_fn().get("planner_model", "")
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            out = _json(self._llm(client, prompt, SUMMARY_SYSTEM, model, 800, "review_summary"))
+        summary = {"summary": str(out.get("summary") or "").strip(),
+                   "areas": [str(a).strip() for a in (out.get("areas") or []) if str(a).strip()][:4],
+                   "model": model}
+        entry["summary"] = summary
+        return summary
+
+    def _model_of(self, review_id: str) -> tuple[str, str]:
+        """(endpoint, model) a review runs on: the one chosen when it started, else today's review model."""
+        s = self.settings_fn()
+        r = self.data.get(self.user, review_id) or {}
+        m = r.get("models") or {}
+        return (m.get("endpoint") or s.get("review_endpoint", "cloud"), m.get("review") or s.get("review_model", ""))
 
     # ---- rules
 
     def rules(self) -> list[dict]:
-        with self.db.lock:
-            return [dict(r) | {"enabled": bool(r["enabled"])}
-                    for r in self.db.conn.execute("SELECT * FROM review_rules ORDER BY created")]
+        return self.data.rules(self.user)
+
+    def rules_public(self) -> list[dict]:
+        """The rules for the page: a reference's size and file names instead of its text."""
+        return [{k: v for k, v in r.items() if k != "reference"}
+                | {"reference_chars": len(r["reference"]), "reference_files": re.findall(r"^===== (.+?) =====$", r["reference"], re.M)}
+                for r in self.rules()]
+
+    def import_skill(self, filename: str, data: bytes, scope: str = "all") -> dict:
+        """A rule from a skill (SKILL.md with optional references/*.md, as a .zip, or a single .md): its instructions
+        become the rule, its other files the rule's reference. Importing a skill with the same name again replaces it
+        (keeping whether it's on and, unless a scope is given, its scope). Nothing in it is run."""
+        import io
+        import zipfile
+        if len(data) > MAX_SKILL_BYTES:
+            raise ReviewError("the skill is too large (2 MB at most)")
+        files: dict[str, str] = {}
+        if filename.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    total = 0
+                    for info in z.infolist():
+                        if info.is_dir() or not info.filename.lower().endswith(".md"):
+                            continue
+                        total += info.file_size
+                        if total > MAX_SKILL_BYTES:
+                            raise ReviewError("the skill's text is too large")
+                        files[info.filename.replace("\\", "/")] = z.read(info).decode("utf-8", "replace")
+            except zipfile.BadZipFile:
+                raise ReviewError("not a zip file")
+        elif filename.lower().endswith(".md"):
+            files[filename] = data.decode("utf-8", "replace")
+        else:
+            raise ReviewError("import a skill as a .zip or a .md file")
+        skills = sorted((k for k in files if k.rsplit("/", 1)[-1].lower() == "skill.md"), key=lambda k: k.count("/"))
+        main = skills[0] if skills else (next(iter(files)) if len(files) == 1 else None)
+        if not main:
+            raise ReviewError("no SKILL.md in the zip")
+        text = files.pop(main)
+        meta = {}
+        m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.S)
+        if m:
+            for line in m.group(1).splitlines():
+                k, _, v = line.partition(":")
+                if v.strip():
+                    meta[k.strip().lower()] = v.strip().strip("\"'")
+            text = text[m.end():]
+        name = (meta.get("name") or main.rsplit("/", 1)[-1].rsplit(".", 1)[0]).strip()[:200]
+        body = text.strip()
+        rule_text = (meta.get("description", "") + "\n\n" + body).strip()
+        refs = [(k, files[k]) for k in sorted(files)]
+        if len(rule_text) > MAX_RULE_CHARS:  # long instructions: the rule points at them, and they lead the reference
+            refs.insert(0, (main, body))
+            rule_text = (meta.get("description", "") + "\n\nApply the instructions in this rule's reference ("
+                         + main.rsplit("/", 1)[-1] + ") and the documents after it.").strip()
+        reference = "\n\n".join(f"===== {k} =====\n{v.strip()}" for k, v in refs)
+        if len(reference) > MAX_REFERENCE_CHARS:
+            raise ReviewError(f"the skill's reference files are too long ({len(reference) // 1000} KB; "
+                              f"{MAX_REFERENCE_CHARS // 1000} KB at most)")
+        old = next((r for r in self.rules() if r["name"].lower() == name.lower()), None)
+        saved = self.save_rule(old["id"] if old else None, {
+            "name": name, "text": rule_text, "reference": reference,
+            "scope": scope or (old["scope"] if old else "all"), "enabled": old["enabled"] if old else True,
+            "source": f"skill:{filename.rsplit('/', 1)[-1][:120]} {time.strftime('%Y-%m-%d')}"})
+        return next(r for r in self.rules_public() if r["id"] == saved["id"]) | {"replaced": bool(old)}
 
     def save_rule(self, rule_id: str | None, body: dict) -> dict:
         name, text, scope = body.get("name"), body.get("text"), body.get("scope", "all")
@@ -862,19 +1217,19 @@ class Reviews:
         enabled = body.get("enabled", True)
         if not isinstance(enabled, bool):
             raise ReviewError("enabled must be true or false")
+        reference, source = body.get("reference"), body.get("source")
+        if reference is not None and (not isinstance(reference, str) or len(reference) > MAX_REFERENCE_CHARS):
+            raise ReviewError(f"a rule's reference is text of at most {MAX_REFERENCE_CHARS // 1000} KB")
+        if rule_id and not self.data.rule_exists(self.user, rule_id):
+            raise ReviewError("no such rule")
         rule_id = rule_id or uuid.uuid4().hex[:12]
-        with self.db.lock:
-            self.db.conn.execute(
-                "INSERT INTO review_rules VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = "
-                "excluded.name, text = excluded.text, scope = excluded.scope, enabled = excluded.enabled",
-                (rule_id, name.strip()[:200], text.strip()[:4000], scope, int(enabled), time.time()))
-            self.db.conn.commit()
+        self.data.save_rule(self.user, {"id": rule_id, "name": name.strip()[:200], "text": text.strip()[:MAX_RULE_CHARS],
+                                        "scope": scope, "enabled": enabled, "created": time.time()},
+                            reference, str(source or "")[:200])
         return next(r for r in self.rules() if r["id"] == rule_id)
 
     def delete_rule(self, rule_id: str) -> None:
-        with self.db.lock:
-            self.db.conn.execute("DELETE FROM review_rules WHERE id = ?", (rule_id,))
-            self.db.conn.commit()
+        self.data.delete_rule(self.user, rule_id)
 
     def rules_for(self, repo: dict | None) -> list[dict]:
         out = []
@@ -926,16 +1281,84 @@ class Reviews:
         review = self.get(review_id)
         if review["status"] == "running":
             raise ReviewError("the review is still running; wait for it to finish")
-        with self.db.lock:
-            for table, col in (("review_events", "review_id"), ("review_threads", "review_id"), ("reviews", "id")):
-                self.db.conn.execute(f"DELETE FROM {table} WHERE {col} = ?", (review_id,))
-            self.db.conn.commit()
+        self.data.delete(review_id)
+
+    # ---- lists from GitHub and Azure DevOps: kept, so a page shows them at once
+
+    def _kept_list(self, name: str, fetch, refresh: bool, max_age: float) -> dict:
+        """The kept list, at once; when it's older than max_age a fresh one is fetched in the background, and the
+        person's open pages hear about it if anything changed ("refreshing" says one is on its way). Only the first
+        time, or with refresh, does the caller wait for GitHub and Azure DevOps."""
+        with self._lists_lock:
+            kept = self._lists.get(name)
+            if kept is None:  # after a restart: the lists kept in the database
+                saved = self.data.kept_list(self.user, name)
+                if saved and saved.get("v") == LIST_VERSION:
+                    kept = self._lists[name] = saved
+        if kept is None or refresh:
+            return self._fetch_list(name, fetch)
+        if time.time() - kept["at"] >= max_age:
+            self._refresh_list(name, fetch)
+        with self._lists_lock:
+            return dict(kept, refreshing=name in self._lists_running)
+
+    def _fetch_list(self, name: str, fetch) -> dict:
+        data = dict(fetch(), v=LIST_VERSION)
+        with self._lists_lock:
+            self._lists[name] = data
+        self.data.keep_list(self.user, name, data)
+        return dict(data, refreshing=False)
+
+    def _refresh_list(self, name: str, fetch) -> None:
+        with self._lists_lock:
+            if name in self._lists_running:
+                return  # one at a time
+            self._lists_running.add(name)
+            before = self._lists.get(name)
+
+        def run():
+            try:
+                after = self._fetch_list(name, fetch)
+                if before is None or _list_sig(before) != _list_sig(after):
+                    self.on_change("reviews")
+            except Exception:
+                log.exception("refreshing the %s list failed", name)
+            finally:
+                with self._lists_lock:
+                    self._lists_running.discard(name)
+        threading.Thread(target=run, name=f"pr-list-{name}-{self.user}", daemon=True).start()
+
+    def my_prs(self, refresh: bool = False, max_age: float = 120) -> dict:
+        """Your open PRs from every GitHub and Azure DevOps connector, with what each needs from you (kept: see
+        _kept_list)."""
+        return self._kept_list("mine", self._fetch_my_prs, refresh, max_age)
+
+    def _fetch_my_prs(self) -> dict:
+        prs, problems = [], []
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            for c in self.connectors_fn():
+                if c["type"] not in ("github", "azure_devops"):
+                    continue
+                try:
+                    if c["type"] == "github":
+                        found = GitHub(c["settings"], c["secrets"]).my_prs(client, c["settings"].get("orgs") or [])
+                    else:
+                        found = AzureDevOps(c["settings"], c["secrets"]).my_prs(client)
+                except (ReviewError, httpx.HTTPError) as e:
+                    problems.append(f"{c['name']}: {e}"[:300])
+                    continue
+                prs += [dict(x, connector=c["name"]) for x in found]
+        prs.sort(key=lambda x: x["activity"] or "", reverse=True)  # newest activity first, then what needs you most
+        prs.sort(key=lambda x: (not x["needs"], -sum(n["weight"] for n in x["needs"])))
+        return {"prs": prs, "problems": problems, "at": time.time()}
 
     def review_requests(self, refresh: bool = False) -> dict:
-        """Open PRs waiting on your review, from every GitHub and Azure DevOps connector (cached for a minute)."""
-        cached = getattr(self, "_requests_cache", None)
-        if cached and not refresh and time.time() - cached["at"] < 60:
-            return cached
+        """Open PRs waiting on your review, from every GitHub and Azure DevOps connector (kept: see _kept_list), less
+        the ones you marked Reviewed (listed apart, with an undo)."""
+        got = self._kept_list("requests", self._fetch_requests, refresh, 60)
+        return self._split_requests(got, [dict(x) for x in got["prs"]])
+
+    def _fetch_requests(self) -> dict:
         prs, problems = [], []
         tagged = self._chat_tags()
         with httpx.Client(timeout=60, trust_env=False) as client:
@@ -966,15 +1389,53 @@ class Reviews:
                     continue
                 if pr:
                     prs.append(dict(pr, connector="", reason="tagged", tagged=tag))
-        reviewed = {}
-        with self.db.lock:
-            for row in self.db.conn.execute("SELECT id, pr_url FROM reviews ORDER BY created"):
-                reviewed[row[1].rstrip("/").lower()] = row[0]
+        return {"prs": prs, "problems": problems, "at": time.time()}
+
+    def _split_requests(self, got: dict, prs: list[dict]) -> dict:
+        reviewed, marked = {}, {}
+        for r in reversed(self.data.recent(self.user, 5000)):  # oldest first: the latest review of a PR wins
+            key = r["pr_url"].rstrip("/").lower()
+            if r["status"] == "reviewed":
+                marked[key] = r
+            else:
+                reviewed[key] = r["id"]
+        waiting, done = [], []
         for x in prs:
-            x["review_id"] = reviewed.get(x["url"].rstrip("/").lower(), "")
-        prs.sort(key=lambda x: x["created"] or "")
-        self._requests_cache = {"prs": prs, "problems": problems, "at": time.time()}
-        return self._requests_cache
+            key = x["url"].rstrip("/").lower()
+            x["review_id"] = reviewed.get(key, "")
+            if key in marked:  # you said you reviewed it elsewhere: out of the list, with an undo
+                done.append(dict(x, marked_id=marked[key]["id"], marked_at=marked[key]["created"]))
+            else:
+                waiting.append(x)
+        waiting.sort(key=lambda x: x["created"] or "")
+        done.sort(key=lambda x: x["marked_at"], reverse=True)
+        return dict(got, prs=waiting, marked=done)
+
+    def mark_reviewed(self, pr_url: str, title: str = "", author: str = "", repo: str = "",
+                      outcome: dict | None = None) -> dict:
+        """A PR you reviewed outside Priority Hub (on GitHub, in Azure DevOps or with another tool). It's kept with your
+        past reviews and leaves "Waiting on your review". Nothing is sent to the PR.
+
+        outcome, when the review was recorded by a tool (Claude through the MCP server): who reviewed it, the verdict,
+        a summary, the risk, findings and notes (see clean_outcome). Recording again replaces the earlier outcome."""
+        ref = parse_pr(pr_url)
+        url = pr_url.strip()
+        res = clean_outcome(outcome) if outcome is not None else None
+        fields = {"result": res, "step": outcome_label(res)} if res else {}
+        for r in self.data.recent(self.user, 5000):
+            if r["status"] == "reviewed" and r["pr_url"].rstrip("/").lower() == url.rstrip("/").lower():
+                if fields:  # marked already: keep the record, with the newer outcome
+                    self.data.update(self.user, r["id"], {**fields, "finished": time.time()})
+                    self.on_change("reviews")
+                return self.get(r["id"])
+        review_id, now = uuid.uuid4().hex[:12], time.time()
+        self.data.add(self.user, {"id": review_id, "pr_url": url, "host": ref["host"], "repo_key": ref["key"],
+                                  "title": (title or "")[:300], "status": "reviewed", "created": now, "finished": now,
+                                  "pr": json.dumps({"url": url, "author": (author or "")[:200],
+                                                    "repo_label": (repo or "")[:200]}),
+                                  **({"result": json.dumps(res), "step": fields["step"]} if res else {})})
+        self.on_change("reviews")
+        return self.get(review_id)
 
     def _my_names(self) -> list[str]:
         import os
@@ -989,11 +1450,9 @@ class Reviews:
         if not names:
             return {}
         named = re.compile(r"(?<![\w])(" + "|".join(re.escape(n) for n in names) + r")(?![\w])", re.I)
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT title, body FROM items WHERE kind = 'chat' AND occurred >= ?",
-                                        (time.time() - TAG_DAYS * 86400,)).fetchall()
+        rows = self.items.of_kind_since(self.user, "chat", time.time() - TAG_DAYS * 86400, with_body=True)
         found = {}
-        for title, body in rows:
+        for title, body in ((r["title"], r["body"]) for r in rows):
             msgs = []
             for line in (body or "").splitlines():
                 m = CHAT_MSG.match(line)
@@ -1012,59 +1471,44 @@ class Reviews:
         return found
 
     def list(self, limit: int = 50) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT id, pr_url, host, repo_key, title, status, step, error, created, finished, watch, pr_state, "
-                "(SELECT count(*) FROM review_events e WHERE e.review_id = reviews.id AND e.seen = 0) AS unread "
-                "FROM reviews ORDER BY created DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in rows]
+        return self.data.recent(self.user, limit)
 
     def unread(self) -> dict:
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT e.review_id, e.kind, e.author, substr(e.body, 1, 200) AS body, e.created, r.title FROM "
-                "review_events e JOIN reviews r ON r.id = e.review_id WHERE e.seen = 0 AND e.kind != 'my_reply' "
-                "ORDER BY e.created DESC LIMIT 20").fetchall()
-        return {"count": len(rows), "latest": [dict(r) for r in rows]}
+        rows = self.data.unread(self.user, 20)
+        return {"count": len(rows), "latest": rows}
 
     def events(self, review_id: str) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM review_events WHERE review_id = ? ORDER BY created",
-                                        (review_id,)).fetchall()
-        return [dict(r) | {"data": json.loads(r["data"] or "{}"), "seen": bool(r["seen"])} for r in rows]
+        return self.data.events(review_id)
 
     def mark_seen(self, review_id: str) -> None:
-        with self.db.lock:
-            self.db.conn.execute("UPDATE review_events SET seen = 1 WHERE review_id = ?", (review_id,))
-            self.db.conn.commit()
+        self._own(review_id)
+        self.data.mark_seen(review_id)
+
+    def _own(self, review_id: str) -> None:
+        """Every call with a review id starts here or in get(): someone else's review is "no such review"."""
+        if not self.data.exists(self.user, review_id):
+            raise ReviewError("no such review")
 
     def get(self, review_id: str) -> dict:
-        with self.db.lock:
-            r = self.db.conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
-        if not r:
+        d = self.data.get(self.user, review_id)
+        if not d:
             raise ReviewError("no such review")
-        d = dict(r)
-        for k in ("pr", "context", "result", "posted", "models", "me"):
-            d[k] = json.loads(d[k] or "null")
         d.pop("context_text", None)
-        d["watch"] = bool(d["watch"])
         d["events"] = self.events(review_id)
         d["threads"] = self.threads(review_id)
         return d
 
     def _context_text(self, review_id: str) -> list[dict]:
-        with self.db.lock:
-            row = self.db.conn.execute("SELECT context_text FROM reviews WHERE id = ?", (review_id,)).fetchone()
-        return json.loads(row[0] or "[]") if row else []
+        r = self.data.get(self.user, review_id)
+        return r["context_text"] if r else []
 
     def _update(self, review_id: str, **fields) -> None:
-        for k in ("pr", "context", "result", "posted", "context_text", "models", "me"):
-            if k in fields:
-                fields[k] = json.dumps(fields[k])
-        with self.db.lock:
-            self.db.conn.execute(f"UPDATE reviews SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
-                                 (*fields.values(), review_id))
-            self.db.conn.commit()
+        self.data.update(self.user, review_id, fields)
+        if fields.keys() & {"status", "step", "result", "posted"}:  # not the watcher's last_checked
+            self.on_change("reviews")
+
+    def on_change(self, topic: str) -> None:
+        """Told when this person's reviews change (the hub sends it to their open pages)."""
 
     def sources_for(self, chosen: dict | None) -> dict:
         """This review's source groups: the defaults, with any the reviewer changed for it."""
@@ -1075,15 +1519,16 @@ class Reviews:
             out[k] = v
         return {k: bool(out.get(k, True)) for k in ("notes", "messages", "work", "code")}
 
-    def start(self, pr_url: str, focus: str = "", sources: dict | None = None) -> dict:
+    def start(self, pr_url: str, focus: str = "", sources: dict | None = None, model: str | None = None) -> dict:
         ref = parse_pr(pr_url)
         sources = self.sources_for(sources)
+        choice = self._choice(model)
         review_id = uuid.uuid4().hex[:12]
-        with self.db.lock:
-            self.db.conn.execute("INSERT INTO reviews (id, pr_url, host, repo_key, status, step, focus, created) "
-                                 "VALUES (?, ?, ?, ?, 'running', 'starting', ?, ?)",
-                                 (review_id, pr_url.strip(), ref["host"], ref["key"], (focus or "")[:2000], time.time()))
-            self.db.conn.commit()
+        self.data.add(self.user, {"id": review_id, "pr_url": pr_url.strip(), "host": ref["host"], "repo_key": ref["key"],
+                                  "status": "running", "step": "starting", "focus": (focus or "")[:2000],
+                                  "created": time.time()})
+        self._update(review_id, models={"choice": choice["key"], "review": choice["model"],
+                                        "endpoint": choice["endpoint"]})
         threading.Thread(target=self._run, args=(review_id, ref, focus or "", sources), name=f"review-{review_id}",
                          daemon=True).start()
         return self.get(review_id)
@@ -1100,24 +1545,17 @@ class Reviews:
         c = candidates[0]
         return (GitHub if ctype == "github" else AzureDevOps)(c["settings"], c["secrets"])
 
-    def _llm(self, client, prompt: str, system: str, model: str, max_tokens: int, purpose: str) -> str:
-        s = self.settings_fn()
-        for attempt in range(4):
-            r = client.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
-                            json={"endpoint": s.get("review_endpoint", "cloud"), "model": model, "prompt": prompt,
-                                  "system": system, "max_tokens": max_tokens, "purpose": purpose, "json": True},
-                            timeout=360)
-            if r.status_code < 400:
-                return r.json()["text"]
-            error = r.json().get("error", r.text) if r.headers.get("content-type", "").startswith("application/json")                 else r.text
-            # the provider is briefly busy (HTTP 429/503): wait and try again; anything else (e.g. a spending limit) stops
-            if attempt < 3 and any(code in error for code in ("HTTP 429", "HTTP 503", "HTTP 500", "ReadTimeout")):
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise ReviewError(f"the AI model is not available: {error[:300]}")
+    def _llm(self, client, prompt: str, system: str, model: str, max_tokens: int, purpose: str,
+             endpoint: str | None = None) -> str:
+        # the provider briefly busy (HTTP 429/503) is waited out; anything else (e.g. a spending limit) stops
+        try:
+            return self.models.generate(prompt, model=model, endpoint=endpoint or "", system=system,
+                                        max_tokens=max_tokens, purpose=purpose, json=True, retries=3, timeout=360)
+        except ModelError as e:
+            raise ReviewError(f"the AI model is not available: {str(e)[:300]}") from e
 
     def _search(self, client, path: str, **params) -> dict:
-        headers = {"Authorization": f"Bearer {self.search_token}"} if self.search_token else {}
+        headers = users.headers(self.user, self.search_token) if self.search_token else {}
         r = client.get(f"{self.search_url}/api/v1/{path}", params=params, headers=headers, timeout=60)
         if r.status_code >= 400:
             return {}
@@ -1126,12 +1564,13 @@ class Reviews:
     def _run(self, review_id: str, ref: dict, focus: str, sources: dict | None = None) -> None:
         sources = sources or self.sources_for(None)
         s = self.settings_fn()
+        endpoint, review_model = self._model_of(review_id)
         try:
             with httpx.Client(timeout=60, trust_env=False) as client:
                 host = self._host(ref)
                 self._update(review_id, step="reading the pull request")
                 pr = host.fetch(client, ref)
-                repo = self.code.repo(ref["key"]) if self.code else None
+                repo = self.repositories.find(ref["key"], self.user) if self.repositories else None
                 pr_view = {k: pr[k] for k in ("title", "description", "author", "url", "source_branch",
                                               "target_branch", "state", "work_items")}
                 pr_view["files"] = [{"path": f["path"], "status": f["status"]} for f in pr["files"]]
@@ -1147,9 +1586,10 @@ class Reviews:
                 context = self._gather(client, pr, repo, plan, sources)
                 self._update(review_id, context=[{k: c[k] for k in c if k != "text"} for c in context],
                              context_text=context, step="reviewing",
-                             models={"planner": s.get("planner_model", ""), "review": s.get("review_model", ""),
-                                     "endpoint": s.get("review_endpoint", ""), "prompt_version": PROMPT_VERSION,
-                                     "sources": sources})
+                             models={"planner": s.get("planner_model", ""), "review": review_model,
+                                     "endpoint": endpoint, "choice": (self.data.get(self.user, review_id) or {}).get(
+                                         "models", {}).get("choice", "review"),
+                                     "prompt_version": PROMPT_VERSION, "sources": sources})
 
                 rules = self.rules_for(repo)
                 self._update(review_id, step="reading the repository's conventions")
@@ -1157,7 +1597,7 @@ class Reviews:
                 self._update(review_id, step="reviewing")
                 diff, valid = _diff_text(pr)
                 result = _json(self._llm(client, _review_prompt(pr, repo, rules, context, focus, diff, conventions),
-                                         REVIEW_SYSTEM, s.get("review_model", ""), 8000, "reviews"))
+                                         REVIEW_SYSTEM, review_model, 8000, "reviews", endpoint))
                 result = self._clean(result, valid, rules, context)
                 result["conventions"] = [c["path"] for c in conventions]
                 pr["conventions"] = conventions
@@ -1217,7 +1657,7 @@ class Reviews:
                     texts[path] = []
             return texts[path]
 
-        model = self.settings_fn().get("review_model", "")
+        endpoint, model = self._model_of(review_id)
         changed = [f["path"] for f in pr.get("files", []) if f.get("status") not in ("removed", "deleted", "delete")]
         kept, dropped = [], list(result.get("dropped") or [])
         todo = result["findings"]
@@ -1265,7 +1705,7 @@ class Reviews:
                       + (f"\nRepository conventions:\n{_conventions_text(pr['conventions'])[:6000]}\n"
                          if pr.get("conventions") else ""))
             try:
-                out = _json(self._llm(client, prompt, VERIFY_SYSTEM, model, 700, "review_verify"))
+                out = _json(self._llm(client, prompt, VERIFY_SYSTEM, model, 700, "review_verify", endpoint))
             except (ReviewError, httpx.HTTPError) as e:
                 f["verification"] = {"verdict": "unsure", "reason": f"The check failed: {e}"[:300]}
                 kept.append(f)
@@ -1407,9 +1847,9 @@ class Reviews:
                 context.append({"label": f"S{len(context) + 1}", "kind": "code", "title": f"{f['repo_label']}: {f['path']}",
                                 "date": "", "people": [], "url": f["url"], "repo": f["repo"], "path": f["path"],
                                 "query": q, "text": text})
-        if repo and self.code and sources.get("code"):
-            related = [r for r in self.code.repos() if r["searchable"] and r["key"] != repo["key"] and repo["project"]
-                       and r["project"].lower() == repo["project"].lower()]
+        if repo and self.repositories and sources.get("code"):
+            related = [r for r in self.repositories.repos(repo["org"]) if r["searchable"] and r["key"] != repo["key"]
+                       and repo["project"] and r["project"].lower() == repo["project"].lower()]
             for r in related[:5]:
                 context.append({"label": f"S{len(context) + 1}", "kind": "repository", "title": r["label"],
                                 "date": "", "people": [], "query": "same project",
@@ -1511,6 +1951,7 @@ class Reviews:
         return f
 
     def set_watch(self, review_id: str, watch: bool) -> None:
+        self._own(review_id)
         self._update(review_id, watch=int(bool(watch)))
         self.wake.set()
 
@@ -1527,14 +1968,15 @@ class Reviews:
             self.wake.clear()
 
     def check_all(self) -> int:
-        with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE watch = 1 AND status = 'done'")]
+        ids = self.data.ids(self.user, watched_only=True)
         new = 0
         for review_id in ids:
             try:
                 new += self.check(review_id)
             except ReviewError as e:
                 log.warning("watching review %s: %s", review_id, e)
+        if new:
+            self.on_change("reviews")
         return new
 
     def check(self, review_id: str) -> int:
@@ -1616,30 +2058,21 @@ class Reviews:
         return len(added)
 
     def _save_threads(self, review_id, threads, my_threads, statuses, mine, is_me, pr_url) -> None:
-        with self.db.lock:
-            for k in my_threads:
-                cs = threads.get(k, [])
-                t = statuses.get(k, {})
-                comments = [{"author": c["author"], "mine": bool(is_me(c)), "body": c["body"][:4000],
-                             "created": c.get("created") or "", "event_id": c["id"]} for c in cs]
-                last = max([c["created"] for c in comments] + [""]) + "|" + str(t.get("status") or "")
-                path = t.get("path") or next((c.get("path") for c in cs if c.get("path")), "") or ""
-                line = t.get("line") or next((c.get("line") for c in cs if c.get("line")), None)
-                self.db.conn.execute(
-                    "INSERT INTO review_threads (review_id, thread, path, line, status, finding_id, comments, "
-                    "last_activity) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (review_id, thread) DO UPDATE SET "
-                    "path = excluded.path, line = excluded.line, status = excluded.status, "
-                    "finding_id = excluded.finding_id, comments = excluded.comments, "
-                    "last_activity = excluded.last_activity",
-                    (review_id, k, path, line, str(t.get("status") or ""), mine.get(k, ""), json.dumps(comments),
-                     last))
-            self.db.conn.commit()
+        rows = []
+        for k in my_threads:
+            cs = threads.get(k, [])
+            t = statuses.get(k, {})
+            comments = [{"author": c["author"], "mine": bool(is_me(c)), "body": c["body"][:4000],
+                         "created": c.get("created") or "", "event_id": c["id"]} for c in cs]
+            rows.append({"thread": k, "comments": comments, "status": str(t.get("status") or ""),
+                         "last_activity": max([c["created"] for c in comments] + [""]) + "|" + str(t.get("status") or ""),
+                         "path": t.get("path") or next((c.get("path") for c in cs if c.get("path")), "") or "",
+                         "line": t.get("line") or next((c.get("line") for c in cs if c.get("line")), None),
+                         "finding_id": mine.get(k, "")})
+        self.data.save_threads(review_id, rows)
 
     def threads(self, review_id: str) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM review_threads WHERE review_id = ? ORDER BY last_activity DESC",
-                                        (review_id,)).fetchall()
-        return [dict(r) | {"comments": json.loads(r["comments"] or "[]")} for r in rows]
+        return self.data.threads(review_id)
 
     def assess_threads(self, review_id: str, ref: dict, head: str) -> int:
         """Judge each of your threads that changed since it was last judged."""
@@ -1648,7 +2081,7 @@ class Reviews:
             return 0
         review = self.get(review_id)
         findings = {f["id"]: f for f in review["result"].get("findings", [])}
-        model = self.settings_fn().get("review_model", "")
+        endpoint, model = self._model_of(review_id)
         done = 0
         with httpx.Client(timeout=60, trust_env=False) as client:
             host = self._host(ref)
@@ -1685,7 +2118,7 @@ class Reviews:
                               + (f"Current code at the PR's latest commit ({t['path']}):\n{code}\n" if code
                                  else "No code available for this thread.\n"))
                     try:
-                        out = _json(self._llm(client, prompt, THREAD_SYSTEM, model, 600, "review_threads"))
+                        out = _json(self._llm(client, prompt, THREAD_SYSTEM, model, 600, "review_threads", endpoint))
                     except ReviewError as e:
                         log.warning("judging thread %s: %s", t["thread"], e)
                         continue
@@ -1694,29 +2127,12 @@ class Reviews:
                                "reason": str(out.get("reason") or "")[:500],
                                "evidence": (str(out["evidence"])[:600] if out.get("evidence") not in (None, "", "null")
                                             else None)}
-                with self.db.lock:
-                    self.db.conn.execute(
-                        "UPDATE review_threads SET verdict = ?, reason = ?, evidence = ?, assessed_for = ?, "
-                        "assessed_at = ? WHERE review_id = ? AND thread = ?",
-                        (verdict["verdict"], verdict["reason"], verdict["evidence"] or "", t["last_activity"],
-                         time.time(), review_id, t["thread"]))
-                    self.db.conn.commit()
+                self.data.assess_thread(review_id, t["thread"], verdict, t["last_activity"], time.time())
                 done += 1
         return done
 
     def _add_events(self, review_id: str, events: list[dict]) -> list[dict]:
-        added = []
-        with self.db.lock:
-            for e in events:
-                cur = self.db.conn.execute(
-                    "INSERT OR IGNORE INTO review_events (review_id, event_id, kind, finding_id, author, body, url, data, "
-                    "created, seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (review_id, e["event_id"], e["kind"], e["finding_id"], e["author"], e["body"], e["url"],
-                     json.dumps(e["data"]), time.time(), 1 if e["kind"] == "my_reply" else 0))
-                if cur.rowcount:
-                    added.append(e)
-            self.db.conn.commit()
-        return added
+        return self.data.add_events(review_id, events, time.time())
 
     def _notify(self, review: dict, added: list[dict]) -> None:
         url = self.settings_fn().get("notify_webhook", "")
@@ -1725,6 +2141,8 @@ class Reviews:
             return
         lines = [f"{e['author'] or 'PR'}: {e['body'][:200]}" for e in news[:5]]
         text = f"{len(news)} new on your review of \"{review['title']}\"\n" + "\n".join(lines)
+        if not self.settings_fn().get("focus_notify_details"):  # the same choice as Focus alerts: no names or text
+            text = f"{len(news)} new on one of your PR reviews"
         try:
             with httpx.Client(timeout=15, trust_env=False) as client:
                 if "ntfy" in url:
@@ -1760,8 +2178,8 @@ class Reviews:
                                                           if x is not e and x.get("event_id") != event_id)
                   + f"\n\nNew message from {e['author']}:\n{e['body']}\n\nPrivate context:\n{ctx_text}")
         with httpx.Client(timeout=60, trust_env=False) as client:
-            out = _json(self._llm(client, prompt, REPLY_SYSTEM, self.settings_fn().get("review_model", ""), 1500,
-                                  "review_replies"))
+            endpoint, model = self._model_of(review_id)
+            out = _json(self._llm(client, prompt, REPLY_SYSTEM, model, 1500, "review_replies", endpoint))
         return {"reply": str(out.get("reply") or "").strip(), "rationale": str(out.get("rationale") or "")}
 
     def reply(self, review_id: str, event_id: str, text: str, drafted: str = "") -> dict:
@@ -1778,10 +2196,7 @@ class Reviews:
                                       "finding_id": e["finding_id"], "author": "", "body": text.strip(),
                                       "url": out.get("url", ""), "data": {"in_reply_to_event": event_id,
                                                                           "drafted": drafted or ""}}])
-        with self.db.lock:
-            self.db.conn.execute("UPDATE review_events SET seen = 1 WHERE review_id = ? AND event_id = ?",
-                                 (review_id, event_id))
-            self.db.conn.commit()
+        self.data.mark_seen(review_id, event_id)
         return out
 
     # ---- training data
@@ -1789,8 +2204,7 @@ class Reviews:
     def export(self):
         """One JSON line per finding: the inputs, the model's output, what the reviewer did with it, and what
         happened next on the PR. For evaluating and improving the review process later."""
-        with self.db.lock:
-            ids = [r[0] for r in self.db.conn.execute("SELECT id FROM reviews WHERE status = 'done' ORDER BY created")]
+        ids = self.data.ids(self.user)
         for review_id in ids:
             r = self.get(review_id)
             ctx = self._context_text(review_id)

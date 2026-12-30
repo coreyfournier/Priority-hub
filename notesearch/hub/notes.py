@@ -17,18 +17,40 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from ..textproc import is_one_on_one_text, one_on_one_name
+
 MAX_HISTORY = 50
 MAX_NOTE_CHARS = 2_000_000
 MAX_FILE_BYTES = 25_000_000
 # source: where an imported note came from; day and sections: a daily note (its date, and which section is which meeting)
-FIELDS = ("title", "notebook", "tags", "created", "modified", "source", "day", "sections")
-OPTIONAL = {"source", "day", "sections"}  # written only when set
+# edited_by: who made the change that saved this version ("claude" through the MCP tools; empty for you), so a
+# note's history shows which versions came from Claude; edited_token: the access token that made it (see
+# hub/tokens.py), so a change can be traced to the agent or integration that made it
+FIELDS = ("title", "notebook", "tags", "created", "modified", "source", "day", "sections", "edited_by", "edited_token")
+OPTIONAL = {"source", "day", "sections", "edited_by", "edited_token"}  # written only when set
 _ID = re.compile(r"n_[0-9]{8}_[a-z0-9]{6}")
 _FILE = re.compile(r"[\w][\w.\- ]{0,120}")
 
 
 _LIST_CACHE: dict[str, dict[str, tuple]] = {}  # folder -> note id -> ((mtime_ns, size), summary)
 
+
+
+OPEN_TODO = re.compile(r"^\s*[-*+] \[ \]", re.M)
+
+
+def note_types(n: dict) -> list[str]:
+    """What the Notes list can filter by, worked out like search's kinds: daily (a daily note), one_on_one (a 1:1 by
+    its title, notebook or a heading), todo (has an unticked checkbox); note when none of these."""
+    out = []
+    if n.get("day") or (n.get("notebook") or "").strip().lower() == "daily notes":
+        out.append("daily")
+    heads = (l.lstrip("#").strip() for l in n.get("body", "").splitlines() if l.startswith("#"))
+    if is_one_on_one_text(n.get("title", "")) or is_one_on_one_text(n.get("notebook", "")) or any(one_on_one_name(h) for h in heads):
+        out.append("one_on_one")
+    if OPEN_TODO.search(n.get("body", "")):
+        out.append("todo")
+    return out or ["note"]
 
 class NoteError(Exception):
     def __init__(self, message: str, status: int = 400):
@@ -81,7 +103,7 @@ class NoteStore:
         return {"id": note_id, "title": meta.get("title", ""), "notebook": meta.get("notebook", ""),
                 "tags": meta.get("tags", []), "created": meta.get("created", 0), "modified": meta.get("modified", 0),
                 "source": meta.get("source", ""), "day": meta.get("day", ""), "sections": meta.get("sections") or {},
-                "body": body}
+                "edited_by": meta.get("edited_by", ""), "edited_token": meta.get("edited_token", ""), "body": body}
 
     def list(self) -> list[dict]:
         """Every note's summary, newest first. A file is parsed again only when its size or time changed."""
@@ -102,7 +124,7 @@ class NoteStore:
                     continue
                 first = next((l.strip("# ").strip() for l in n["body"].splitlines() if l.strip()), "")
                 hit = (sig, {k: n[k] for k in ("id", "title", "notebook", "tags", "created", "modified", "day")}
-                       | {"preview": first[:160], "chars": len(n["body"])})
+                       | {"preview": first[:160], "chars": len(n["body"]), "types": note_types(n)})
                 cache[path.stem] = hit
             out.append(hit[1])
         for gone in set(cache) - seen:
@@ -116,13 +138,29 @@ class NoteStore:
             if (self.root / "files" / note_id).exists() else []
         return n
 
-    def create(self, data: dict) -> dict:
+    def create(self, data: dict, by: str = "", token: str = "") -> dict:
+        """A new note. The page may choose the id (in the usual n_YYYYMMDD_xxxxxx form) and the time it was created,
+        so a note written offline keeps its link and its time when it reaches the server. Sending the same id again
+        (an answer lost on the way back) changes nothing: the note that has it comes back with existed: true, and the
+        page compares its created time to tell its own note from another one."""
         now = time.time()
-        note_id = f"n_{datetime.now(self.tz):%Y%m%d}_{secrets.token_hex(3)}"
-        meta = {"title": "", "notebook": "", "tags": [], "created": now, "modified": now}
+        note_id, created = data.get("id"), data.get("created")
+        if note_id is None:
+            note_id = f"n_{datetime.now(self.tz):%Y%m%d}_{secrets.token_hex(3)}"
+        elif not isinstance(note_id, str) or not _ID.fullmatch(note_id):
+            raise NoteError("id must look like n_20261211_a1b2c3")
+        if created is None:
+            created = now
+        elif isinstance(created, bool) or not isinstance(created, (int, float)) or not now - 366 * 86400 <= created <= now + 86400:
+            raise NoteError("created must be a time within the last year")
+        meta = {"title": "", "notebook": "", "tags": [], "created": float(created), "modified": now, "edited_by": by,
+                "edited_token": token}
         meta.update(self._clean(data))
         with self.lock:
-            self._path(note_id).write_text(_front(meta, data.get("body") or ""), encoding="utf-8")
+            path = self._path(note_id)
+            if path.exists():
+                return self.get(note_id) | {"existed": True}
+            path.write_text(_front(meta, data.get("body") or ""), encoding="utf-8")
         self.on_change()
         return self.get(note_id)
 
@@ -146,9 +184,9 @@ class NoteStore:
             raise NoteError("body must be text of at most 2,000,000 characters")
         return out
 
-    def update(self, note_id: str, data: dict) -> dict:
+    def update(self, note_id: str, data: dict, by: str = "", token: str = "") -> dict:
         """Save changes. base_modified (the version the editor started from) must match, so two editors can't
-        silently overwrite each other."""
+        silently overwrite each other. The version before goes into the history."""
         with self.lock:
             current = self._read(note_id)
             base = data.get("base_modified")
@@ -164,12 +202,57 @@ class NoteStore:
             meta = {k: current[k] for k in FIELDS if k in current}
             meta.update(self._clean(data))
             meta["modified"] = max(time.time(), float(current["modified"]) + 0.001)
+            meta["edited_by"] = by
+            meta["edited_token"] = token
             body = data["body"] if "body" in data else current["body"]
             tmp = path.with_suffix(".tmp")
             tmp.write_text(_front(meta, body), encoding="utf-8")
             tmp.replace(path)
         self.on_change()
         return self.get(note_id)
+
+    def append(self, note_id: str, text: str, heading: str = "", by: str = "", token: str = "") -> dict:
+        """Add text at the end of the note, or at the end of the section under heading (a new "## heading" at the
+        end when the note has none). Nothing already in the note changes."""
+        if not isinstance(text, str) or not text.strip():
+            raise NoteError("text must not be empty")
+        heading = (heading or "").strip().lstrip("#").strip()
+        with self.lock:
+            body = self._read(note_id)["body"]
+            lines = body.rstrip("\n").split("\n") if body.strip() else []
+            new = text.strip("\n").split("\n")
+            start, level = None, 0
+            for i, line in enumerate(lines):
+                m = re.match(r"^(#{1,6})\s+(.*?)\s*$", line)
+                if m and heading and m.group(2).rstrip("#").strip().lower() == heading.lower():
+                    start, level = i, len(m.group(1))
+                    break
+            if start is not None:
+                end = next((j for j in range(start + 1, len(lines))
+                            if re.match(r"^#{1,%d}\s" % level, lines[j])), len(lines))  # the next heading at its level or above
+                while end > start + 1 and not lines[end - 1].strip():
+                    end -= 1  # after the section's last line, before its trailing blank lines
+                lines[end:end] = new
+            else:
+                if heading:
+                    new = [f"## {heading}", *new]
+                if lines and lines[-1].strip():
+                    lines.append("")
+                lines += new
+            return self.update(note_id, {"body": "\n".join(lines) + "\n"}, by=by, token=token)
+
+    def replace_text(self, note_id: str, old: str, new: str, by: str = "", token: str = "") -> dict:
+        """Change one exact passage. It must occur exactly once, so an edit made from an old copy of the note, or
+        one that could land in two places, fails instead of changing the wrong text."""
+        if not isinstance(old, str) or not old or not isinstance(new, str):
+            raise NoteError("old_text must not be empty")
+        with self.lock:
+            body = self._read(note_id)["body"]
+            count = body.count(old)
+            if count != 1:
+                raise NoteError("old_text is not in the note; read it again" if not count else
+                                f"old_text is in the note {count} times; include more text around it", 409)
+            return self.update(note_id, {"body": body.replace(old, new, 1)}, by=by, token=token)
 
     def delete(self, note_id: str) -> None:
         with self.lock:
@@ -182,8 +265,12 @@ class NoteStore:
     def history(self, note_id: str) -> list[dict]:
         self._path(note_id)
         hist = self.root / ".history" / note_id
-        return [{"version": p.stem, "saved": float(p.stem), "chars": p.stat().st_size}
-                for p in sorted(hist.glob("*.md"), reverse=True)] if hist.exists() else []
+        out = []
+        for p in sorted(hist.glob("*.md"), reverse=True) if hist.exists() else []:
+            meta, _ = _parse(p.read_text(encoding="utf-8", errors="replace"))
+            out.append({"version": p.stem, "saved": float(p.stem), "chars": p.stat().st_size,
+                        "by": meta.get("edited_by", ""), "token": meta.get("edited_token", "")})
+        return out
 
     def version(self, note_id: str, version: str) -> dict:
         self._path(note_id)
@@ -210,6 +297,7 @@ class NoteStore:
             n += 1
             target = folder / f"{stem}-{n}{suffix}"
         target.write_bytes(data)
+        self.on_change()  # its text and pictures are searched
         return target.name
 
     def file_path(self, note_id: str, name: str) -> Path:
@@ -219,6 +307,10 @@ class NoteStore:
         if not _FILE.fullmatch(name) or not path.is_file():
             raise NoteError("no such file", 404)
         return path
+
+    def files_of(self, note_id: str) -> list[Path]:
+        folder = self.root / "files" / note_id
+        return sorted(p for p in folder.glob("*") if p.is_file()) if folder.exists() else []
 
     def for_snapshot(self) -> list[dict]:
         return [self._read(p.stem) for p in self.root.glob("n_*.md")]

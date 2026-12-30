@@ -17,6 +17,7 @@ pinned, snoozed, or done.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import html
 import json
@@ -28,10 +29,15 @@ from datetime import date, datetime, timedelta
 
 import httpx
 
+from .. import users
+from ..users import OWNER
+from .models import EnricherModels, ModelError
+
 log = logging.getLogger("notesearch.hub")
 
 BANDS = (("P1", 70), ("P2", 45), ("P3", 25), ("P4", 0))
 BAND_SCORE = {"P1": 85.0, "P2": 57.0, "P3": 35.0, "P4": 15.0}
+CARRY_DAYS = 3650  # carrying Focus over to moved to-dos looks at open to-dos from this many days (search lists 200 at most)
 URGENT_WORDS = ["urgent", "asap", "as soon as possible", "immediately", "blocker", "blocking", "outage", "incident", "prod down",
                 "sev1", "sev 1", "p0", "p1", "escalat", "critical", "deadline", "overdue", "customer impact",
                 "compliance", "audit", "security"]
@@ -90,52 +96,12 @@ REQUEST = re.compile(r"\b(can you|could you|would you|please|need you|need your|
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS priority_state (
-    key            TEXT PRIMARY KEY,
-    override_score REAL,              -- set by reordering
-    band           TEXT,              -- set by hand: P1..P4
-    pinned         INTEGER NOT NULL DEFAULT 0,
-    snoozed_until  REAL,
-    done           INTEGER NOT NULL DEFAULT 0,
-    done_at        REAL,
-    note           TEXT NOT NULL DEFAULT '',
-    title          TEXT NOT NULL DEFAULT '',   -- kept for the history of done items
-    updated        REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS priority_ai (
-    hash    TEXT PRIMARY KEY,
-    result  TEXT NOT NULL,
-    created REAL NOT NULL
-);
--- when each Focus item first appeared (for "new" markers and notifications)
-CREATE TABLE IF NOT EXISTS priority_seen (
-    key        TEXT PRIMARY KEY,
-    first_seen REAL NOT NULL,
-    band       TEXT NOT NULL DEFAULT '',
-    notified   REAL
-);
--- what you did about an item: a dated log, kept after the item leaves Focus (with its title, for recall)
-CREATE TABLE IF NOT EXISTS priority_notes (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    key     TEXT NOT NULL,
-    title   TEXT NOT NULL DEFAULT '',
-    text    TEXT NOT NULL,
-    created REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS priority_notes_key ON priority_notes (key, created);
--- short summaries of chats and emails, made when you open one in Focus (keyed by a hash of its text)
-CREATE TABLE IF NOT EXISTS priority_summary (
-    hash    TEXT PRIMARY KEY,
-    result  TEXT NOT NULL,
-    created REAL NOT NULL
-);
-"""
 SUMMARY_SYSTEM = ("You help a busy engineering leader decide whether to open a message now. Say briefly what the other "
                   "people want from them, if anything, and any deadline. Be concrete and use names. Return JSON only.")
 CHAT_LINE = re.compile(r"^(\d\d:\d\d) ([^:]{1,80}): (.*)$")
 CONTEXT_LINES = 60
 AI_EVERY = 600
+SIGNAL_RULES = "1"  # bump when the request rules change: stored message facts are worked out again
 SMALL_CHAT = 3  # chats with more people than this count for Focus only when someone tags you ...
 # ... or when they report an outage (ranked high while it's fresh) ...
 OUTAGE_WORDS = re.compile(r"\b(outages?|incidents?|prod(uction)? (is )?down|sev ?1|p0|customer impact)\b", re.I)
@@ -144,6 +110,31 @@ OUTAGE_WORDS = re.compile(r"\b(outages?|incidents?|prod(uction)? (is )?down|sev 
 GROUP_ASK = re.compile(r"\b(can|could|would) (you|someone|somebody|anyone|y'?all|you all|we)\b|\bplease\b|"
                        r"\bneeds? (a |another |your )?(review|reviewer|reviews|approval|eyes|someone)\b|\bptal\b|"
                        r"\btake a look\b|\banyone\b[^?]*\?", re.I)
+# Teams channels the agent copies (setting teams_channels) are alert channels: a post counts only as an alert that
+# fired (an outage word, "Alert '<name>' was fired", "urgent action required", a failure), and one resolved later the
+# same day ("Alert '<name>' was resolved") drops out
+ALERT_WORDS = re.compile(r"\balert\b.{0,160}\b(fired|triggered|activated)\b|\burgent action required\b|"
+                         r"\b(failures?|failing|failed|unhealthy|degraded)\b", re.I)
+ALERT_NAME = re.compile(r"\balert\s+['\u2018\u2019\"]([^'\u2018\u2019\"\n]{1,160})['\u2018\u2019\"]\s+(?:was|has been|is)\s+"
+                        r"(fired|triggered|activated|resolved|deactivated)", re.I)
+
+
+def active_alerts(lines: list[str]) -> tuple[list[str], list[str]]:
+    """An alert channel's posts (oldest first, card lines indented under them): the lines that report an alert still
+    firing, and the names of those alerts."""
+    state: dict[str, tuple[str, str]] = {}  # alert name -> (fired | resolved, the line)
+    unnamed = []
+    for l in lines:
+        text = l.split(":", 2)[-1] if re.match(r"^\d\d:\d\d ", l) else l
+        m = ALERT_NAME.search(text)
+        if m:
+            state[m.group(1).strip()] = ("resolved" if m.group(2).lower() in ("resolved", "deactivated") else "fired", l)
+        elif re.match(r"^\d\d:\d\d ", l) and (ALERT_WORDS.search(text) or OUTAGE_WORDS.search(text)):
+            unnamed.append(l)
+    named = [(n, l) for n, (st, l) in state.items() if st == "fired"]
+    return [l for _, l in named] + unnamed, [n for n, _ in named]
+
+
 # ... or, as a low-priority FYI, when they mention a blocker
 BLOCKER_WORDS = re.compile(r"\b(blocker|blocking|blocked|critical|escalat\w*)\b", re.I)
 AI_SYSTEM = ("You triage a senior engineering leader's incoming work. For each item, rate urgency (how soon it must be "
@@ -209,29 +200,39 @@ def band(score: float) -> str:
 
 class Priorities:
     def __init__(self, db, settings_fn, search_url: str, search_token: str, enricher_url: str, admin_token: str,
-                 owner_names: list[str], reviews=None, today=None):
-        self.db, self.settings_fn, self.reviews = db, settings_fn, reviews
+                 owner_names: list[str], reviews=None, today=None, user: int = OWNER, models=None):
+        self.db, self.settings_fn, self.reviews, self.user = db, settings_fn, reviews, user
         self.search_url, self.search_token = search_url.rstrip("/"), search_token
         self.enricher_url, self.admin_token = enricher_url.rstrip("/"), admin_token
+        self.models = models or EnricherModels(enricher_url, admin_token, user, settings_fn)
         self.owners = {o.strip().lower() for o in owner_names if o.strip()}
         self.today = today or (lambda: date.today())
         self._ai_running = threading.Lock()
         self._ai_last = 0.0  # at most one assessment call every AI_EVERY seconds, so page loads don't add cost
         self.reports = None  # automated reports in chats (reports.Reports), set by the app
-        with db.lock:
-            db.conn.executescript(SCHEMA)
-            db.conn.commit()
+        self.focus, self.items, self.review_data = db.repo("focus"), db.repo("items"), db.repo("reviews")
+        self._signals_lock = threading.Lock()  # one refresh of the stored message facts at a time
+
+    def _search_headers(self) -> dict:
+        return users.headers(self.user, self.search_token) if self.search_token else {}
 
     # ------------------------------------------------------------ next steps from meetings
 
     def my_names(self) -> list[str]:
-        names = [n.strip().lower() for n in self.settings_fn().get("my_names") or [] if n.strip()]
-        return names or sorted(self.owners)
+        """Read from settings again only after they change (this runs for every next step)."""
+        version = getattr(self.db, "settings_version", None)
+        memo = getattr(self, "_my_names_memo", None)
+        if version is None or memo is None or memo[0] != version:
+            memo = self._my_names_memo = (version, [n.strip().lower() for n in self.settings_fn().get("my_names") or []
+                                                    if n.strip()])
+        return memo[1] or sorted(self.owners)
 
     def is_mine(self, owner: str | None) -> bool:
         if not owner:
             return False
         o = " ".join(owner.lower().replace(".", " ").split())
+        if o in ("me", "i", "myself"):
+            return True  # commitments in the user's own notes
         for n in self.my_names():
             if o == n or o.split()[0] == n or (" " in n and (o in n or n in o)):
                 return True
@@ -243,7 +244,7 @@ class Priorities:
 
     def next_steps(self, days: int | None = 30, mine_only: bool = False) -> dict:
         try:
-            headers = {"Authorization": f"Bearer {self.search_token}"} if self.search_token else {}
+            headers = self._search_headers()
             r = httpx.get(f"{self.search_url}/api/v1/action-items", params={"days": days or "all"}, headers=headers,
                           timeout=30, trust_env=False)
             r.raise_for_status()
@@ -265,8 +266,16 @@ class Priorities:
 
     def _steps(self) -> list[dict]:
         days = int(self.settings_fn().get("priority_days", 30))
-        out = []
         steps = sorted(self.next_steps(days, mine_only=True)["items"], key=lambda i: (i["date"] or "", i["key"]))
+        # merging repeats compares every step with every other: done again only when the steps change (a new search
+        # snapshot, or your names)
+        memo_key = hashlib.sha1(json.dumps([[i["key"], i["text"], i["date"], i.get("due"), i["meeting"],
+                                             i["note_id"], i.get("section_id"), i.get("url"), i.get("quote")]
+                                            for i in steps]).encode()).hexdigest()
+        memo = getattr(self, "_steps_memo", None)
+        if memo and memo[0] == memo_key:
+            return copy.deepcopy(memo[1])
+        out = []
         for i in steps:
             dup = next((o for o in out if same_step(o["title"], i["text"])), None)
             if dup:  # said again (in the same or a later meeting): one item, which remembers the others
@@ -280,14 +289,15 @@ class Priorities:
                         "detail": f"from {i['meeting']}", "date": i["date"], "due": i.get("due"), "people": [],
                         "note_id": i["note_id"], "section_id": i.get("section_id") or "", "url": i.get("url") or "",
                         "waiting": False, "text": i.get("quote", ""), "extra": {"meeting": i["meeting"]}})
+        self._steps_memo = (memo_key, copy.deepcopy(out))
         return out
 
     # ------------------------------------------------------------ candidates
 
-    def _todos(self) -> list[dict]:
-        days = int(self.settings_fn().get("priority_days", 30))
+    def _todos(self, days: int | None = None) -> list[dict]:
+        days = days or int(self.settings_fn().get("priority_days", 30))
         try:
-            headers = {"Authorization": f"Bearer {self.search_token}"} if self.search_token else {}
+            headers = self._search_headers()
             r = httpx.get(f"{self.search_url}/api/v1/todos", params={"days": days, "limit": 200}, headers=headers,
                           timeout=30, trust_env=False)
             r.raise_for_status()
@@ -308,20 +318,50 @@ class Priorities:
                         "url": "", "waiting": False, "extra": {}})
         return out
 
+    # ------------------------------------------------------------ carrying Focus over when to-dos move
+
+    def carry_record(self) -> list[dict]:
+        """The open to-dos in notes that Focus has done something with (state, seen, notes), by key with their note
+        and text: taken before the notes move (e.g. from Note Station to the Notes tab), for carry_apply after."""
+        known = set(self.focus.states(self.user)) | set(self.focus.seen(self.user)) | set(self.focus.note_counts(self.user))
+        return [{"key": t["key"], "note_id": t["note_id"], "text": t["title"]}
+                for t in self._todos(days=CARRY_DAYS) if t["kind"] == "todo" and t["key"] in known]
+
+    def carry_apply(self, entries: list[dict], note_map: dict[str, str], dry_run: bool = False) -> dict:
+        """Move what Focus knows about each recorded to-do to the same to-do in its new note. note_map: old note id
+        -> new note id (as search knows them). Matched by note and text; failing that, by text alone when only one
+        open to-do has it."""
+        now = self._todos(days=CARRY_DAYS)
+        by_note, by_text = {}, {}
+        for t in now:
+            if t["kind"] == "todo":
+                by_note.setdefault((t["note_id"], t["title"]), []).append(t["key"])
+                by_text.setdefault(t["title"], []).append(t["key"])
+        moves, unmatched, used = {}, [], set()
+        for e in entries:
+            key, text = str(e.get("key") or ""), str(e.get("text") or "")
+            if not key.startswith("todo:"):
+                raise ValueError("each entry needs the key of a to-do (todo:...)")
+            new_note = note_map.get(str(e.get("note_id") or ""))
+            keys = [k for k in by_note.get((new_note, text), []) if k not in used] if new_note else []
+            if not keys and len(by_text.get(text, [])) == 1 and by_text[text][0] not in used:
+                keys = by_text[text]
+            if not keys or keys[0] == key:
+                if not keys:
+                    unmatched.append({"key": key, "text": text[:120]})
+                continue
+            moves[key] = keys[0]
+            used.add(keys[0])
+        moved = {"state": 0, "seen": 0, "notes": 0} if dry_run else self.focus.move_keys(self.user, moves)
+        return {"recorded": len(entries), "matched": len(moves), "moved": moved, "unmatched": unmatched,
+                "dry_run": dry_run}
+
     def _review_activity(self) -> list[dict]:
         """PR review threads that need you (a reply, or checking a change), and other new comments on watched PRs."""
         if not self.reviews:
             return []
-        with self.db.lock:
-            threads = self.db.conn.execute(
-                "SELECT t.review_id, t.thread, t.path, t.line, t.comments, t.verdict, t.reason, t.last_activity, "
-                "r.title, r.pr_url FROM review_threads t JOIN reviews r ON r.id = t.review_id "
-                "WHERE r.watch = 1").fetchall()
-            rows = self.db.conn.execute(
-                "SELECT e.review_id, e.event_id, e.kind, e.author, e.body, e.url, e.created, e.data, r.title, r.pr_url "
-                "FROM review_events e JOIN reviews r ON r.id = e.review_id WHERE e.kind IN ('reply', 'comment') AND NOT "
-                "EXISTS (SELECT 1 FROM review_events m WHERE m.review_id = e.review_id AND m.kind = 'my_reply' AND "
-                "m.data LIKE '%' || e.event_id || '%')").fetchall()
+        threads = self.review_data.watched_threads(self.user)
+        rows = self.review_data.unanswered_comments(self.user)
         out, tracked = [], set()
         for t in threads:
             tracked.add((t["review_id"], t["thread"]))
@@ -354,14 +394,36 @@ class Priorities:
                         "extra": {"review_id": r["review_id"], "event_id": r["event_id"]}})
         return out
 
+    # ------------------------------------------------------------ your own pull requests that need you
+
+    def _my_prs(self) -> list[dict]:
+        if not self.reviews:
+            return []
+        try:
+            data = self.reviews.my_prs(max_age=600)  # Focus can show a PR a few minutes late; the My PRs page is live
+        except Exception:
+            log.exception("your pull requests are unavailable")
+            return []
+        out = []
+        for pr in data["prs"]:
+            if not pr["needs"]:
+                continue
+            when = (pr["activity"] or pr["created"] or "")[:10] or None
+            out.append({"key": "mypr:" + hashlib.sha1(f"{pr['url']}|{pr['marker']}".encode()).hexdigest()[:16],
+                        "kind": "my_pr", "title": pr["title"], "detail": f"your PR · {pr['repo']} #{pr['number']}",
+                        "date": when, "due": None, "people": [n["who"] for n in pr["new"]], "note_id": "",
+                        "section_id": "", "url": pr["url"],
+                        "waiting": any(n["weight"] >= 15 for n in pr["needs"]),
+                        "text": "\n".join(f"{n['who']}: {n['body']}" for n in pr["new"])[:1500],
+                        "extra": {"needs": pr["needs"], "host": pr["host"], "number": pr["number"]}})
+        return out
+
     # ------------------------------------------------------------ Azure DevOps tickets assigned to you
 
     CLOSED = {"closed", "done", "removed", "resolved", "completed", "cut", "won't fix", "wontfix", "rejected"}
 
     def _tickets(self) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT item_id, title, body, url, container, occurred, metadata FROM items "
-                                        "WHERE kind = 'work_item'").fetchall()
+        rows = self.items.of_kind(self.user, "work_item")
         out = []
         for r in rows:
             meta = json.loads(r["metadata"] or "{}")
@@ -381,79 +443,151 @@ class Priorities:
     def tz_or_none(self):
         return getattr(self, "tz", None)
 
-    def _requests(self) -> list[dict]:
+    def _signals_fp(self) -> str:
+        """What a message's facts depend on besides the message: your names, the watched reports, the rules."""
+        watched = self.reports.watched() if self.reports else []
+        return hashlib.sha1(json.dumps([SIGNAL_RULES, sorted(self.owners), sorted(self._names()), watched]).encode()
+                            ).hexdigest()[:16]
+
+    def _request_facts(self, r: dict) -> dict:
+        """What one email or chat day says for Focus, from that item alone (stored, so it's worked out once):
+        chat and day (a chat day's title is "<chat> (YYYY-MM-DD)"), mine (you wrote in it that day), group (a chat
+        that gives Focus one item, its latest day: an alert channel, or a group chat's blockers), group_any (its latest
+        day counts even when it holds nothing), item (the Focus candidate, or None)."""
+        title = r["title"] or ""
+        facts = {"chat": re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", title),
+                 "day": (re.search(r"\((\d{4}-\d\d-\d\d)\)$", title) or [None, ""])[1],
+                 "mine": False, "group": "", "group_any": False, "item": None}
+        body = r["body"]
+        if r["kind"] == "chat":
+            facts["mine"] = any(re.search(rf"^\d\d:\d\d {re.escape(o)}:", body, re.M | re.I) for o in self.owners)
+            if self.reports:
+                body = self.reports.strip(body)  # automated reports are scored on their own (reports.py)
+        day = datetime.fromtimestamp(r["occurred"]).date().isoformat()
+        people = json.loads(r["people"] or "[]")
+        if r["kind"] == "chat" and r["container"] == "Teams channel":
+            # an alert channel: only alerts still firing, one item per channel (its latest day)
+            name = facts["chat"]
+            facts["group"], facts["group_any"] = name, True
+            lines = body.splitlines()
+            last_mine = max((i for i, l in enumerate(lines) if any(f" {o}:" in l.lower() for o in self.owners)),
+                            default=-1)
+            firing, names = active_alerts(lines[last_mine + 1:])
+            if not firing:
+                return facts
+            who = (re.match(r"^\d\d:\d\d ([^:]+):", firing[-1]) or [None, ""])[1]
+            title = ("Alert: " + "; ".join(names[:3]) + (f" (+{len(names) - 3} more)" if len(names) > 3 else "")
+                     if names else r["title"])
+            facts["item"] = {"key": f"item:{r['item_id']}", "kind": "chat",
+                             "title": f"{title} · {name}" if names else title,
+                             "detail": f"{name} · from {who}" if who else name, "text": chr(10).join(firing)[:3000],
+                             "date": day, "due": None, "people": people, "note_id": "", "section_id": "",
+                             "url": r["url"], "waiting": False,
+                             "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "", "alert": "outage",
+                                       "channel": name, "alerts": names}}
+            return facts
+        if r["kind"] == "email":
+            sender = (re.search(r"^From:\s*(.+)$", body, re.M) or [None, ""])[1].strip()
+            if sender.lower() in self.owners:
+                return facts  # sent by you
+            text = body.split("\n\n", 1)[-1]
+            tagger = ""
+        else:
+            # Teams chat day: only what others wrote, after your last message
+            lines = body.splitlines()
+            last_mine = max((i for i, l in enumerate(lines)
+                             if any(f" {o}:" in l.lower() for o in self.owners)), default=-1)
+            others = [l for l in lines[last_mine + 1:] if not any(f" {o}:" in l.lower() for o in self.owners)]
+            if not others:
+                return facts
+            text = "\n".join(others)
+            sender = (re.match(r"^\d\d:\d\d ([^:]+):", others[-1]) or [None, ""])[1]
+            named = self._named()
+            tag_lines = [l for l in others if named and named.search(l.split(":", 2)[-1])]
+            tagger = (re.match(r"^\d\d:\d\d ([^:]+):", tag_lines[-1]) or [None, ""])[1] if tag_lines else ""
+            if len(people) > SMALL_CHAT:
+                # a group chat: only messages that call you out are for you
+                if not tag_lines:
+                    outage = [l for l in others if OUTAGE_WORDS.search(l.split(":", 2)[-1])]
+                    blockers = outage or [l for l in others if BLOCKER_WORDS.search(l.split(":", 2)[-1])]
+                    asks = [] if blockers else [l for l in others if GROUP_ASK.search(l.split(":", 2)[-1])]
+                    blockers = blockers or asks
+                    if not blockers:
+                        return facts
+                    facts["group"] = facts["chat"]
+                    who = (re.match(r"^\d\d:\d\d ([^:]+):", blockers[-1]) or [None, ""])[1]
+                    facts["item"] = {"key": f"item:{r['item_id']}", "kind": "chat", "title": r["title"],
+                                     "detail": f"From {who}" if who else r["container"],
+                                     "text": chr(10).join(blockers)[:3000], "date": day, "due": None,
+                                     "people": people, "note_id": "", "section_id": "", "url": r["url"],
+                                     "waiting": False,
+                                     "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "",
+                                               "alert": "outage" if outage else "request" if asks else "blocker"}}
+                    return facts
+                text, sender = chr(10).join(tag_lines), tagger
+            elif len(people) > 2 and last_mine < 0 and not tag_lines:
+                return facts  # a small group chat you haven't joined in that day and nobody named you in
+        tagged_by = tagger if r["kind"] == "chat" else ""
+        if not REQUEST.search(text[:4000]) and not tagged_by:
+            return facts  # neither a request nor a tag
+        facts["item"] = {"key": f"item:{r['item_id']}", "kind": r["kind"], "title": r["title"],
+                         "detail": f"{'From ' + sender if sender else r['container']}", "text": text[:3000],
+                         "date": day, "due": None, "people": people, "note_id": "", "section_id": "", "url": r["url"],
+                         "waiting": True, "extra": {"sender": sender, "item_id": r["item_id"], "tagged_by": tagged_by}}
+        return facts
+
+    def refresh_signals(self) -> list[tuple[dict, dict]]:
+        """The recent emails and chat days, newest first, each with its facts: stored ones where the item and what it
+        was read with are unchanged, worked out (and stored) for the rest. Run when items arrive, so the list doesn't
+        have to."""
         days = int(self.settings_fn().get("priority_request_days", 7))
         since = time.time() - days * 86400
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT item_id, kind, title, body, url, people, occurred, container FROM items WHERE kind IN "
-                "('email', 'chat') AND occurred >= ? ORDER BY occurred DESC LIMIT 400", (since,)).fetchall()
-        out = []
-        chat_name = lambda title: re.sub(r"\s*\(\d{4}-\d\d-\d\d\)$", "", title or "")
-        chat_day = lambda title: (re.search(r"\((\d{4}-\d\d-\d\d)\)$", title or "") or [None, ""])[1]
-        # the days you wrote in each chat: a chat day is answered once you've written there on a later day
-        mine_on = {}
-        for r in rows:
-            if r["kind"] == "chat" and any(re.search(rf"^\d\d:\d\d {re.escape(o)}:", r["body"], re.M | re.I)
-                                           for o in self.owners):
-                mine_on.setdefault(chat_name(r["title"]), set()).add(chat_day(r["title"]))
-        group_seen = set()  # group requests and blockers: one item per chat, the latest day (rows are newest first)
-        for r in rows:
-            body = r["body"]
-            if r["kind"] == "chat" and any(d > chat_day(r["title"]) for d in mine_on.get(chat_name(r["title"]), ())):
+        heads = self.items.message_heads(self.user, ("email", "chat"), since, 400)
+        fp = self._signals_fp()
+        with self._signals_lock:
+            stored = self.focus.signals(self.user, [h["item_id"] for h in heads])
+            stale = [h["item_id"] for h in heads
+                     if (s := stored.get(h["item_id"])) is None or s["hash"] != h["hash"] or s["fp"] != fp]
+            if stale:
+                fresh = []
+                for r in self.items.messages(self.user, stale):
+                    facts = self._request_facts(r)
+                    stored[r["item_id"]] = {"hash": r["hash"], "fp": fp, "facts": facts}
+                    fresh.append({"item_id": r["item_id"], "hash": r["hash"], "fp": fp, "occurred": r["occurred"],
+                                  "facts": facts})
+                self.focus.save_signals(self.user, fresh)
+                self.focus.prune_signals(self.user, since - 30 * 86400)
+        return [(h, stored[h["item_id"]]["facts"]) for h in heads if h["item_id"] in stored]
+
+    def warm(self) -> None:
+        """Work out what newly arrived messages say (requests, automated reports), so the list doesn't have to."""
+        try:
+            self.refresh_signals()
+            if self.reports:
+                self.reports.scan()
+        except Exception:
+            log.exception("working out Focus facts for new messages failed (the list will do it)")
+
+    def _requests(self) -> list[dict]:
+        """Requests waiting on you in recent emails and chats. Each message's facts are stored (refresh_signals);
+        what depends on other messages is applied here: a chat day is answered once you've written there on a later
+        day, and an alert channel or a group chat's blockers give one item, from their latest day."""
+        rows = self.refresh_signals()
+        mine_on: dict[str, set[str]] = {}
+        for h, f in rows:
+            if h["kind"] == "chat" and f["mine"]:
+                mine_on.setdefault(f["chat"], set()).add(f["day"])
+        group_seen, out = set(), []
+        for h, f in rows:  # newest first
+            if h["kind"] == "chat" and any(d > f["day"] for d in mine_on.get(f["chat"], ())):
                 continue  # you've written in this chat since
-            if r["kind"] == "chat" and self.reports:
-                body = self.reports.strip(body)  # automated reports are scored on their own (reports.py)
-            if r["kind"] == "email":
-                sender = (re.search(r"^From:\s*(.+)$", body, re.M) or [None, ""])[1].strip()
-                if sender.lower() in self.owners:
-                    continue  # sent by you
-                text = body.split("\n\n", 1)[-1]
-                tagger = ""
-            else:
-                # Teams chat day: only what others wrote, after your last message
-                lines = body.splitlines()
-                last_mine = max((i for i, l in enumerate(lines)
-                                 if any(f" {o}:" in l.lower() for o in self.owners)), default=-1)
-                others = [l for l in lines[last_mine + 1:] if not any(f" {o}:" in l.lower() for o in self.owners)]
-                if not others:
+            if f["group"]:
+                if f["group"] in group_seen:
                     continue
-                text = "\n".join(others)
-                sender = (re.match(r"^\d\d:\d\d ([^:]+):", others[-1]) or [None, ""])[1]
-                named = self._named()
-                tag_lines = [l for l in others if named and named.search(l.split(":", 2)[-1])]
-                tagger = (re.match(r"^\d\d:\d\d ([^:]+):", tag_lines[-1]) or [None, ""])[1] if tag_lines else ""
-                if len(json.loads(r["people"] or "[]")) > SMALL_CHAT:
-                    # a group chat: only messages that call you out are for you
-                    if not tag_lines:
-                        outage = [l for l in others if OUTAGE_WORDS.search(l.split(":", 2)[-1])]
-                        blockers = outage or [l for l in others if BLOCKER_WORDS.search(l.split(":", 2)[-1])]
-                        asks = [] if blockers else [l for l in others if GROUP_ASK.search(l.split(":", 2)[-1])]
-                        blockers = blockers or asks
-                        if not blockers or chat_name(r["title"]) in group_seen:
-                            continue
-                        group_seen.add(chat_name(r["title"]))
-                        who = (re.match(r"^\d\d:\d\d ([^:]+):", blockers[-1]) or [None, ""])[1]
-                        out.append({"key": f"item:{r['item_id']}", "kind": "chat", "title": r["title"],
-                                    "detail": f"From {who}" if who else r["container"], "text": chr(10).join(blockers)[:3000],
-                                    "date": datetime.fromtimestamp(r["occurred"]).date().isoformat(), "due": None,
-                                    "people": json.loads(r["people"] or "[]"), "note_id": "", "section_id": "",
-                                    "url": r["url"], "waiting": False,
-                                    "extra": {"sender": who, "item_id": r["item_id"], "tagged_by": "",
-                                              "alert": "outage" if outage else "request" if asks else "blocker"}})
-                        continue
-                    text, sender = chr(10).join(tag_lines), tagger
-                elif len(json.loads(r["people"] or "[]")) > 2 and last_mine < 0 and not tag_lines:
-                    continue  # a small group chat you haven't joined in that day and nobody named you in
-            tagged_by = tagger if r["kind"] == "chat" else ""
-            if not REQUEST.search(text[:4000]) and not tagged_by:
-                continue  # neither a request nor a tag
-            out.append({"key": f"item:{r['item_id']}", "kind": r["kind"], "title": r["title"],
-                        "detail": f"{'From ' + sender if sender else r['container']}", "text": text[:3000],
-                        "date": datetime.fromtimestamp(r["occurred"]).date().isoformat(), "due": None,
-                        "people": json.loads(r["people"] or "[]"), "note_id": "", "section_id": "", "url": r["url"],
-                        "waiting": True, "extra": {"sender": sender, "item_id": r["item_id"],
-                                                   "tagged_by": tagged_by}})
+                if f["group_any"] or f["item"]:
+                    group_seen.add(f["group"])
+            if f["item"]:
+                out.append(f["item"])
         return out
 
     # ------------------------------------------------------------ scoring
@@ -466,6 +600,12 @@ class Priorities:
             # an outage reported in a group chat: needs your attention while it's fresh, even if nobody asked you
             age = (self.today() - date.fromisoformat(c["date"])).days if c.get("date") else 0
             who = c["extra"].get("sender") or "someone"
+            if c["extra"].get("channel"):
+                n = len(c["extra"].get("alerts") or []) or 1
+                what = f"{n} alert{'s' if n > 1 else ''} firing" if c["extra"].get("alerts") else "alert"
+                if age <= 1:
+                    return 75.0, [f"{what} in the {c['extra']['channel']} channel"], None
+                return 15.0, [f"{what} in the {c['extra']['channel']} channel, {age} days ago"], None
             if age <= 1:
                 return 75.0, [f"outage reported by {who} in a group chat"], None
             return 15.0, [f"outage mentioned by {who} in a group chat, {age} days ago"], None
@@ -534,6 +674,10 @@ class Priorities:
         elif c["extra"].get("verdict") == "check":
             reasons.append(c["extra"].get("reason") or "check their change")
         age = (today - written).days
+        if c["kind"] == "my_pr":
+            for n in c["extra"].get("needs", []):
+                score += n["weight"] / 2
+                reasons.append(n["text"])
         if c["kind"] == "ticket":
             score += 8
             reasons.append("assigned to you in Azure DevOps")
@@ -574,10 +718,7 @@ class Priorities:
     def _ai_cache(self, hashes: list[str]) -> dict[str, dict]:
         if not hashes:
             return {}
-        with self.db.lock:
-            rows = self.db.conn.execute(f"SELECT hash, result FROM priority_ai WHERE hash IN "
-                                        f"({','.join('?' * len(hashes))})", hashes).fetchall()
-        return {r[0]: json.loads(r[1]) for r in rows}
+        return self.focus.ratings(self.user, hashes)
 
     @staticmethod
     def _hash(c: dict) -> str:
@@ -597,34 +738,31 @@ class Priorities:
                       f"<item number>, \"urgency\": 1-5, \"importance\": 1-5, \"due\": \"YYYY-MM-DD or null\", "
                       f"\"reason\": \"why these ratings: the evidence (deadline, who is waiting, impact), not the task "
                       f"restated\"}}]}}")
-            r = httpx.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
-                           json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("planner_model", ""),
-                                 "prompt": prompt, "system": AI_SYSTEM, "max_tokens": 3000, "purpose": "priority",
-                                 "json": True}, timeout=180, trust_env=False)
-            if r.status_code >= 400:
-                log.warning("priority assessment unavailable: %s", r.text[:200])
+            try:
+                text = self.models.generate(prompt, model=s.get("planner_model", ""), system=AI_SYSTEM,
+                                            max_tokens=3000, purpose="priority", json=True, timeout=180)
+            except ModelError as e:
+                log.warning("priority assessment unavailable: %s", str(e)[:200])
                 return
             items = []
-            for obj in _objects(r.json()["text"]):  # one {"items": [...]}, or one object per item, or both
+            for obj in _objects(text):  # one {"items": [...]}, or one object per item, or both
                 if isinstance(obj.get("items"), list):
                     items += [x for x in obj["items"] if isinstance(x, dict)]
                 elif "n" in obj:
                     items.append(obj)
             if not items:
                 log.warning("priority assessment: no ratings in the reply")
-            now = time.time()
-            with self.db.lock:
-                for it in items:
-                    n = it.get("n")
-                    if not isinstance(n, int) or not 1 <= n <= len(batch):
-                        continue
-                    res = {"urgency": min(5, max(1, int(it.get("urgency") or 3))),
-                           "importance": min(5, max(1, int(it.get("importance") or 3))),
-                           "due": it.get("due") if isinstance(it.get("due"), str) and re.match(r"\d{4}-\d\d-\d\d", it.get("due") or "") else None,
-                           "reason": str(it.get("reason") or "")[:160]}
-                    self.db.conn.execute("INSERT OR REPLACE INTO priority_ai VALUES (?, ?, ?)",
-                                         (self._hash(batch[n - 1]), json.dumps(res), now))
-                self.db.conn.commit()
+            now, rated = time.time(), {}
+            for it in items:
+                n = it.get("n")
+                if not isinstance(n, int) or not 1 <= n <= len(batch):
+                    continue
+                rated[self._hash(batch[n - 1])] = {
+                    "urgency": min(5, max(1, int(it.get("urgency") or 3))),
+                    "importance": min(5, max(1, int(it.get("importance") or 3))),
+                    "due": it.get("due") if isinstance(it.get("due"), str) and re.match(r"\d{4}-\d\d-\d\d", it.get("due") or "") else None,
+                    "reason": str(it.get("reason") or "")[:160]}
+            self.focus.save_ratings(self.user, rated, now)
         except Exception:
             log.exception("priority assessment failed")
         finally:
@@ -643,9 +781,8 @@ class Priorities:
     def _message(self, key: str):
         if not key.startswith("item:"):
             raise KeyError(key)
-        with self.db.lock:  # item:<id>, or item:<id>#HH:MM for one message of a chat day (an automated report)
-            r = self.db.conn.execute("SELECT item_id, kind, title, body, format, url, people, occurred, container "
-                                     "FROM items WHERE item_id = ?", (key[5:].split("#")[0],)).fetchone()
+        # item:<id>, or item:<id>#HH:MM for one message of a chat day (an automated report)
+        r = self.items.get(self.user, key[5:].split("#")[0])
         if not r or r["kind"] not in ("chat", "email"):
             raise KeyError(key)
         body = r["body"]
@@ -693,9 +830,7 @@ class Priorities:
 
     def _summary_cache(self, body: str) -> dict | None:
         h = hashlib.sha1(body.encode()).hexdigest()[:20]
-        with self.db.lock:
-            row = self.db.conn.execute("SELECT result FROM priority_summary WHERE hash = ?", (h,)).fetchone()
-        return json.loads(row[0]) if row else None
+        return self.focus.summary(self.user, h)
 
     def summarize(self, key: str) -> dict:
         """What the chat or email asks of you, in a sentence or two (cached; uses the planner model, metered)."""
@@ -719,17 +854,11 @@ class Priorities:
                   f"want from me\", \"ask\": \"the specific thing I'm asked to do, or null\", \"due\": "
                   f"\"YYYY-MM-DD or null\"}}")
         s = self.settings_fn()
-        resp = httpx.post(f"{self.enricher_url}/llm/generate", headers={"Authorization": f"Bearer {self.admin_token}"},
-                          json={"endpoint": s.get("review_endpoint", "cloud"), "model": s.get("planner_model", ""),
-                                "prompt": prompt, "system": SUMMARY_SYSTEM, "max_tokens": 400,
-                                "purpose": "priority", "json": True}, timeout=120, trust_env=False)
-        if resp.status_code >= 400:
-            try:
-                reason = resp.json().get("error") or resp.text
-            except ValueError:
-                reason = resp.text
-            raise RuntimeError(f"summary unavailable: {reason[:200]}")
-        raw = resp.json()["text"]
+        try:
+            raw = self.models.generate(prompt, model=s.get("planner_model", ""), system=SUMMARY_SYSTEM,
+                                       max_tokens=400, purpose="priority", json=True, timeout=120)
+        except ModelError as e:
+            raise RuntimeError(f"summary unavailable: {str(e)[:200]}") from e
         m = re.search(r"\{.*\}", raw, re.S)
         try:
             got = json.loads(m.group(0) if m else raw)
@@ -738,24 +867,21 @@ class Priorities:
         res = {"summary": str(got.get("summary") or "")[:600],
                "ask": str(got["ask"])[:300] if got.get("ask") not in (None, "", "null") else None,
                "due": got.get("due") if isinstance(got.get("due"), str) and re.match(r"\d{4}-\d\d-\d\d", got.get("due") or "") else None}
-        with self.db.lock:
-            self.db.conn.execute("INSERT OR REPLACE INTO priority_summary VALUES (?, ?, ?)",
-                                 (hashlib.sha1(body.encode()).hexdigest()[:20], json.dumps(res), time.time()))
-            self.db.conn.commit()
+        self.focus.save_summary(self.user, hashlib.sha1(body.encode()).hexdigest()[:20], res, time.time())
         return res
 
     # ------------------------------------------------------------ the list
 
     def _states(self) -> dict[str, dict]:
-        with self.db.lock:
-            return {r["key"]: dict(r) for r in self.db.conn.execute("SELECT * FROM priority_state")}
+        return self.focus.states(self.user)
 
     def list(self, show: str = "open", bands: set[str] | None = None, days: int | None = None,
              kinds: set[str] | None = None, limit: int | None = None) -> dict:
         """The ranked list. Filters (open items only): bands (P1..P4), days (written in the last N days), kinds (todo,
         next_step, message, review), limit. Pinned items and items due within a week are always kept."""
         s = self.settings_fn()
-        candidates = self._todos() + self._steps() + self._review_activity() + self._requests() + self._tickets()
+        candidates = (self._todos() + self._steps() + self._review_activity() + self._requests() + self._tickets()
+                      + self._my_prs())
         if self.reports:
             try:
                 candidates += self.reports.candidates(int(s.get("priority_request_days", 7)))
@@ -773,7 +899,8 @@ class Priorities:
             score, reasons, due = self._score(c, s, cache.get(self._hash(c)))
             st = states.get(c["key"], {})
             if not st.get("done"):  # a duplicate next step you marked done counts for the merged item
-                st = next((states[k] for k in c["extra"].get("same_as", []) if states.get(k, {}).get("done")), st)
+                st = next((states[k] for k in c["extra"].get("same_as", []) if states.get(k, {}).get("done")
+                           and states[k].get("closed_as") != "duplicate"), st)
             effective = st.get("override_score")
             if effective is None and st.get("band"):
                 effective = BAND_SCORE[st["band"]]
@@ -788,6 +915,7 @@ class Priorities:
             item.update(score=round(score, 1), effective=round(effective, 1), band=st.get("band") or band(effective),
                         reasons=reasons, due=due, pinned=bool(st.get("pinned")), status=status,
                         snoozed_until=st.get("snoozed_until"), note=st.get("note", ""),
+                        closed_as=st.get("closed_as") or "" if status == "done" else "",
                         manual=st.get("override_score") is not None or bool(st.get("band")))
             out.append(item)
         counts = self._note_counts()
@@ -802,7 +930,7 @@ class Priorities:
             cutoff = (self.today() - timedelta(days=days)).isoformat() if days else ""
             soon = (self.today() + timedelta(days=7)).isoformat()
             group = {"todo": "todo", "ns_todo": "todo", "next_step": "next_step", "email": "message", "chat": "message", "report": "message",
-                     "review_reply": "review", "ticket": "ticket"}
+                     "review_reply": "review", "my_pr": "review", "ticket": "ticket"}
 
             def keep(i):
                 if i["pinned"] or (i.get("due") and i["due"] <= soon):
@@ -815,6 +943,7 @@ class Priorities:
             out = out[:limit]
         if show == "done":
             out += [{"key": k, "kind": "done", "title": st["title"], "status": "done", "done_at": st["done_at"],
+                     "closed_as": st.get("closed_as") or "",
                      "notes": ({"count": counts[k][0], "last": counts[k][1], "last_at": counts[k][2]} if k in counts else None)}
                     for k, st in states.items() if st.get("done") and k not in {i["key"] for i in out}][:50]
         return {"items": out, "ai": use_ai, "generated": now, "total": total, "matching": matching}
@@ -822,51 +951,46 @@ class Priorities:
     # ------------------------------------------------------------ new items: first seen, and announced
 
     def _seen(self) -> dict[str, float]:
-        with self.db.lock:
-            return dict(self.db.conn.execute("SELECT key, first_seen FROM priority_seen").fetchall())
+        return self.focus.seen(self.user)
 
     def check_new(self, notify=None) -> list[dict]:
         """Record items that appeared since the last check; announce the new ones in the chosen bands (notify(items)).
         The first check only records what's there, so a fresh start doesn't announce everything."""
         items = [i for i in self.list("open")["items"] if i["status"] == "open"]
         now = time.time()
-        with self.db.lock:
-            known = dict(self.db.conn.execute("SELECT key, first_seen FROM priority_seen").fetchall())
-            first_run = not known and not self.db.conn.execute("SELECT 1 FROM priority_seen LIMIT 1").fetchone()
-            fresh = [i for i in items if i["key"] not in known]
-            for i in fresh:
-                self.db.conn.execute("INSERT OR IGNORE INTO priority_seen (key, first_seen, band, notified) VALUES (?, ?, ?, ?)",
-                                     (i["key"], now, i["band"], now if first_run else None))
-            self.db.conn.commit()
+        known = self.focus.seen(self.user)
+        first_run = not known
+        fresh = [i for i in items if i["key"] not in known]
+        self.focus.add_seen(self.user, [(i["key"], i["band"]) for i in fresh], now, now if first_run else None)
         if first_run:
             return []
+        if fresh:
+            self.on_change("focus")
         bands = set(self.settings_fn().get("focus_notify") or [])
         news = [i for i in fresh if i["band"] in bands]
-        if news and notify:
+        still = {i["key"] for i in items}  # an alert that couldn't be sent goes with the next check, while it matters
+        due = [i for i in getattr(self, "_unsent", []) if i["key"] in still] + news
+        if due and notify:
             try:
-                notify(news)
-                with self.db.lock:
-                    self.db.conn.executemany("UPDATE priority_seen SET notified = ? WHERE key = ?", [(now, i["key"]) for i in news])
-                    self.db.conn.commit()
-            except Exception:
-                log.exception("Focus notification failed")
+                notify(due)
+                self.focus.mark_notified(self.user, [i["key"] for i in due], now)
+                self._unsent = []
+            except Exception as e:
+                self._unsent = due[-50:]
+                log.warning("a Focus alert could not be sent (%s); trying again at the next check", type(e).__name__)
         return news
 
+    def on_change(self, topic: str) -> None:
+        """Told when new items appear in this person's Focus (the hub sends it to their open pages)."""
+
     def new_since(self, since: float) -> list[dict]:
-        with self.db.lock:
-            rows = self.db.conn.execute("SELECT key, first_seen, band FROM priority_seen WHERE first_seen > ? ORDER BY first_seen DESC LIMIT 100",
-                                        (since,)).fetchall()
-        return [dict(r) for r in rows]
+        return self.focus.seen_since(self.user, since, 100)
 
     # ------------------------------------------------------------ action notes
 
     def _note_counts(self) -> dict[str, tuple[int, str, float]]:
         """key -> (number of notes, the latest note's text, when)."""
-        with self.db.lock:
-            rows = self.db.conn.execute(
-                "SELECT key, count(*), (SELECT text FROM priority_notes p2 WHERE p2.key = p.key ORDER BY created DESC, id DESC "
-                "LIMIT 1), max(created) FROM priority_notes p GROUP BY key").fetchall()
-        return {r[0]: (r[1], r[2], r[3]) for r in rows}
+        return self.focus.note_counts(self.user)
 
     def add_note(self, key: str, text: str, title: str = "") -> dict:
         text = (text or "").strip()
@@ -877,37 +1001,22 @@ class Priorities:
         if len(text) > 4000:
             raise ValueError("a note can be at most 4,000 characters")
         now = time.time()
-        with self.db.lock:
-            cur = self.db.conn.execute("INSERT INTO priority_notes (key, title, text, created) VALUES (?, ?, ?, ?)",
-                                       (key, (title or "")[:300], text, now))
-            self.db.conn.commit()
-        return {"id": cur.lastrowid, "key": key, "title": (title or "")[:300], "text": text, "created": now}
+        note_id = self.focus.add_note(self.user, key, (title or "")[:300], text, now)
+        self.db._changed()  # notes are in the search snapshot
+        return {"id": note_id, "key": key, "title": (title or "")[:300], "text": text, "created": now}
 
     def notes(self, key: str = "", q: str = "", limit: int = 100, offset: int = 0) -> dict:
         """Action notes, newest first: one item's (key), or all, optionally matching words in the note or the title."""
-        where, args = [], []
-        if key:
-            where.append("key = ?")
-            args.append(key)
-        for w in (q or "").split()[:8]:
-            where.append("(text LIKE ? OR title LIKE ?)")
-            args += [f"%{w}%", f"%{w}%"]
-        sql = " WHERE " + " AND ".join(where) if where else ""
-        with self.db.lock:
-            total = self.db.conn.execute(f"SELECT count(*) FROM priority_notes{sql}", args).fetchone()[0]
-            rows = self.db.conn.execute(f"SELECT id, key, title, text, created FROM priority_notes{sql} ORDER BY created DESC, "
-                                        f"id DESC LIMIT ? OFFSET ?", args + [max(1, min(limit, 500)), max(0, offset)]).fetchall()
-        return {"notes": [dict(r) for r in rows], "total": total}
+        rows, total = self.focus.notes(self.user, key, (q or "").split()[:8], max(1, min(limit, 500)), max(0, offset))
+        return {"notes": rows, "total": total}
 
     def delete_note(self, note_id: int) -> None:
-        with self.db.lock:
-            n = self.db.conn.execute("DELETE FROM priority_notes WHERE id = ?", (note_id,)).rowcount
-            self.db.conn.commit()
-        if not n:
+        if not self.focus.delete_note(self.user, note_id):
             raise KeyError(note_id)
+        self.db._changed()
 
     def set_state(self, key: str, changes: dict, title: str = "") -> None:
-        allowed = {"override_score", "band", "pinned", "snoozed_until", "done", "note"}
+        allowed = {"override_score", "band", "pinned", "snoozed_until", "done", "duplicate", "note"}
         if not key or not isinstance(key, str) or len(key) > 300:
             raise ValueError("key is required")
         unknown = set(changes) - allowed
@@ -918,19 +1027,22 @@ class Priorities:
         if changes.get("band"):
             changes["override_score"] = None  # a chosen priority replaces an earlier manual position
         fields = dict(changes)
+        if "duplicate" in fields:  # closed as a duplicate: it leaves Focus like done, but nothing was done
+            if fields.pop("duplicate"):
+                fields["done"], fields["closed_as"] = True, "duplicate"
+            elif "done" not in fields:
+                fields["done"] = False
         for f in ("pinned", "done"):
             if f in fields:
                 fields[f] = int(bool(fields[f]))
+        if "done" in fields:
+            fields.setdefault("closed_as", "")
         if fields.get("done"):
             fields["done_at"] = time.time()
         fields["updated"] = time.time()
         if title:
             fields["title"] = title[:300]
-        with self.db.lock:
-            self.db.conn.execute("INSERT OR IGNORE INTO priority_state (key, updated) VALUES (?, ?)", (key, time.time()))
-            self.db.conn.execute(f"UPDATE priority_state SET {', '.join(f'{k} = ?' for k in fields)} WHERE key = ?",
-                                 (*fields.values(), key))
-            self.db.conn.commit()
+        self.focus.set_state(self.user, key, fields, time.time())
 
     def reorder(self, key: str, above: str | None, below: str | None) -> float:
         """Place key between two neighbours (by their current scores). Returns its new score."""
@@ -943,3 +1055,9 @@ class Priorities:
         new = max(0.0, min(100.0, new))
         self.set_state(key, {"override_score": new, "band": None}, title=items.get(key, {}).get("title", ""))
         return new
+
+
+def notes_for_snapshot(db, user: int) -> list[dict]:
+    """A person's Focus notes (what they did about an item), for the search snapshot. Notes are never edited, only
+    deleted, so a note's id and time identify its text."""
+    return db.repo("focus").all_notes(user)

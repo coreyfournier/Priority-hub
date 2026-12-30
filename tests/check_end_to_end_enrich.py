@@ -11,7 +11,7 @@ subprocess.run([sys.executable, str(Path(__file__).with_name("check_end_to_end.p
                capture_output=True)
 os.environ.update(NOTES_DIR=str(ROOT / "notes"), DATA_DIR=str(ROOT / "data"), PUBLISHED_DIR=str(ROOT / "published"),
                   LOCAL_DIR=str(ROOT / "local-server"), ENRICH_DIR=str(ROOT / "enrich-published"),
-                  OWNER_NAMES="Jordan Lee,Jordan", TZ="America/Chicago", MCP_TOKEN="x" * 40,
+                  OWNER_NAMES="Jordan Lee,Jordan", TZ="Europe/London", MCP_TOKEN="x" * 40,
                   MODELS_DIR=str(ROOT.parent / "models"), EMBED_OFFLINE="0")
 import logging  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

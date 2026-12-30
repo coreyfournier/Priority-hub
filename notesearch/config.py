@@ -28,6 +28,23 @@ class Config:
     mcp_transport: str
     mcp_port: int
     mcp_token: str
+    note_station_users: dict = None  # Note Station account uid -> user; empty: every item is the owner's
+
+    def note_station_user(self, item_id: str) -> int | None:
+        """Whose a Note Station item (<uid>_<id>) is, or None to leave it out (a uid nobody was given)."""
+        if not self.note_station_users:
+            return 1
+        return self.note_station_users.get(item_id.split("_", 1)[0])
+
+
+def _users_map(value: str) -> dict:
+    """NOTE_STATION_USERS: "1026=1,1031=2" (Note Station account uid = Priority Hub user)."""
+    out = {}
+    for part in (value or "").split(","):
+        uid, _, user = part.partition("=")
+        if uid.strip() and user.strip().isdigit() and int(user) > 0:
+            out[uid.strip()] = int(user)
+    return out
 
 
 def load() -> Config:
@@ -46,4 +63,5 @@ def load() -> Config:
         mcp_transport=env("MCP_TRANSPORT", "stdio"),
         mcp_port=int(env("MCP_PORT", "8765")),
         mcp_token=env("MCP_TOKEN", ""),
+        note_station_users=_users_map(env("NOTE_STATION_USERS", "")),
     )

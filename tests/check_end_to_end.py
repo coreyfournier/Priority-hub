@@ -12,7 +12,7 @@ notes, data, published, local = ROOT / "notes", ROOT / "data", ROOT / "published
 for p in (notes, data, published, local):
     p.mkdir(parents=True)
 os.environ.update(NOTES_DIR=str(notes), DATA_DIR=str(data), PUBLISHED_DIR=str(published), LOCAL_DIR=str(local),
-                  OWNER_NAMES="Jordan Lee,Jordan", TZ="America/Chicago", MCP_TOKEN="x" * 40)
+                  OWNER_NAMES="Jordan Lee,Jordan", TZ="Europe/London", MCP_TOKEN="x" * 40)
 from notesearch.notestation import encode_name  # noqa: E402
 
 U = "1000001"

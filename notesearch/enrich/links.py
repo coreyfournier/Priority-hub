@@ -81,7 +81,11 @@ def looks_like_login_url(url: str) -> bool:
 
 
 def _check_url(url: str, blocked_domains: list[str]) -> None:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        parts.hostname, parts.port  # a stray "[" or a bad port only fails here
+    except ValueError as e:  # e.g. "Invalid IPv6 URL": a malformed address in a note, not a failed batch
+        raise Refused("bad_url", str(e)) from None
     if parts.scheme not in ("http", "https"):
         raise Refused("unsupported_scheme", parts.scheme)
     if parts.username or parts.password:

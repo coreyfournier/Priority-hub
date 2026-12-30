@@ -63,10 +63,10 @@ print("usage recorded:", round(rows[0]["cost_usd"], 4))
 # per-operation cloud model override
 pool.generate("qwen2.5:3b", "hi", purpose="links", cloud_model="gemini-3.5-flash")
 assert seen[-1]["model"] == "gemini-3.5-flash"
-print("cloud_model override ok (unpriced model counted at fallback price)")
+print("cloud_model override ok (3.5 Flash at 3.6 Flash prices: 0.075 + 0.1875)")
 
 # limits: daily 1.0 default; push over it
-edb.update_cloud_settings({"daily_limit_usd": 0.5})
+edb.update_cloud_settings({"daily_limit_usd": 0.4})  # spent: 0.155 + 0.2625
 assert meter.blocked() and "daily" in meter.blocked(), meter.blocked()
 try:
     pool.generate("x", "hi", purpose="summaries")
@@ -97,6 +97,7 @@ c = TestClient(build_app(edb, Worker(), T, endpoints, "", today))
 r = c.get("/cloud", headers=H).json()
 assert r["spent_today_usd"] > 0 and r["this_month_by_operation"], r
 print("GET /cloud:", round(r["spent_month_usd"], 4), [x["operation"] for x in r["this_month_by_operation"]])
+assert r["by_model"]["gemini-3.5-flash-lite"]["month_usd"] > 0 and "model_limits" in r["settings"], r["by_model"]
 assert c.patch("/cloud", headers=H, json={"daily_limit_usd": -1}).status_code == 400
 assert c.patch("/cloud", headers=H, json={"prices": {"gemini-3.5-flash": [1.5, 9]}}).status_code == 200
 assert edb.price("gemini-3.5-flash") == [1.5, 9.0]
@@ -124,4 +125,69 @@ assert allowed("GET", "cloud") and allowed("PATCH", "config/endpoints/cloud") an
 assert not allowed("PUT", "config/ollama") and not allowed("POST", "setup/code") and not allowed("POST", "enrichers/x/purge")
 assert not allowed("GET", "agent/claim") and not allowed("GET", "items")
 print("proxy allow-list ok")
+
+# LLM_TOKEN: model calls only; the admin token still does everything
+L = "l" * 40
+lc = TestClient(build_app(edb, Worker(), T, endpoints, "", today, llm_token=L))
+LH, AH = {"Authorization": f"Bearer {L}"}, {"Authorization": f"Bearer {T}"}
+assert lc.post("/llm/generate", headers=LH, json={}).status_code == 400  # past auth: the prompt is missing
+assert lc.post("/llm/web_search", headers=LH, json={}).status_code == 400
+for method, path in (("GET", "/cloud"), ("PATCH", "/cloud"), ("GET", "/config"), ("PUT", "/config/ollama"),
+                     ("POST", "/setup/code"), ("GET", "/broker/jobs"), ("POST", "/agent/claim")):
+    assert lc.request(method, path, headers=LH, json={}).status_code == 401, (method, path)
+assert lc.get("/cloud", headers=AH).status_code == 200 and lc.post("/llm/generate", headers=AH, json={}).status_code == 400
+assert c.post("/llm/generate", headers=LH, json={}).status_code == 401  # without LLM_TOKEN set, it is refused
+print("LLM_TOKEN: model calls only ok")
+
+# the web server forwards the Settings pages to the enricher with its own admin token, never ADMIN_TOKEN
+import asyncio  # noqa: E402
+import os  # noqa: E402
+from notesearch import web  # noqa: E402
+sent = {}
+
+
+class _Resp:
+    status_code, headers, content = 200, {"content-type": "application/json"}, b"{}"
+
+
+class _Client:
+    def __init__(self, *a, **k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def request(self, method, url, headers=None, **k):
+        sent["auth"] = headers.get("Authorization")
+        return _Resp()
+
+
+class _Req:
+    method, query_params = "GET", {}
+    scope = {"notesearch.user": 1}
+    path_params = {"path": "cloud"}
+    headers = {}
+
+    async def body(self):
+        return b""
+
+
+import httpx  # noqa: E402
+httpx.AsyncClient = _Client  # _forward imports httpx when called
+os.environ.update(ENRICHER_URL="http://enricher", ADMIN_TOKEN="h" * 40, ENRICHER_ADMIN_TOKEN="e" * 40)
+asyncio.run(web._forward(_Req(), "ENRICHER_URL", web.ADMIN_ALLOWED, "enricher"))
+assert sent["auth"] == "Bearer " + "e" * 40, sent
+os.environ.update(HUB_URL="http://hub")
+_Req.path_params = {"path": "notes"}
+asyncio.run(web._forward(_Req(), "HUB_URL", [("GET", __import__("re").compile("notes"))], "hub"))
+assert sent["auth"] == "Bearer " + "h" * 40, sent
+del os.environ["ENRICHER_ADMIN_TOKEN"]  # no fallback to the hub's token
+sent.clear()
+_Req.path_params = {"path": "cloud"}
+r = asyncio.run(web._forward(_Req(), "ENRICHER_URL", web.ADMIN_ALLOWED, "enricher"))
+assert r.status_code == 503 and not sent, (r.status_code, sent)
+print("forwarding tokens ok")
 print("ALL ADMIN TESTS PASSED")
