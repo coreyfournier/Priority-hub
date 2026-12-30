@@ -8,7 +8,7 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 
 > **Status: personal project, and an evolution.** Priority Hub began as a way to let Claude search Synology Note
 > Station notes. Work sources, Focus, PR reviews, Ask and its own Markdown notes were added around that core, and Note
-> Station is now optional; see [Where it's going](#where-its-going).
+> Station is now optional; see [Notes](#notes).
 > It is built and tested on one Synology NAS (DSM 7.2, x86-64) with one user. Expect rough edges.
 >
 > The project was called NoteSearch until it outgrew search; the code, containers and commands still use that name
@@ -22,8 +22,8 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
   on a reply, PRs waiting on my review and automated reports that changed, with the reason each item is there.
 - **Answers with sources.** Questions answered by an agent that searches step by step and cites the exact note
   section, message or file it used.
-- **Private by default.** Data stays on the NAS. Note files are read-only to Priority Hub. Local models do most AI work;
-  a cloud model is optional, metered, and has spending limits.
+- **Private by default.** Data stays on the NAS, and every change to a note is kept in its history. Local models do
+  most AI work; a cloud model is optional, metered, and has spending limits.
 - **Works with what my company allows.** Where an API needs an app registration I can't get, a Claude agent with its
   own connectors (Teams, Zoom, Claude artifacts) pushes the data instead.
 
@@ -46,29 +46,31 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 flowchart TB
     subgraph IN["Sources"]
         direction LR
-        NS[("Synology Note Station files")]
+        NOTES["Notes tab<br/>Markdown notes in the hub"]
+        NS[("Note Station files<br/>optional")]
         COL["Collectors<br/>NAS container, work PC"]
         AG["Claude push agents<br/>Teams, Zoom, artifacts"]
     end
 
     subgraph NAS["On the NAS (Docker)"]
         direction LR
-        IDX["indexer<br/>reads notes, builds the index"]
+        IDX["indexer<br/>builds the search index"]
         HUB["hub<br/>items, Focus, Ask, PR reviews"]
         ENR["enricher<br/>OCR, names, embeddings, summaries"]
         SRV["server<br/>MCP, web app, REST API"]
     end
 
-    subgraph AI["AI models, first available"]
+    subgraph AI["AI models"]
         direction LR
-        GPU["1. GPU PC<br/>offload agent"]
-        OLL["2. NAS Ollama"]
-        CLOUD["3. Cloud model<br/>optional, metered"]
+        GPU["GPU agent, first<br/>Basalt (Qwen4) or Ollama"]
+        FB["When it's away: a setting<br/>NAS Ollama and/or cloud"]
+        CLOUD["Cloud model<br/>Ask, PR reviews, images; metered"]
     end
 
     USERS["Claude, browser, phone"]
 
-    NS -- "read-only" --> IDX
+    NOTES --> HUB
+    NS -. "read-only, optional" .-> IDX
     COL -- "items" --> HUB
     AG -- "items" --> HUB
     HUB -- "sources snapshot" --> IDX
@@ -79,30 +81,37 @@ flowchart TB
     USERS --> SRV
 ```
 
-1. **Indexer:** reads Note Station's files directly, read-only, with no network and no DSM login. It splits notes
-   into sections, finds people, dates, to-dos and links, merges in enrichment, and publishes an immutable snapshot.
-   It reads the hub's published items as a second source.
-2. **Enricher:** works only from published snapshots. CPU work (OCR, entities, embeddings) runs on the NAS. Language
-   model work goes to the first available endpoint: an **offload agent** on a PC with an NVIDIA GPU (it polls for
-   jobs, so the PC opens no ports), the NAS's own Ollama, then an optional cloud model (Gemini Flash-Lite by default)
-   with daily and monthly spending limits.
-3. **Hub:** the writable side. Collectors and agents push items to it; it stores connector settings, Focus state, PR
-   reviews, Ask history and a new Markdown note store. It publishes what should be searched as snapshots.
+1. **Indexer:** builds the search index from what the hub publishes: your notes from the Notes tab and every item
+   from collectors and agents. It splits them into sections, finds people, dates, to-dos and links, merges in
+   enrichment, and publishes an immutable snapshot. It has no network. Optionally it also reads Synology Note
+   Station's files directly, read-only and with no DSM login (see [Notes](#notes)).
+2. **Enricher:** works only from published snapshots. CPU work (OCR, entities, embeddings) runs on the NAS.
+   Background language-model work (summaries, link summaries, the sensitive check) goes first to the **GPU agent**: a
+   PC or server with an NVIDIA GPU running Basalt (Qwen4-35B-A3B) or Ollama, which polls for jobs, so it opens no
+   ports. When it's away, a setting (Settings › System) says where that work goes instead: the NAS's own Ollama, the
+   cloud, both in either order, or the cloud only. The cloud model (Gemini by default) has daily and monthly spending
+   limits; Ask, PR reviews, Focus summaries and image descriptions use it, and Ask can also run on the GPU agent
+   (`local:qwen4`).
+3. **Hub:** the writable side. It keeps your notes (Markdown, with history), and collectors and agents push items to
+   it. It also stores connector settings, Focus state, PR reviews and Ask history, and publishes what should be
+   searched as snapshots.
 4. **Server:** read-only. Serves the MCP endpoint for Claude, the REST API and the web app from the published
    snapshots. It never writes and never calls out; admin actions are forwarded to the enricher and hub over a private
    network.
 
-Design rules: only the indexer can read raw notes; every store has exactly one writer; readers only open published
-snapshots. Containers run read-only, with all capabilities dropped, and as a non-root user except the indexer, which
+Design rules: every store has exactly one writer (notes: the hub); readers only open published snapshots; only the
+indexer can read Note Station's files. Containers run read-only, with all capabilities dropped, and as a non-root user except the indexer, which
 gets only the capability to read files.
 
-More detail (the Note Station file format, search ranking, enrichment tracking, scoring rules, review pipeline) is in
+More detail (the note store, search ranking, enrichment tracking, scoring rules, review pipeline, the Note Station
+file format) is in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Requirements
 
-- A **Synology NAS** with DSM 7.2, **Note Station**, and **Container Manager** (Docker Compose). Built on an AMD Ryzen
-  V1500B (4 cores, 8 threads); the NAS's local models need a few GB of free memory.
+- A **Synology NAS** with DSM 7.2 and **Container Manager** (Docker Compose). Built on an AMD Ryzen V1500B (4 cores,
+  8 threads); the NAS's local models need a few GB of free memory.
+- Optional: **Note Station**, if you have notes there to search or to import into the Notes tab.
 - Optional: a Windows PC with an **NVIDIA GPU** and Docker Desktop for fast local AI (`offload/`). Without it, local
   summaries on the NAS CPU take minutes each.
 - Optional: a **Gemini API key** (paid tier, so requests aren't used for training) for the cloud model. Ask, PR
@@ -151,7 +160,8 @@ is needed; to use one, run a `registry:2` container on that port and push the im
 
 [docker-compose.yml](docker-compose.yml) assumes:
 
-- Note Station's files are at `/volume1/@SynoDrive/NoteStation` (the DSM default). Change the indexer's volume if not.
+- Note Station's files, if you use it, are at `/volume1/@SynoDrive/NoteStation` (the DSM default). Change the
+  indexer's volume if not; without Note Station, turn off **Settings › Sources › Search Note Station notes**.
 - 8 CPU threads: the enricher is pinned to `0-3` and Ollama to `4-7` with `cpuset`. Adjust these for your CPU.
 
 ### 5. Start it
@@ -173,8 +183,9 @@ docker compose -p notes up -d
 Or create a project in Container Manager pointing at the folder. Then:
 
 - Open the web app at `http://<nas>:8765/`.
-- Under **Settings › AI models**, check the models and endpoints. The NAS's Ollama downloads its models the first
-  time they're used.
+- Under **Settings › AI models**, check the models and endpoints. If background work may run on the NAS (Settings ›
+  System), the NAS's Ollama downloads its models the first time they're used; it is slow (minutes per summary on a
+  NAS CPU), so a GPU agent or the cloud is the better choice.
 - The first index of a few hundred notes takes a minute; enrichment then continues in the background.
 
 ### 6. Connect Claude
@@ -214,14 +225,20 @@ people off, in Settings › Organizations. `/mcp` passes through the gate untouc
 
 ### 7. Optional: GPU offload
 
-On a Windows PC with an NVIDIA GPU and Docker Desktop (WSL2), copy [offload/](offload/), create `offload/.env` with
-`AGENT_TOKEN` (same as the NAS) and `ENRICHER_URL=http://<nas>:8766`, and run `docker compose up -d` there. The PC
-shows up under **Settings › AI models** and takes AI work first while it's on.
+On a computer with an NVIDIA GPU and Docker (Linux with the NVIDIA container toolkit, an Unraid server through
+Komodo, or Windows with Docker Desktop and WSL2), copy [offload/](offload/), create `offload/.env` with `AGENT_TOKEN`
+(same as the NAS) and `ENRICHER_URL=http://<nas>:8766`, and run `docker compose up -d` there. It shows up under
+**Settings › AI models** and takes background AI work first while it's on.
 
-On an RTX 50-series card, `COMPOSE_PROFILES=basalt` in `offload/.env` runs [Basalt](https://github.com/jesdga95/basalt)
-with Qwen4-35B-A3B instead of Ollama: one much larger model for every local job, at about 150 tokens a second on a
-16 GB card. It needs about 35 GB of disk (put `FAST_DIR` on an SSD) and 12 GB of free RAM; the first start downloads
-the model and builds Basalt. Image descriptions always run on the cloud endpoint.
+- **Basalt** (`COMPOSE_PROFILES=basalt`, recommended on an RTX 50-series card): runs
+  [Basalt](https://github.com/jesdga95/basalt) with Qwen4-35B-A3B, one much larger model for every local job, at
+  about 240 tokens a second on a 16 GB card. It needs about 35 GB of disk (put `FAST_DIR` on an SSD or NVMe) and 12 GB
+  of free RAM; the first start downloads the model and builds Basalt. Set the GPU endpoint's context in Settings ›
+  AI models to Basalt's (`BASALT_CONTEXT`, 16384 by default).
+- **Ollama** (without a profile): runs the smaller model each job names (set per task in Settings › AI models),
+  for other cards.
+
+Image descriptions always run on the cloud endpoint.
 To try the model yourself, set `BASALT_PORT` (for example `8090`): Basalt's own page, with a chat, is then at
 `http://<that computer>:8090/` and its OpenAI and Anthropic APIs at the same address, behind the key in
 `basalt/appdata/api_key`. It runs one conversation at a time, so yours and the hub's jobs take turns.
@@ -280,7 +297,9 @@ flowchart LR
 
 ## Privacy and security
 
-- **Notes are never modified.** The indexer mounts Note Station read-only and only has the capability to read files.
+- **Notes keep their history.** Every change to a note in the Notes tab is kept, and nothing can delete one through
+  Claude. Note Station's files, when used, are only read: the indexer mounts them read-only with only the capability
+  to read files.
 - **Your data stays on the NAS.** Sign-in tokens for work services stay on the computer that runs that collector.
   API tokens and passwords you enter in Settings are stored encrypted on the NAS (the vault, below) and sent only to
   the collector that needs them.
@@ -306,17 +325,21 @@ or its nightly backups.
   and restart the hub; it re-encrypts everything with the new key. Then remove the old line.
 - Tokens saved before the vault existed are moved into it the first time the hub starts with a key.
 
-## Where it's going
+## Notes
 
-Notes live in Priority Hub's own **Notes** tab, and Note Station is optional:
+Notes live in Priority Hub's own **Notes** tab:
 
 - **The note store** keeps Markdown files with history, in the hub. Its notes are always searched. It works when the
-  server can't be reached: new notes and changes are kept in the browser and saved when it's back. Other note sources
-  (Obsidian folders, plain Markdown) become straightforward to add.
-- **Moving off Note Station** is built: the importer copies every note into the Notes tab (daily notes become the Day
-  page's notes), Focus keeps what you did about to-dos that moved, and **Settings › Sources › Search Note Station
-  notes** (admin) turns Note Station off. Its notes then leave search, and turning it on again brings them back.
-  The steps are in [ARCHITECTURE.md](ARCHITECTURE.md#moving-off-note-station).
+  server can't be reached: new notes and changes are kept in the browser and saved when it's back. Claude can create
+  and add to notes when you allow it, never delete them.
+- **Note Station is optional.** The importer copies every Note Station note into the Notes tab (daily notes become
+  the Day page's notes), and Focus keeps what you did about to-dos that moved. **Settings › Sources › Search Note
+  Station notes** (admin) turns Note Station off: its notes then leave search, and turning it on again brings them
+  back. The steps are in [ARCHITECTURE.md](ARCHITECTURE.md#moving-off-note-station).
+
+## Where it's going
+
+- **Other note sources** (Obsidian folders, plain Markdown) are straightforward to add to the note store.
 - **Packaging:** today setup means building images on the NAS. Published images and a setup that doesn't assume a
   Synology are on the list.
 - **Ideas not built yet:** an inbox of questions and requests extracted from incoming items, and a decision log.
@@ -342,13 +365,13 @@ Docker images on every push and pull request.
 
 | Path | What |
 |---|---|
-| `notesearch/indexer.py`, `searchindex.py`, `textproc.py`, `linker.py` | Reading Note Station, sections, people, search index |
+| `notesearch/indexer.py`, `searchindex.py`, `textproc.py`, `linker.py` | Sections, people and the search index; reading Note Station (optional) |
 | `notesearch/persistence/`, `repos/`, `hub/repos/`, `enrich/repos/` | Data access: every database read and write goes through a repository |
 | `notesearch/server.py`, `core.py`, `web.py` | MCP tools, query layer, REST API |
 | `notesearch/modules/` | Modules that can be left out, each with its own store, tools, routes and page: `code/` (code search), `catalog/` (project metadata for impact analysis) |
 | `notesearch/ui/` | The web app (plain HTML, JS and CSS) |
 | `notesearch/enrich/`, `enricher.py` | Enrichment workers, AI endpoints, spending meter, admin API |
-| `notesearch/hub/` | Ingestion, Focus, Ask, PR reviews, reports, push agents, new note store |
+| `notesearch/hub/` | Note store, ingestion, Focus, Ask, PR reviews, reports, push agents, the models interface |
 | `notesearch/collect/` | Collectors and connectors; agent instructions (`*_AGENT.md`) |
 | `offload/` | GPU offload agent for a PC |
 | `docker-compose.yml`, `Dockerfile`, `Dockerfile.enricher` | Deployment |

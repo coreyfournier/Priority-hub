@@ -1,11 +1,12 @@
 # NoteSearch architecture
 
-NoteSearch lets Claude search and read Synology Note Station notes through MCP, without a DSM login. It reads
-Note Station's files directly (read-only), builds a search index, and can enrich notes with locally computed
-context: text in images, people and organizations, summaries, meaning-based search and the content of public links.
-Work sources (Outlook mail and calendar, Teams chats and transcripts, Zoom transcripts, Confluence, Azure DevOps, GitHub)
-are pulled in by collectors through the hub and searched alongside the notes. A new note store (Markdown files) is
-in trial behind the Notes tab.
+NoteSearch (Priority Hub) lets Claude and a web app search and read your notes and work through MCP. Notes live in
+the hub's note store (Markdown files with history, the Notes tab). Work sources (Outlook mail and calendar, Teams
+chats and transcripts, Zoom transcripts, Confluence, Azure DevOps, GitHub) are pulled in by collectors and push
+agents through the hub. The indexer builds one search index over all of it, and the enricher adds context: text in
+images, people and organizations, summaries, meaning-based search and the content of public links. Synology Note
+Station is an optional extra source: the indexer can read its files directly (read-only, no DSM login), and an
+importer moves its notes into the note store.
 
 ## Containers
 
@@ -19,24 +20,25 @@ in trial behind the Notes tab.
             enrichment     │      [enricher] ◄── admin REST API        [server] ◄── Claude (MCP, bearer token)
             snapshot  ─────┘        │  network: public web only          non-root · read-only · no raw notes
                                     ▼ AI jobs, in priority order
-           1. [offload agent] on a GPU PC: pulls jobs from the enricher (outgoing connections only)
-           2. [ollama] on the NAS: local models, private Docker network, no published ports
-           3. cloud API (Gemini Flash-Lite by default): fallback, inactive until an API key is configured
+           1. [offload agent] on a GPU computer (Basalt or Ollama): pulls jobs (outgoing connections only)
+           2. when it's away, as Settings › System says: [ollama] on the NAS (private network, no published
+              ports) and/or the cloud API (Gemini; inactive until an API key is configured)
+           Ask, PR reviews, Focus summaries and image descriptions use the cloud API; Ask can use the agent
 
  [collector] nas (container) ─┐  pull Graph, Zoom, Confluence, Azure DevOps, GitHub, Outlook desktop, folders
  [collector] work-pc ─────────┼──► [hub] ingest API (INGEST_TOKEN) · note store (Markdown) · connector settings
-                              │      │ publishes hub snapshot (sources.db): ingested items, plus new notes when on
+                              │      │ publishes hub snapshot (sources.db): ingested items and the notes
                               │      ▼ read-only
-                              └─ indexer reads it as a second source next to Note Station
+                              └─ indexer reads it, and Note Station's files when that source is on
 ```
 
 | Container | Network | Reads | Writes | Runs as |
 |---|---|---|---|---|
-| indexer | none | Note Station files (read-only), enrichment snapshot | notes snapshots, image blobs | root, only `DAC_READ_SEARCH` |
+| indexer | none | hub snapshot, enrichment snapshot, Note Station files (read-only, optional) | notes snapshots, image blobs | root, only `DAC_READ_SEARCH` |
 | server (MCP, REST API, web UI) | port 8765 | notes snapshots (read-only) | nothing | `app` (uid 10001) |
 | enricher | public web, ollama | notes snapshots, image blobs (read-only) | enrich.db, enrichment snapshots | `app` |
 | ollama | private network (internet only to download models) | its model volume | its model volume | image default |
-| offload agent + ollama (PC, `offload/`) | outgoing only: to the enricher and to download models | AI jobs from the enricher | nothing on the NAS | `nobody` (agent) |
+| offload agent + Basalt or Ollama (GPU computer, `offload/`) | outgoing only: to the enricher and to download models | AI jobs from the enricher | nothing on the NAS | `nobody` (agent) |
 | hub | port 8767 (collectors), `admin` network (server), `ingest` network | its own data | hub.db, notes folder, hub snapshots | `app` |
 | collector (NAS) | `ingest` network: the hub and the internet | settings from the hub | items to the hub; its state volume | `app` |
 | collector (work PC, `notesearch.collect`) | outgoing: the hub and the work services | Outlook, local folders, work APIs | items to the hub; state in the user profile | the user |
@@ -660,8 +662,8 @@ the daily or monthly limit is reached, cloud endpoints report themselves unavail
 models or waits. The default cloud model is pinned (`gemini-3.5-flash-lite`), because `-latest` aliases can change
 model without notice.
 
-Writing notes is not supported: Note Station stays the source of truth and is read only. A future "new note" feature
-would add a separate writable store as a second source for the indexer (see the transcript design below).
+Notes are written in the hub's note store (the Notes tab; see "Hub, collectors and the new note store"), never in
+Note Station, whose files stay read only.
 
 ## Enricher
 
