@@ -253,9 +253,14 @@ flowchart LR
   `revise_document` (whole text, find-and-replace edits that must match once, or text to add), `read_document`,
   `list_documents`. A follow-up in the same conversation is told which documents it wrote, so it can revise them.
 - **Cleaning, on every save:** HTML tags and comments are removed outside code blocks (an unclosed tag is broken up),
-  images become links (an image loads by itself and its address could carry data out), links keep only http(s) and
-  mailto, control and text-direction characters go, and an unclosed code block is closed. The page renders documents
+  images from elsewhere become links (an image loads by itself and its address could carry data out), links keep
+  only http(s), mailto and the document's own files, control and text-direction characters go, and an unclosed code
+  block is closed. The page renders documents
   with the notes renderer, which builds elements from text and never inserts HTML.
+- **Files** (table `document_files`): a document can carry up to 20 files of up to 10 MB, such as what Ask's
+  `run_code` made. The text refers to them as `files/<name>`: `![alt](files/qr.png)` is shown, `[x](files/a.xlsx)`
+  downloads. They are served by the hub (`GET /documents/{id}/files/{name}`): PNG, JPEG, GIF and WebP inline, anything
+  else as an attachment of type `application/octet-stream`, always with `nosniff` and a CSP that allows nothing.
 - **Downloads:** made from the cleaned text, sent with `Content-Disposition: attachment`, `nosniff` and
   `Content-Security-Policy: default-src 'none'; sandbox`. CSV cells starting with `= + - @` get a leading `'` so a
   spreadsheet doesn't run them as formulas.
@@ -475,7 +480,8 @@ database would most likely replace only the writable stores (`hub.db`, `enrich.d
 ## Model calls (the models interface)
 
 No feature calls a model service itself. Ask, Focus, reports, chat summaries and PR reviews ask a `Models` object
-(`hub/models.py`, a `typing.Protocol`) for `generate`, `web_search`, `endpoints` and `local`. They don't know where
+(`hub/models.py`, a `typing.Protocol`) for `generate`, `web_search` (with a provider: google, searxng or tavily), `search_providers`, `endpoints` and
+`local`. They don't know where
 the model runs. `EnricherModels` is today's implementation: each call goes to the enricher's `/llm/*` API with
 `LLM_TOKEN`, for one person, and the enricher meters the spend and enforces the limits. It also holds the one retry
 rule: a briefly busy provider (HTTP 429/500/503, a timeout) is waited out when the caller asks for retries, and
@@ -808,6 +814,9 @@ separate from the MCP token).
 - `GET /items?enricher=links&status=skipped`: inspect individual results.
 - `GET /config/ollama`, `PUT /config/ollama`: the AI endpoint list in priority order (secrets are write-only).
 - `POST /agent/claim`, `POST /agent/result`: for offload agents only, with `AGENT_TOKEN` instead of `ADMIN_TOKEN`.
+  `POST /agent/sandbox/claim`, `POST /agent/sandbox/result`: the same for the sandbox runner, on the code-job queue.
+- `POST /llm/run_code` (also `LLM_TOKEN`): a script for the sandbox runner, answered when it has run (503 when no
+  runner is checking in). `GET /llm/sandbox`: whether a runner is there and when its image was built.
 - `POST /llm/generate`, `POST /llm/web_search` (also `LLM_TOKEN`): one metered model call or web search for the hub
   (Ask, Focus, reports, digests, PR reviews), on a named endpoint, within the spending limits. `GET /llm/endpoints`
   (also `LLM_TOKEN`): each endpoint's name, type, health, a local one's context and the model a GPU agent runs, with
@@ -1128,13 +1137,13 @@ as "next_steps". The step is redone only when the transcript or note text, or th
   Its context is much smaller, so the mode's limits are capped: 3,000 chars of each result, 2 × 1,500 of earlier
   turns, answers of up to 3,000 tokens, and research kept to what fits the agent's context (Settings › AI models)
   after the instructions and the answer: (context − 3,000 − 3,500) × 3 characters, at least 8,000 (about 30,000
-  for a 16k context). Web search isn't offered, and an empty reply is retried on the same model instead of the
-  quick-task model. A question isn't started while the agent is down; the page says it's unavailable.
+  for a 16k context). Web search is offered only through SearXNG or Tavily (Google's runs through Gemini in the
+  cloud), and an empty reply is retried on the same model instead of the quick-task model. A question isn't started while the agent is down; the page says it's unavailable.
 - **Tools** are read-only, through the server's REST API, plus Focus from the hub:
   - `search_notes`, `read_note`, `notes_on_date`
   - `open_todos`, `meeting_next_steps`, `whats_next`
   - `search_code`, `read_code_file`, `list_repos`, `list_people`
-  - `web_search`, only for people who turned on `ask_web_search` (default off; Settings › AI models). See below.
+  - `web_search`, `run_code` and the person's MCP tools: each only when allowed (below).
 - **Citations:** every item a tool returns is labelled `[S#]` and recorded as a source (note and section, or code
   file). The answer must cite labels; only labels that were given are kept, and the UI turns them into links to the
   exact section or file.
@@ -1145,10 +1154,39 @@ as "next_steps". The step is redone only when the transcript or note text, or th
   then gives the next step, a short plan, what is unclear and, when someone is waiting, a draft reply. The item is
   source S1. If the item already has a suggestion, the button opens it instead of asking again. The **Ask** button
   next to it opens the same `task:` conversation with an empty question box, for any question about the item.
+- **Who may use the extra tools** (`hub/policy.py`): one check, `Policy.allowed(feature, user)`, for `web_search`,
+  `run_code` and `mcp`. The shared setting `tool_policy` (admin only) gives each feature a default (anyone, admins or
+  nobody) and optional rules per organization (anyone or nobody; a person in several gets nobody if any says so). On
+  top, the person turns the feature on (`ask_web_search`, `ask_run_code`, `ask_mcp`; all off by default; Settings ›
+  Ask tools). The tools a question gets are decided once when it starts. Limits are settings shown in the same page:
+  `code_timeout_seconds`, `code_memory_mb`, `code_max_output_kb`, `code_runs_per_question`, `mcp_max_connections`,
+  `mcp_max_tools`, `mcp_call_timeout`, `mcp_approval_minutes`.
+- **Run code** (`run_code`, `hub/sandbox.py`): the model writes a short Python script; the hub sends only that to the
+  enricher (`POST /llm/run_code`), which queues it on a queue of its own (not the GPU agent's). The sandbox runner on
+  the GPU machine (`offload/runner`, outgoing connections only, `AGENT_TOKEN`) takes it and starts a new container from
+  the sandbox image (`offload/sandbox`): network `none`, read-only system with small in-memory `/work` and `/tmp`,
+  memory without swap, one CPU, 128 processes, the time limit, user 65534, every capability dropped,
+  `no-new-privileges`, removed afterwards. The script goes in as an argument and the result comes back on the
+  container's output (exit code, output, the files it saved, base64, within `code_max_output_kb`). The files are kept
+  for the question; `write_document` and `revise_document` attach the ones their text refers to as `files/<name>`.
+  The runner builds the image itself and rebuilds it every `SANDBOX_REBUILD_DAYS` (7) without the cache, for system
+  security fixes; Dependabot bumps the pinned libraries and base images, and `.github/workflows/sandbox-scan.yml`
+  builds, tries and Trivy-scans both images every week.
+- **MCP tools** (`hub/mcp_client.py`, repository `mcp_connections`): each person's connections to remote MCP servers
+  (streamable HTTP, or SSE for older ones), with an optional key sent in a header and kept in the vault
+  (`mcp/<id>`). Addresses on the hub's own machine and its services are refused, and nothing is started on the hub.
+  Adding or refreshing a connection reads its tools; read-only ones (the server's `readOnlyHint`) start allowed, the
+  rest must be ticked. Ask sees allowed tools as `<connection>__<tool>`, at most `mcp_max_tools`. A tool that isn't
+  read-only waits for approval: the question shows the call (`pending`) on the Ask page and waits up to
+  `mcp_approval_minutes` for Approve or Decline (`POST /ask/{id}/approve`, from the web page only); no answer means
+  it isn't run. Results are marked as data from an MCP server, not instructions.
 - **Web search** (`web_search`): for what isn't in the user's data, such as a vendor's features or public
-  documentation. The hub calls the enricher's `/llm/web_search`, which calls Gemini's native `generateContent` with
-  the Google Search tool on the cloud endpoint, using `ask_model`. The OpenAI-compatible API can't search, and other
-  providers aren't supported.
+  documentation. The hub calls the enricher's `/llm/web_search` with the provider from `web_search_provider`:
+  - `google`: Gemini's native `generateContent` with the Google Search tool on the cloud endpoint, using
+    `ask_model` (the OpenAI-compatible API can't search);
+  - `searxng`: a SearXNG instance (`SEARXNG_URL`; `offload/compose.yaml` runs one, profile `searxng`), free;
+  - `tavily`: Tavily's API (`TAVILY_API_KEY`), a free tier.
+  `GET /llm/web_search` says which are set up.
   - **What comes back:** a short summary of the pages, plus each page as a `web` source the answer cites like a note.
   - **Privacy:** the tool's description tells the model to write queries about the public topic only, never with
     names or details from the notes.

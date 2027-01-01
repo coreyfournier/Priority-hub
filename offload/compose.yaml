@@ -21,6 +21,15 @@
 # sleeps after 20 minutes without AI jobs, and the NAS wakes it (wake-on-LAN) when work is waiting. The agent marks
 # each job in ./state, which the sleep helper reads.
 #
+# Ask's tools (optional, in .env; add the names to COMPOSE_PROFILES, e.g. COMPOSE_PROFILES=basalt,sandbox,searxng):
+# - sandbox: the runner for Ask's run_code. It takes code jobs from the NAS (same AGENT_TOKEN, outgoing only) and runs
+#   each script in a new container with no network, a read-only system and capped memory, time and processes. It
+#   needs Docker's socket to start those containers (see runner/runner.py), builds the sandbox image itself and
+#   rebuilds it every SANDBOX_REBUILD_DAYS (default 7) for the system's security fixes.
+# - searxng: a SearXNG search engine for Ask's web search (free). Set SEARXNG_SECRET to a long random string. It
+#   answers at 127.0.0.1:8888 unless SEARXNG_PORT is set; then on the network at that port, where the NAS enricher
+#   reaches it (SEARXNG_URL in the NAS's .env, e.g. http://this-machine:8888). Anyone on the network can search with it.
+#
 # Fast storage (optional, in .env): FAST_DIR names a folder on an SSD, e.g. FAST_DIR=/mnt/pool/fast on Unraid (use
 # the pool path, not /mnt/user). Each service keeps its data in its own subfolder there: Ollama's models in
 # $FAST_DIR/ollama, Basalt's in $FAST_DIR/basalt. Left out, Ollama's models stay in the Docker volume "models" and
@@ -144,6 +153,40 @@ services:
       - ./agent.py:/agent/agent.py:ro
       - ./state:/state   # last-job: when the agent last worked (the sleep helper reads it)
       - ${FAST_DIR:-.}/basalt/appdata:/basalt:ro   # Basalt's API key (unused with Ollama)
+
+  sandbox-runner:
+    build: ./runner
+    image: notesearch-sandbox-runner:local
+    pull_policy: build   # built here at every deploy (picks up runner.py and its pinned library)
+    container_name: notesearch-offload-sandbox-runner
+    profiles: [sandbox]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]   # the image build's context is packed here
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ENRICHER_URL: ${ENRICHER_URL:?set ENRICHER_URL in .env}
+      AGENT_TOKEN: ${AGENT_TOKEN:?set AGENT_TOKEN in .env}
+      AGENT_NAME: ${AGENT_NAME:-pc-gpu}
+      SANDBOX_REBUILD_DAYS: ${SANDBOX_REBUILD_DAYS:-7}
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-}   # e.g. runsc, when gVisor is installed on this machine
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # to start each script's container (only the sandbox image)
+      - ./sandbox:/sandbox-src:ro                    # what the sandbox image is built from
+
+  searxng:
+    image: searxng/searxng:2026.12.29-66aa12c6f
+    container_name: notesearch-offload-searxng
+    profiles: [searxng]
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+      SEARXNG_BASE_URL: http://localhost:8080/
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    ports: ["${SEARXNG_PORT:+0.0.0.0:}${SEARXNG_PORT:-127.0.0.1:8888}:8080"]
 
 volumes:
   models: {}

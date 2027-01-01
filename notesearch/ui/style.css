@@ -926,3 +926,9 @@ tr.clickable:hover td{background:var(--hover, rgba(127,127,127,.08))}
 .quick-foot { padding: 8px 14px; border-top: 1px solid var(--line); }
 .quick-foot .link { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
 @media (max-width: 900px) { .quick { display: none; } }
+
+/* Settings › Ask tools: MCP connections; the Ask page's approval of a tool call */
+.mcp-conn { border: 1px solid var(--line, #ddd); border-radius: 8px; padding: 10px 12px; margin: 10px 0; }
+.mcp-tool { display: block; margin: 6px 0 6px 4px; }
+.mcp-tool .muted { margin-left: 22px; }
+.ask-approval pre { max-height: 240px; overflow: auto; }

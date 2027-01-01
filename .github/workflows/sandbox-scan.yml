@@ -1,0 +1,62 @@
+# The run_code sandbox and its runner (offload/sandbox, offload/runner): built fresh every week and on every change,
+# tried once (a script makes a QR code with no network, read-only, as nobody), then scanned with Trivy for known HIGH
+# and CRITICAL vulnerabilities that have a fix. A failure means: merge Dependabot's pull request for that library or
+# base image, or wait for the fixed system package (the runner on the GPU machine rebuilds the image every week, so a
+# fixed system package arrives there by itself). GitHub e-mails the repository's owner when a scheduled run fails.
+name: Sandbox scan
+
+on:
+  schedule:
+    - cron: "41 6 * * 1"   # Mondays
+  push:
+    branches: [main, multi-user, ask-tools]
+    paths: [offload/sandbox/**, offload/runner/**, .trivyignore.yaml, .github/workflows/sandbox-scan.yml]
+  pull_request:
+    paths: [offload/sandbox/**, offload/runner/**, .trivyignore.yaml, .github/workflows/sandbox-scan.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Build, try and scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TRIVY: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          docker build --pull --no-cache -t notesearch-sandbox:ci offload/sandbox
+          docker build --pull --no-cache -t notesearch-sandbox-runner:ci offload/runner
+
+      - name: Try a script in the sandbox
+        run: |
+          job=$(python3 -c 'import base64, json; print(base64.b64encode(json.dumps({"code": "import qrcode, socket\nqrcode.make(\"https://example.com\").save(\"qr.png\")\ntry:\n    socket.create_connection((\"1.1.1.1\", 53), 3)\n    print(\"network: yes\")\nexcept OSError:\n    print(\"network: no\")\n", "timeout": 30, "max_output_kb": 512}).encode()).decode())')
+          out=$(docker run --rm --network none --read-only --user 65534:65534 --cap-drop ALL \
+                --security-opt no-new-privileges --pids-limit 128 --memory 512m \
+                --tmpfs /work:rw,size=64m,mode=1777 --tmpfs /tmp:rw,size=64m,mode=1777 \
+                notesearch-sandbox:ci "$job")
+          echo "$out" | python3 -c '
+          import json, sys
+          r = json.loads(sys.stdin.read().strip().splitlines()[-1])
+          print({k: r[k] for k in ("exit_code", "timed_out", "stdout", "stderr")}, [f["name"] for f in r["files"]])
+          assert r["exit_code"] == 0, r["stderr"]
+          assert r["stdout"].strip() == "network: no", r["stdout"]
+          assert [f["name"] for f in r["files"]] == ["qr.png"] and r["files"][0]["type"] == "image/png"
+          '
+
+      - name: Scan
+        run: |
+          fail=0
+          for img in notesearch-sandbox:ci notesearch-sandbox-runner:ci; do
+            echo "::group::$img"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
+              -v "$PWD/.trivyignore.yaml:/ignore.yaml:ro" "$TRIVY" image --no-progress --severity HIGH,CRITICAL \
+              --ignore-unfixed --ignorefile /ignore.yaml --exit-code 1 "$img" || fail=1
+            echo "::endgroup::"
+          done
+          exit $fail

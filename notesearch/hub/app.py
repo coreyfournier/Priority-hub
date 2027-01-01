@@ -47,7 +47,7 @@ from .notes import NoteError, NoteStore
 from .ask import Ask
 from .priority import Priorities
 from .review import ReviewError, Reviews
-from .store import CONNECTOR_TYPES, SYSTEM_SETTINGS, HubDB, clean_item
+from .store import CONNECTOR_TYPES, INT_RANGES, SYSTEM_SETTINGS, HubDB, clean_item
 from .repos.hub import clean_sign_in
 from .tokens import PERMISSIONS, Tokens
 
@@ -760,7 +760,16 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
 
     async def admin_settings(request: Request):
         try:
-            settings = db.update_settings(await body_json(request), U(request))
+            changes = await body_json(request)
+            from .policy import FEATURES, Policy
+            for feature, (key, label) in FEATURES.items():  # a tool the policy doesn't allow can't be turned on
+                if changes.get(key) is True:
+                    ok, why = Policy(db).permitted(feature, U(request), {**db.settings(U(request)),
+                                                                         **{k: v for k, v in changes.items()
+                                                                            if k == "tool_policy"}})
+                    if not ok:
+                        return err(f"{label}: {why}", 403)
+            settings = db.update_settings(changes, U(request))
         except ValueError as e:
             return err(str(e))
         publisher.wake.set()
@@ -1233,6 +1242,77 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         S(request).ask.rate(request.path_params["ask_id"], b.get("rating"), str(b.get("note") or ""))
         return JSONResponse({"ok": True})
 
+    async def ask_approve(request):
+        """The person approves or declines a tool call Ask is waiting on (an MCP tool that changes something)."""
+        if request.headers.get("x-written-by"):
+            return err("only you can approve Ask's tool calls, on the Ask page", 403)
+        b = await body_json(request)
+        if not isinstance(b.get("approve"), bool):
+            return err("approve must be true or false")
+        out = S(request).ask.approve(request.path_params["ask_id"], b["approve"])
+        logged(request, "ask.approve" if b["approve"] else "ask.decline", request.path_params["ask_id"])
+        return JSONResponse(out)
+
+    # ------------------------------------------------------------ Ask tools: the policy, providers, sandbox, MCP
+
+    async def tools_get(request):
+        """Settings › Ask tools: what the person may turn on and has on, the search providers, the sandbox."""
+        from .policy import Policy
+        user, svc = U(request), S(request)
+        models = getattr(svc, "models", None)
+        sandbox = getattr(getattr(svc, "ask", None), "sandbox", None)
+        s = db.settings(user)
+        providers = await run_in_threadpool(models.search_providers) if models else {}
+        sb = await run_in_threadpool(sandbox.status) if sandbox else {"available": False, "runners": []}
+        admin = is_admin(request)
+        return JSONResponse({
+            "features": await run_in_threadpool(Policy(db).view, user), "providers": providers, "sandbox": sb,
+            "settings": {k: s.get(k) for k in ("web_search_provider", "tool_policy", "code_timeout_seconds",
+                                               "code_memory_mb", "code_max_output_kb", "code_runs_per_question",
+                                               "mcp_max_connections", "mcp_max_tools", "mcp_call_timeout",
+                                               "mcp_approval_minutes")},
+            "ranges": {k: list(v) for k, v in INT_RANGES.items() if k.startswith(("code_", "mcp_"))},
+            "admin": admin, "orgs": [{"id": o["id"], "name": o["name"]} for o in db.repo("orgs").orgs()] if admin else []})
+
+    def mcp_call(fn):
+        async def handler(request: Request):
+            if request.headers.get("x-written-by"):
+                return err("MCP connections are not available to Claude", 403)
+            conns = getattr(getattr(S(request), "ask", None), "mcp", None)
+            if conns is None:
+                return err("MCP connections are not configured", 503)
+            try:
+                return await fn(request, conns)
+            except ValueError as e:  # includes a locked vault
+                return err(str(e), 404 if "no such" in str(e) else 400)
+        return handler
+
+    async def mcp_list(request, conns):
+        return JSONResponse({"connections": await run_in_threadpool(conns.list)})
+
+    async def mcp_add(request, conns):
+        b = await body_json(request)
+        c = await run_in_threadpool(conns.add, str(b.get("name") or ""), str(b.get("url") or ""),
+                                    str(b.get("header") or "Authorization"), str(b.get("key") or ""),
+                                    str(b.get("transport") or "http"))
+        logged(request, "mcp.add", c["name"], c["url"])
+        return JSONResponse(c, 201)
+
+    async def mcp_update(request, conns):
+        b = await body_json(request)
+        c = await run_in_threadpool(conns.update, request.path_params["conn_id"], b)
+        logged(request, "mcp.update", c["name"], ", ".join(sorted(k for k in b if k != "key"))
+               + (" (key changed)" if b.get("key") else ""))
+        return JSONResponse(c)
+
+    async def mcp_refresh(request, conns):
+        return JSONResponse(await run_in_threadpool(conns.refresh, request.path_params["conn_id"]))
+
+    async def mcp_delete(request, conns):
+        await run_in_threadpool(conns.delete, request.path_params["conn_id"])
+        logged(request, "mcp.delete", request.path_params["conn_id"])
+        return JSONResponse({"ok": True})
+
     # ------------------------------------------------------------ Documents (written by Ask)
 
     def doc_call(fn):
@@ -1287,6 +1367,18 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
                                        "Content-Disposition": f"attachment; filename=\"{name}\"; filename*=UTF-8''{quoted}",
                                        "X-Content-Type-Options": "nosniff",
                                        "Content-Security-Policy": "default-src 'none'; sandbox"})
+
+    async def docs_file(request, docs):
+        """One file of a document: an image the page shows (PNG, JPEG, GIF, WebP) inline, anything else as a download.
+        Never run as a page (nosniff, a CSP that allows nothing)."""
+        f = await run_in_threadpool(docs.file, request.path_params["doc_id"], request.path_params["name"])
+        quoted = urllib.parse.quote(f["name"])
+        how = "inline" if f["shown"] else "attachment"
+        return Response(f["data"], headers={"Content-Type": f["mime"] if f["shown"] else "application/octet-stream",
+                                            "Cache-Control": "private, max-age=3600",
+                                            "Content-Disposition": f"{how}; filename=\"{f['name']}\"; filename*=UTF-8''{quoted}",
+                                            "X-Content-Type-Options": "nosniff",
+                                            "Content-Security-Policy": "default-src 'none'; sandbox"})
 
     async def set_sensitivity(request):
         try:
@@ -1648,12 +1740,20 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/ask/export", ask_call(ask_export), methods=["GET"]),
         Route("/ask/{ask_id}", ask_call(ask_thread), methods=["GET"]),
         Route("/ask/{ask_id}/rate", ask_call(ask_rate), methods=["POST"]),
+        Route("/ask/{ask_id}/approve", ask_call(ask_approve), methods=["POST"]),
+        Route("/tools", tools_get, methods=["GET"]),
+        Route("/mcp", mcp_call(mcp_list), methods=["GET"]),
+        Route("/mcp", mcp_call(mcp_add), methods=["POST"]),
+        Route("/mcp/{conn_id}", mcp_call(mcp_update), methods=["PATCH"]),
+        Route("/mcp/{conn_id}", mcp_call(mcp_delete), methods=["DELETE"]),
+        Route("/mcp/{conn_id}/refresh", mcp_call(mcp_refresh), methods=["POST"]),
         Route("/documents", doc_call(docs_list), methods=["GET"]),
         Route("/documents/{doc_id}", doc_call(docs_get), methods=["GET"]),
         Route("/documents/{doc_id}", doc_call(docs_rename), methods=["PATCH"]),
         Route("/documents/{doc_id}", doc_call(docs_delete), methods=["DELETE"]),
         Route("/documents/{doc_id}/restore", doc_call(docs_restore), methods=["POST"]),
         Route("/documents/{doc_id}/download/{fmt}", doc_call(docs_download), methods=["GET"]),
+        Route("/documents/{doc_id}/files/{name}", doc_call(docs_file), methods=["GET"]),
         Route("/notes", notes_call(notes_list), methods=["GET"]),
         Route("/notes", notes_call(notes_create), methods=["POST"]),
         Route("/notes/{note_id}", notes_call(notes_get), methods=["GET"]),
@@ -1879,6 +1979,10 @@ class People:
         documents = Documents(db, user=user)
         documents.on_change = lambda: self.events.publish(user, "documents")
         ask.documents = documents  # Ask writes and revises the person's documents
+        from .mcp_client import McpConnections
+        from .sandbox import EnricherSandbox
+        ask.sandbox = EnricherSandbox(self.enricher_url, self.llm_token, user)  # run_code (offload/runner)
+        ask.mcp = McpConnections(db, settings, user=user)  # the person's MCP servers
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
         from .digest import Digests
         digests = Digests(db, settings, self.enricher_url, self.llm_token, tz, names, user=user, models=models)

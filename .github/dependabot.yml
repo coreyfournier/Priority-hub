@@ -14,3 +14,20 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+  # the GPU machine's stack (offload/compose.yaml): SearXNG and the other pinned images
+  - package-ecosystem: docker-compose
+    directory: "/offload"
+    schedule:
+      interval: weekly
+  # the run_code sandbox and its runner: their base images and pinned Python libraries
+  - package-ecosystem: docker
+    directories: ["/offload/sandbox", "/offload/runner"]
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directories: ["/offload/sandbox", "/offload/runner"]
+    schedule:
+      interval: weekly
+    groups:
+      sandbox-libraries:
+        patterns: ["*"]

@@ -1,0 +1,2 @@
+# The sandbox runner (runner.py). Dependabot keeps this up to date.
+docker==7.2.0
