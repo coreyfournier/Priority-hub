@@ -60,7 +60,7 @@ services:
 
   # writes Basalt's config and API key, and downloads the model the first time; then exits
   basalt-setup:
-    image: python:3.12-slim
+    image: python:3.15-slim
     profiles: [basalt]
     restart: "no"
     environment:
@@ -120,7 +120,7 @@ services:
               capabilities: [gpu]
 
   state-setup:   # Docker makes ./state as root; the agent (65534) writes last-job there
-    image: python:3.12-slim
+    image: python:3.15-slim
     restart: "no"
     command: ["chown", "65534:65534", "/state"]
     cap_drop: [ALL]
@@ -130,7 +130,7 @@ services:
       - ./state:/state
 
   agent:
-    image: python:3.12-slim
+    image: python:3.15-slim
     container_name: notesearch-offload-agent
     restart: unless-stopped
     depends_on:
