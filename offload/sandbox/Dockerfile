@@ -1,7 +1,7 @@
 # The run_code sandbox: one short Python script per container, started by the runner (offload/runner) with no
 # network, a read-only system, capped memory, time and processes, and no rights. Built by the runner on the GPU
 # machine (again every week, without the cache, so system security fixes come in) and by the weekly scan on GitHub.
-FROM python:3.13.13-slim
+FROM python:3.15.3-slim
 
 # the system's security fixes at every build
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
