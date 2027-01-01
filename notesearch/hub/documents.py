@@ -1,14 +1,20 @@
 """Documents: what Ask writes for the user, kept per person with every version, previewed and downloaded.
 
 A document is Markdown. It is cleaned when it is saved, so nothing stored can run or load anything when it is shown or
-opened elsewhere: HTML tags are removed (outside code blocks), images become plain links (an image loads by itself, and
-its address could carry data out), and links keep only http(s) and mailto addresses. The page shows documents through
-the same renderer as notes, which builds the page from text and never inserts HTML.
+opened elsewhere: HTML tags are removed (outside code blocks), images from elsewhere become plain links (an image
+loads by itself, and its address could carry data out; the document's own files are shown, see Files below), and
+links keep only http(s), mailto and the document's own files. The page shows documents through the same renderer as
+notes, which builds the page from text and never inserts HTML.
 
 Downloads are made here from the cleaned text: Markdown, plain text, and CSV (one table of the document; a cell that
 starts with = + - @ is prefixed with ' so a spreadsheet never runs it as a formula). They are sent as attachments with
 nosniff and a CSP that allows nothing, so a browser never runs one as a page. PDF is the browser's Print on the
 preview.
+
+Files: a document can carry files (an image or spreadsheet Ask's run_code made). Its text refers to them as
+files/<name>: an image ![alt](files/qr.png) is shown, a link [the sheet](files/data.xlsx) downloads. Those addresses are
+on the hub itself, so showing one sends nothing anywhere. Only PNG, JPEG, GIF and WebP are shown in the page; every other
+file is only offered as a download (never shown or run as a page).
 
 Search gets each document's summary (written by Ask from the conversation that made it) followed by the current
 version's full text.
@@ -43,10 +49,25 @@ _IMAGE = re.compile(r"!\[([^\]]*)\]" + _TARGET)
 _LINK = re.compile(r"(?<!!)\[([^\]]*)\]" + _TARGET)
 _REF_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+).*$")
 _SAFE_URL = re.compile(r"^(https?://[^\s\"'<>`]+|mailto:[^\s\"'<>`]+)$", re.I)
+FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,99}")
+_FILE_REF = re.compile(r"^files/([A-Za-z0-9][A-Za-z0-9._\-]{0,99})$")
+SHOWN_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+MAX_FILE = 10 * 1024 * 1024
+MAX_FILES = 20
 
 
 def _safe_url(url: str) -> bool:
     return bool(_SAFE_URL.match(url.strip()))
+
+
+def _own_file(url: str) -> bool:
+    """files/<name>: one of the document's own files (served by the hub)."""
+    return bool(_FILE_REF.match(url.strip()))
+
+
+def file_refs(md: str) -> set[str]:
+    """The names of the files a document's text refers to (files/<name>)."""
+    return set(re.findall(r"\]\(\s*<?files/([A-Za-z0-9][A-Za-z0-9._\-]{0,99})>?\s*\)", md or ""))
 
 
 def clean_text(text: str, limit: int) -> str:
@@ -80,9 +101,11 @@ def clean_markdown(md: str, limit: int = MAX_BODY) -> str:
             continue
         line = re.sub(r"<((?:https?://|mailto:)[^<>\s]+)>", r"\1", line)  # an autolink stays as its bare address
         line = _OPEN.sub("< ", _TAG.sub("", line))
-        line = _IMAGE.sub(lambda m: f"[{m.group(1) or 'image'}]({m.group(2)})" if _safe_url(m.group(2))
+        line = _IMAGE.sub(lambda m: f"![{m.group(1)}]({m.group(2)})" if _own_file(m.group(2))
+                          else f"[{m.group(1) or 'image'}]({m.group(2)})" if _safe_url(m.group(2))
                           else (m.group(1) or ""), line)
-        line = _LINK.sub(lambda m: f"[{m.group(1)}]({m.group(2)})" if _safe_url(m.group(2)) else m.group(1), line)
+        line = _LINK.sub(lambda m: f"[{m.group(1)}]({m.group(2)})" if _safe_url(m.group(2)) or _own_file(m.group(2))
+                         else m.group(1), line)
         ref = _REF_DEF.match(line)
         if ref and not _safe_url(ref.group(1)):
             continue
@@ -262,8 +285,35 @@ class Documents:
             v = d["version"] if version is None else int(version)
             body = self._body(doc_id, v)
             versions = self.docs.versions(self.user, doc_id)
+            files = self.docs.files(self.user, doc_id)
         return {**{k: d[k] for k in ("id", "title", "summary", "ask_id", "version", "created", "updated")},
-                "shown_version": v, "body": body, "tables": len(tables(body)), "versions": versions}
+                "shown_version": v, "body": body, "tables": len(tables(body)), "versions": versions,
+                "files": [{**f, "shown": f["mime"] in SHOWN_TYPES} for f in files]}
+
+    def attach(self, doc_id: str, name: str, data: bytes, mime: str) -> dict:
+        """Adds a file to a document (or replaces the one with that name)."""
+        name = str(name or "").strip()
+        if not FILE_NAME.fullmatch(name):
+            raise ValueError(f"a file name is letters, digits, . _ and - (not {name[:60]!r})")
+        if len(data) > MAX_FILE:
+            raise ValueError(f"{name} is too large (at most {MAX_FILE // 1048576} MB)")
+        with self.lock:
+            self._row(doc_id)
+            have = {f["name"] for f in self.docs.files(self.user, doc_id)}
+            if name not in have and len(have) >= MAX_FILES:
+                raise ValueError(f"a document holds at most {MAX_FILES} files")
+            self.docs.put_file(self.user, doc_id, name, str(mime or "application/octet-stream")[:100], bytes(data),
+                               self.now())
+        self._changed()
+        return {"name": name, "mime": mime, "size": len(data)}
+
+    def file(self, doc_id: str, name: str) -> dict:
+        """{name, mime, size, data, shown}: one file of a document."""
+        self._row(doc_id)
+        f = self.docs.file(self.user, doc_id, str(name or ""))
+        if not f:
+            raise ValueError(f"no such file: {name}")
+        return {**f, "shown": f["mime"] in SHOWN_TYPES}
 
     def list(self, q: str = "", limit: int = 50, offset: int = 0) -> dict:
         rows, total = self.docs.search(self.user, q.split()[:8], max(1, min(limit, 200)), max(0, offset))

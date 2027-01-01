@@ -1,0 +1,18 @@
+# SearXNG for NoteSearch's Ask (offload/compose.yaml, profile "searxng"). The NAS enricher asks it for JSON results
+# when Settings › Ask tools › web search uses SearXNG. Everything not set here is SearXNG's default.
+use_default_settings: true
+
+general:
+  instance_name: "NoteSearch search"
+
+search:
+  safe_search: 0
+  formats: [html, json]   # json: what the enricher reads
+
+server:
+  # replaced by the SEARXNG_SECRET environment variable (set it in .env)
+  secret_key: "set-SEARXNG_SECRET-in-env"
+  limiter: false          # one household on the LAN; no bot protection needed
+  public_instance: false
+  image_proxy: false
+  method: "GET"

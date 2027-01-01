@@ -17,6 +17,9 @@ class DocumentRepository(Protocol):
     def delete(self, user: int, doc_id: str) -> None: ...
     def search(self, user: int, words: list[str], limit: int, offset: int) -> tuple[list[dict], int]: ...
     def for_snapshot(self, user: int) -> list[dict]: ...  # id, title, summary, created, updated, body (current)
+    def put_file(self, user: int, doc_id: str, name: str, mime: str, data: bytes, at: float) -> None: ...  # replaces
+    def files(self, user: int, doc_id: str) -> list[dict]: ...  # name, mime, size, created
+    def file(self, user: int, doc_id: str, name: str) -> dict | None: ...  # name, mime, size, data
 
 
 SCHEMA = """
@@ -40,6 +43,16 @@ CREATE TABLE IF NOT EXISTS document_versions (
     ask_id   TEXT NOT NULL DEFAULT '',
     created  REAL NOT NULL,
     PRIMARY KEY (user_id, doc_id, version)
+);
+CREATE TABLE IF NOT EXISTS document_files (    -- files a document shows or offers (e.g. what Ask's run_code made)
+    user_id  INTEGER NOT NULL,
+    doc_id   TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    mime     TEXT NOT NULL,
+    size     INTEGER NOT NULL,
+    data     BLOB NOT NULL,
+    created  REAL NOT NULL,
+    PRIMARY KEY (user_id, doc_id, name)
 );
 """
 
@@ -88,6 +101,7 @@ class SqliteDocuments:
     def delete(self, user: int, doc_id: str) -> None:
         with self.db.tx() as c:
             c.execute("DELETE FROM document_versions WHERE user_id = ? AND doc_id = ?", (user, doc_id))
+            c.execute("DELETE FROM document_files WHERE user_id = ? AND doc_id = ?", (user, doc_id))
             c.execute("DELETE FROM documents WHERE user_id = ? AND id = ?", (user, doc_id))
 
     def search(self, user: int, words: list[str], limit: int, offset: int) -> tuple[list[dict], int]:
@@ -108,3 +122,17 @@ class SqliteDocuments:
         return self.db.rows("SELECT d.id, d.title, d.summary, d.created, d.updated, coalesce(v.body, '') AS body "
                             "FROM documents d LEFT JOIN document_versions v ON v.user_id = d.user_id AND "
                             "v.doc_id = d.id AND v.version = d.version WHERE d.user_id = ?", (user,))
+
+    def put_file(self, user: int, doc_id: str, name: str, mime: str, data: bytes, at: float) -> None:
+        self.db.run("INSERT INTO document_files (user_id, doc_id, name, mime, size, data, created) VALUES "
+                    "(?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, doc_id, name) DO UPDATE SET mime = excluded.mime, "
+                    "size = excluded.size, data = excluded.data, created = excluded.created",
+                    (user, doc_id, name, mime, len(data), data, at))
+
+    def files(self, user: int, doc_id: str) -> list[dict]:
+        return self.db.rows("SELECT name, mime, size, created FROM document_files WHERE user_id = ? AND doc_id = ? "
+                            "ORDER BY name", (user, doc_id))
+
+    def file(self, user: int, doc_id: str, name: str) -> dict | None:
+        return self.db.row("SELECT name, mime, size, data FROM document_files WHERE user_id = ? AND doc_id = ? AND "
+                           "name = ?", (user, doc_id, name))

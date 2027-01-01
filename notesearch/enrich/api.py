@@ -1,8 +1,13 @@
 """Admin REST API of the enricher. Every route except /health needs 'Authorization: Bearer <ADMIN_TOKEN>' (the
 enricher's admin token: settings, prices, keys), apart from /agent/* (AGENT_TOKEN), POST and GET /broker/jobs (also
 BROKER_TOKEN: other projects' AI jobs for the GPU PC), /llm/* (also LLM_TOKEN: model calls only, for the hub) and
-/setup/cloud-key (a one-time code from POST /setup/code)."""
+/setup/cloud-key (a one-time code from POST /setup/code).
+
+Code jobs (the hub's run_code) have their own queue: POST /llm/run_code queues a script, the sandbox runner on the GPU
+machine takes it from /agent/sandbox/claim and answers on /agent/sandbox/result (AGENT_TOKEN). The GPU agent never
+sees them, and the runner never sees AI jobs."""
 import hmac
+import json
 import logging
 import os
 import re
@@ -23,7 +28,8 @@ from starlette.routing import Route
 
 from .. import users
 from .db import DEFAULTS, EnrichDB
-from .ollama import CONTEXT_RANGE, as_user
+from . import websearch
+from .ollama import CONTEXT_RANGE, AgentQueue, OllamaError, Unreachable, as_user
 from .worker import Worker
 
 
@@ -144,9 +150,15 @@ def _agent_info(info: dict | None) -> dict | None:
     return out
 
 
+CODE_LIMITS = {"timeout": (5, 300), "memory_mb": (128, 4096), "max_output_kb": (64, 20480)}
+MAX_CODE = 60_000
+
+
 def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list[dict],
-              agent_token: str = "", today=None, broker_token: str = "", llm_token: str = "") -> Starlette:
+              agent_token: str = "", today=None, broker_token: str = "", llm_token: str = "",
+              sandbox: AgentQueue | None = None) -> Starlette:
     today = today or (lambda: datetime.now().date())
+    sandbox = sandbox or AgentQueue()  # code jobs for the sandbox runner (a queue of its own)
     expected = f"Bearer {token}".encode()
     expected_llm = f"Bearer {llm_token}".encode() if llm_token else None
     expected_agent = f"Bearer {agent_token}".encode() if agent_token else None
@@ -342,22 +354,99 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         return JSONResponse({"endpoints": await run_in_threadpool(worker.ollama.summary)})
 
     async def llm_web_search(request: Request):
-        """A web search for the hub's Ask (Gemini's Google Search tool), on a named endpoint, metered."""
+        """A web search for the hub's Ask: Google (Gemini's Google Search tool, on a named endpoint, metered), SearXNG or
+        Tavily (websearch.py), as the request's provider says."""
         try:
             b = await request.json()
             if not isinstance(b, dict) or not isinstance(b.get("query"), str) or not b["query"].strip():
                 raise ValueError("query is required")
             if len(b["query"]) > 2000:
                 raise ValueError("query is too long")
+            provider = str(b.get("provider") or "google")
+            if provider not in ("google", "searxng", "tavily"):
+                raise ValueError("provider must be google, searxng or tavily")
         except ValueError as e:
             return JSONResponse({"error": str(e)}, 400)
         user = users.parse(request.headers.get(users.HEADER)) or 0
         try:
-            r = await run_in_threadpool(as_user, user, worker.ollama.web_search_on, str(b.get("endpoint") or "cloud"),
-                                        b["query"].strip(), str(b.get("model") or ""))
+            if provider == "searxng":
+                r = await run_in_threadpool(websearch.searxng, b["query"].strip())
+            elif provider == "tavily":
+                r = await run_in_threadpool(websearch.tavily, b["query"].strip())
+            else:
+                r = await run_in_threadpool(as_user, user, worker.ollama.web_search_on,
+                                            str(b.get("endpoint") or "cloud"), b["query"].strip(),
+                                            str(b.get("model") or ""))
         except Exception as e:  # unavailable endpoint, not Gemini, spending limit, provider error
             return JSONResponse({"error": str(e)[:500]}, 503)
         return JSONResponse(r)
+
+    async def llm_search_providers(request: Request):
+        """Which web search providers can be used: Google (a Gemini endpoint with a key), SearXNG, Tavily."""
+        google = any(hasattr(e, "web_search") and getattr(e, "api_key", "")
+                     and str(getattr(e, "base_url", "")).startswith("https://generativelanguage.googleapis.com/")
+                     for e in worker.ollama.endpoints)
+        return JSONResponse({"providers": {"google": google, **websearch.configured()}})
+
+    async def llm_run_code(request: Request):
+        """A Python script for the sandbox runner (the hub's run_code). Waits for the answer."""
+        try:
+            b = await request.json()
+            if not isinstance(b, dict) or not isinstance(b.get("code"), str) or not b["code"].strip():
+                raise ValueError("code is required")
+            if len(b["code"]) > MAX_CODE:
+                raise ValueError(f"code is longer than {MAX_CODE} characters")
+            limits = {}
+            for k, (lo, hi) in CODE_LIMITS.items():
+                v = b.get(k)
+                if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+                    raise ValueError(f"{k} must be a whole number from {lo} to {hi}")
+                limits[k] = v
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, 400)
+        user = users.parse(request.headers.get(users.HEADER)) or 0
+        payload = {"kind": "python", "model": "python", "code": b["code"], **limits}
+        try:
+            raw = await run_in_threadpool(sandbox.run, payload, limits["timeout"] + 90, f"hub user {user}", "run_code",
+                                          None, None, True)
+        except Unreachable as e:
+            msg = "no sandbox runner is taking jobs" if "no agent" in str(e) else str(e)
+            return JSONResponse({"error": msg}, 503)
+        except OllamaError as e:
+            return JSONResponse({"error": str(e)[:500]}, 502)
+        try:
+            return JSONResponse(json.loads(raw))
+        except ValueError:
+            return JSONResponse({"error": "the sandbox runner sent an answer that isn't JSON"}, 502)
+
+    async def llm_sandbox(request: Request):
+        """Whether a sandbox runner is checking in, and what it says about itself (no addresses)."""
+        d = sandbox.describe()
+        return JSONResponse({"available": sandbox.alive(),
+                             "runners": [{"name": n, **{k: v for k, v in info.items() if k != "running"}}
+                                         for n, info in d["agent_details"].items()],
+                             "pending": d["pending_jobs"], "running": d["running_jobs"]})
+
+    async def sandbox_claim(request: Request):
+        """Long poll for the sandbox runner: the next code job, or 204."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        runner = str(body.get("name") or request.client.host)[:64]
+        info = body.get("info") if isinstance(body.get("info"), dict) else None
+        if info:  # what the runner says about itself: its version and when its image was built
+            info = {k: str(v)[:120] for k, v in info.items() if k in ("version", "engine")}
+        job = await run_in_threadpool(sandbox.claim, runner, 25, info)
+        return JSONResponse(job) if job else Response(status_code=204)
+
+    async def sandbox_result(request: Request):
+        body = await request.json()
+        runner = str(body.get("name") or request.client.host)[:64]
+        result = body.get("result")
+        response = json.dumps(result) if isinstance(result, dict) else None
+        ok = sandbox.complete(runner, str(body.get("id")), response, body.get("error"), "python")
+        return JSONResponse({"accepted": ok}, 200 if ok else 404)
 
     async def agent_claim(request: Request):
         """Long poll for remote agents: returns the next AI job, or 204 when none arrived within ~25 seconds."""
@@ -578,6 +667,9 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         Route("/cloud/monthly", get_cloud_monthly, methods=["GET"]),
         Route("/llm/generate", llm_generate, methods=["POST"]),
         Route("/llm/web_search", llm_web_search, methods=["POST"]),
+        Route("/llm/web_search", llm_search_providers, methods=["GET"]),
+        Route("/llm/run_code", llm_run_code, methods=["POST"]),
+        Route("/llm/sandbox", llm_sandbox, methods=["GET"]),
         Route("/llm/endpoints", llm_endpoints, methods=["GET"]),
         Route("/status", status),
         Route("/enrichers/{name}/reprocess", reprocess, methods=["POST"]),
@@ -593,6 +685,8 @@ def build_app(edb: EnrichDB, worker: Worker, token: str, default_endpoints: list
         Route("/broker/pause", broker_pause, methods=["POST"]),
         Route("/agent/claim", agent_claim, methods=["POST"]),
         Route("/agent/result", agent_result, methods=["POST"]),
+        Route("/agent/sandbox/claim", sandbox_claim, methods=["POST"]),
+        Route("/agent/sandbox/result", sandbox_result, methods=["POST"]),
     ])
 
     async def auth(scope, receive, send):

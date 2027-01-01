@@ -333,8 +333,13 @@ class SqliteHub:
                     not isinstance(value, list) or not all(isinstance(v, str) and len(v) <= 80 for v in value)):
                 raise ValueError(f"{key} must be a list of short texts")
             if key in ("priority_ai", "priority_summary", "ask_web_search", "focus_notify_details",
-                       "signin_create_people") and not isinstance(value, bool):
+                       "signin_create_people", "ask_run_code", "ask_mcp") and not isinstance(value, bool):
                 raise ValueError(f"{key} must be true or false")
+            if key == "web_search_provider" and value not in ("google", "searxng", "tavily"):
+                raise ValueError("web_search_provider must be google, searxng or tavily")
+            if key == "tool_policy":
+                from ..policy import check_policy
+                changes[key] = check_policy(value)
             if key == "review_sources":
                 if not isinstance(value, dict) or not set(value) <= set(HUB_DEFAULTS["review_sources"]) or \
                         not all(isinstance(v, bool) for v in value.values()):

@@ -31,7 +31,7 @@ def ok(cond, what, detail=""):
 dirty = """# Plan
 <script>alert(1)</script> one <b>two</b> <https://example.com/x> a<b <img src=x onerror=alert(1)
 <SCRIPT
-![pic](https://img.example/p?d=secret) ![local](files/a.png)
+![pic](https://img.example/p?d=secret) ![local](files/a.png) ![up](../files/b.png) ![rel](other/c.png)
 [ok](https://example.com/a_(b)) [bad](javascript:alert(1)) [data](data:text/html,xx) [mail](mailto:a@example.com)
 [r]: javascript:alert(1)
 <!-- hidden
@@ -53,8 +53,10 @@ outside = c.split("```")[0]
 ok("<script" not in outside.lower() and "<img" not in outside and "<b>" not in outside and "<iframe" not in outside,
    "no HTML tags outside code", outside)
 ok("< img src=x" in outside and "a< b" in outside, "an unclosed tag can't start one", outside)
-ok("![" not in c, "no images: they'd load by themselves", c)
-ok("[pic](https://img.example/p?d=secret)" in c and "local" in c and "files/a.png" not in c, "images become links or text")
+ok(c.count("![") == 1 and "![local](files/a.png)" in c,
+   "the only image kept is the document's own file (files/<name>): others would load from elsewhere", c)
+ok("[pic](https://img.example/p?d=secret)" in c and "../files" not in c and "other/c.png" not in c,
+   "other images become links or text", c)
 ok("javascript:" not in c and "data:" not in c, "no script or data addresses", c)
 ok("[ok](https://example.com/a_(b))" in c and "[mail](mailto:a@example.com)" in c and "bad data" in c, "safe links kept", c)
 ok("hidden" not in c and "comment" not in c, "comments removed")

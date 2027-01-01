@@ -108,7 +108,21 @@ HUB_DEFAULTS = {
     "report_week_pct": 20,         # ... or this much vs the report a week earlier
     "ask_model": "gemini-3.5-flash",   # the Ask agent's model (on review_endpoint; metered)
     "ask_max_steps": 8,                # tool calls per question before it must answer
-    "ask_web_search": False,           # let Ask search the public web (Gemini's Google Search; metered per search)
+    "ask_web_search": False,           # let Ask search the public web (the provider below; your own choice)
+    # Ask's extra tools (hub/policy.py, hub/sandbox.py, hub/mcp_client.py): each person turns them on for themselves,
+    # where tool_policy lets them
+    "ask_run_code": False,             # Ask may run short Python scripts in the sandbox (no network; files go to documents)
+    "ask_mcp": False,                  # Ask may use the MCP connections you add (Settings › Ask tools)
+    "tool_policy": {},                 # feature -> {"default": anyone|admins|nobody, "orgs": {org id: anyone|nobody}}
+    "web_search_provider": "google",   # google (Gemini, metered), searxng (self-hosted, free) or tavily (free tier)
+    "code_timeout_seconds": 60,        # how long one run_code script may run
+    "code_memory_mb": 512,             # its memory
+    "code_max_output_kb": 5120,        # the files and output it may return, in all
+    "code_runs_per_question": 5,       # run_code calls in one question
+    "mcp_max_connections": 10,         # MCP connections each person may add
+    "mcp_max_tools": 20,               # MCP tools offered to Ask in one question (each costs context)
+    "mcp_call_timeout": 60,            # seconds one MCP tool call may take
+    "mcp_approval_minutes": 10,        # how long Ask waits for you to approve a tool that changes something
     "agent_hub_url": "",           # the hub's address as the push agents' computer reaches it (filled into their prompts)
     "teams_channels": [],          # Teams channels the Teams agent copies (alert channels: only alerts count in Focus)
     "my_names": [],                # names meetings use for you (next steps owned by these are yours); empty: OWNER_NAMES
@@ -116,10 +130,15 @@ HUB_DEFAULTS = {
 }
 # settings shared by everyone (stored under user 0): which models and endpoints run, and how the hub is reached.
 # Only an admin changes them. Every other setting is each person's own.
-INT_RANGES: dict[str, tuple[int, int]] = {}  # whole-number settings modules add: key -> (minimum, maximum)
+# whole-number settings: key -> (minimum, maximum); modules add theirs
+INT_RANGES: dict[str, tuple[int, int]] = {
+    "code_timeout_seconds": (5, 300), "code_memory_mb": (128, 4096), "code_max_output_kb": (64, 20480),
+    "code_runs_per_question": (1, 20), "mcp_max_connections": (0, 50), "mcp_max_tools": (1, 60),
+    "mcp_call_timeout": (5, 300), "mcp_approval_minutes": (1, 60),
+}
 SYSTEM_SETTINGS = {"review_endpoint", "review_model", "planner_model", "ask_model", "ask_max_steps", "watch_minutes",
                    "agent_hub_url", "coding_endpoint", "coding_model", "index_note_station",
-                   "signin_create_people"}
+                   "signin_create_people", "tool_policy", "web_search_provider", *INT_RANGES}
 
 
 

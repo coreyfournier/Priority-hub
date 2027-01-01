@@ -1205,7 +1205,7 @@ function flash(el, text, ok = true) {
   if (ok) setTimeout(() => { if (el.textContent === text) el.textContent = ""; }, 4000);
 }
 
-const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["orgs", "Organizations"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["homeassistant", "Home Assistant"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
+const ADMIN_SECTIONS = [["sources", "Sources and repositories"], ["orgs", "Organizations"], ["system", "System"], ["ai", "AI models"], ["spend", "Spending and prices"], ["agents", "Push agents"], ["tokens", "Tokens"], ["tools", "Ask tools"], ["homeassistant", "Home Assistant"], ["storage", "Storage"], ["display", "Display"], ["time", "Time"], ["you", "You"]];
 const ADMIN_ONLY = new Set(["ai", "spend", "storage", "system"]);  // shared by everyone: the admin's to manage
 
 async function viewAdmin() {
@@ -1227,6 +1227,7 @@ async function viewAdmin() {
   if (section === "orgs") return root.replaceChildren(nav, ...(await orgsCards()));
   if (section === "system") return root.replaceChildren(nav, await systemCard(root, nav));
   if (section === "homeassistant") return root.replaceChildren(nav, await homeAssistantCard());
+  if (section === "tools") return root.replaceChildren(nav, ...(await askToolsCards()));
   let config, endpoints, cloud, status, models;
   try {
     [config, endpoints, cloud, status] = await Promise.all([
@@ -1240,6 +1241,154 @@ async function viewAdmin() {
     root.replaceChildren(nav, modelsCard(config, status, cloudEp, cloudList), hubCard, endpointsCard(endpoints.endpoints, cloudList));
   }
   else root.replaceChildren(nav, spendCard(cloud), await monthlySpendCard(), pricesCard(cloud, cloudEp, cloudList));
+}
+
+// ---------------------------------------------------------------- Settings › Ask tools
+
+const TOOL_HELP = {
+  web_search: "Ask may search the public web for what isn't in your data (a vendor's features, documentation, public facts) and cite the pages. Ask is told to keep names and internal details out of the searches.",
+  run_code: "Ask may write and run short Python scripts in a sandbox on the GPU machine: no network and none of your data. For a QR code, a chart, a spreadsheet or a calculation; the files it makes go into the document it writes.",
+  mcp: "Ask may use the tools of the MCP servers you connect below. A tool that changes something waits for you to approve each call on the Ask page.",
+};
+const PROVIDER_LABEL = { google: "Google, through Gemini ($0.014 per search, plus the model)", searxng: "SearXNG on the GPU machine (free)", tavily: "Tavily (free tier: about 1,000 searches a month)" };
+const TOOL_LIMITS = [["code_timeout_seconds", "run_code: seconds a script may run"], ["code_memory_mb", "run_code: memory (MB)"],
+  ["code_max_output_kb", "run_code: files and output it may return (KB)"], ["code_runs_per_question", "run_code: runs in one question"],
+  ["mcp_max_connections", "MCP: connections each person may add"], ["mcp_max_tools", "MCP: tools offered in one question (each costs context)"],
+  ["mcp_call_timeout", "MCP: seconds a tool call may take"], ["mcp_approval_minutes", "MCP: minutes Ask waits for your approval"]];
+
+async function askToolsCards() {
+  let t;
+  try { t = await api(`${HUB}/tools`); } catch (err) { return [card("Ask tools", "", h("div", { class: "error" }, err.message))]; }
+  const note = h("span", { class: "save-note" });
+  const rows = Object.entries(t.features).map(([k, f]) => {
+    const box = h("input", { type: "checkbox", checked: f.on, disabled: !f.permitted && !f.on });
+    box.addEventListener("change", async () => {
+      try { await send("PATCH", `${HUB}/admin/settings`, { [f.setting]: box.checked }); flash(note, "Saved"); }
+      catch (err) { box.checked = !box.checked; flash(note, err.message, false); }
+    });
+    let status = null;
+    if (k === "web_search") {
+      const p = t.settings.web_search_provider;
+      status = `Searches go to ${PROVIDER_LABEL[p] || p}${t.providers[p] === false ? ", which isn't set up yet: searches fail until it is" : ""}.`;
+    }
+    if (k === "run_code") status = t.sandbox.available ? `Sandbox ready${t.sandbox.runners[0]?.engine ? ` (${t.sandbox.runners[0].engine})` : ""}.`
+      : "No sandbox runner is checking in: run_code fails until one does.";
+    return h("tr", null,
+      h("td", null, h("div", { class: "op" }, f.label), h("div", { class: "muted small" }, TOOL_HELP[k] || ""),
+        status ? h("div", { class: "small" }, status) : null,
+        f.permitted ? null : h("div", { class: "small" }, h("span", { class: "badge warn" }, "not available"), ` ${f.why}`)),
+      h("td", { class: "c" }, box));
+  });
+  const cards = [card("Ask tools", "Extra tools Ask can use in your questions. Each one is your own choice; an admin decides who may turn them on.",
+    h("table", { class: "grid" }, h("thead", null, h("tr", null, h("th", null, "Tool"), h("th", null, "On"))), h("tbody", null, rows)),
+    h("div", { class: "row" }, note))];
+  if (t.admin) cards.push(toolsAdminCard(t));
+  cards.push(await mcpCard());
+  return cards;
+}
+
+function toolsAdminCard(t) {
+  const s = t.settings, note = h("span", { class: "save-note" });
+  const policy = s.tool_policy || {};
+  const features = Object.entries(t.features);
+  const sels = Object.fromEntries(features.map(([k]) => [k, h("select", null, [["anyone", "Anyone"], ["admins", "Admins only"], ["nobody", "Nobody"]]
+    .map(([v, l]) => h("option", { value: v, selected: (policy[k]?.default || "anyone") === v }, l)))]));
+  const orgSels = {};
+  const orgTable = t.orgs.length ? h("table", { class: "grid" },
+    h("thead", null, h("tr", null, h("th", null, "Organization"), features.map(([, f]) => h("th", null, f.label)))),
+    h("tbody", null, t.orgs.map(o => h("tr", null, h("td", null, o.name || `Organization ${o.id}`), features.map(([k]) => {
+      const sel = h("select", null, [["", "The default"], ["anyone", "Anyone"], ["nobody", "Nobody"]]
+        .map(([v, l]) => h("option", { value: v, selected: (policy[k]?.orgs?.[o.id] || "") === v }, l)));
+      (orgSels[k] ||= {})[o.id] = sel;
+      return h("td", null, sel);
+    })))))
+    : h("p", { class: "muted small" }, "No organizations yet: the defaults apply to everyone.");
+  const provider = h("select", null, Object.entries(PROVIDER_LABEL).map(([v, l]) =>
+    h("option", { value: v, selected: s.web_search_provider === v }, l + (t.providers[v] ? "" : " (not set up)"))));
+  const nums = {};
+  const limits = TOOL_LIMITS.map(([k, label]) => {
+    const r = t.ranges[k] || [0, 100000];
+    nums[k] = h("input", { type: "number", min: r[0], max: r[1], value: s[k], style: "width:7em" });
+    return h("tr", null, h("td", null, label, h("div", { class: "muted small" }, `${r[0]} to ${r[1]}`)), h("td", null, nums[k]));
+  });
+  const save = async () => {
+    const out = {};
+    for (const [k] of features) {
+      const orgs = {};
+      for (const [id, sel] of Object.entries(orgSels[k] || {})) if (sel.value) orgs[id] = sel.value;
+      out[k] = { default: sels[k].value, orgs };
+    }
+    const changes = { tool_policy: out, web_search_provider: provider.value };
+    for (const [k, el] of Object.entries(nums)) changes[k] = Number(el.value);
+    try { await send("PATCH", `${HUB}/admin/settings`, changes); flash(note, "Saved"); } catch (err) { flash(note, err.message, false); }
+  };
+  return card("Ask tools: who may, and the limits", "Shared by everyone; only an admin changes these. A rule for an organization replaces the default for its members (Nobody wins when two of a person's organizations disagree).",
+    h("table", { class: "grid" }, h("thead", null, h("tr", null, h("th", null, "Tool"), h("th", null, "Who may turn it on"))),
+      h("tbody", null, features.map(([k, f]) => h("tr", null, h("td", null, f.label), h("td", null, sels[k]))))),
+    h("h3", null, "By organization"), orgTable,
+    h("div", { class: "row" }, h("label", null, "Web search goes to ", provider)),
+    h("table", { class: "grid" }, h("thead", null, h("tr", null, h("th", null, "Limit"), h("th", null, "Value"))), h("tbody", null, limits)),
+    h("div", { class: "row" }, h("button", { class: "btn primary small", onclick: save }, "Save"), note));
+}
+
+async function mcpCard() {
+  let r;
+  try { r = await api(`${HUB}/mcp`); } catch (err) { return card("MCP connections", "", h("div", { class: "error" }, err.message)); }
+  const list = h("div");
+  const reload = async () => draw((await api(`${HUB}/mcp`)).connections);
+  const connBox = c => {
+    const note = h("span", { class: "save-note" });
+    const enabled = h("input", { type: "checkbox", checked: c.enabled });
+    enabled.addEventListener("change", async () => {
+      try { await send("PATCH", `${HUB}/mcp/${c.id}`, { enabled: enabled.checked }); flash(note, "Saved"); }
+      catch (err) { enabled.checked = !enabled.checked; flash(note, err.message, false); }
+    });
+    const boxes = c.tools.map(tl => {
+      const b = h("input", { type: "checkbox", checked: c.allowed.includes(tl.name) });
+      return [tl.name, b, h("label", { class: "mcp-tool" }, b, " ", h("b", null, tl.name), " ",
+        tl.read_only ? h("span", { class: "badge okb" }, "read-only") : h("span", { class: "badge warn" }, "changes things: you approve each call"),
+        tl.description ? h("div", { class: "muted small" }, tl.description) : null)];
+    });
+    const act = (label, fn, cls = "btn small") => h("button", { class: cls, type: "button", onclick: async () => {
+      try { await fn(); } catch (err) { flash(note, err.message, false); }
+    } }, label);
+    const key = h("input", { type: "password", autocomplete: "off", size: 18, placeholder: c.has_key ? "key saved; type to replace" : "key (optional)" });
+    return h("div", { class: "mcp-conn" },
+      h("div", { class: "row" }, h("b", null, c.name), h("span", { class: "muted small" }, ` ${c.url} · ${c.transport === "sse" ? "SSE" : "streamable HTTP"}`),
+        h("span", { class: "grow" }), h("label", { class: "inline" }, enabled, " on")),
+      c.error ? h("div", { class: "error small" }, `Couldn't read its tools: ${c.error}`)
+        : h("div", { class: "muted small" }, `${c.tools.length} tool(s)${c.refreshed ? `, read ${fmtDateTime(c.refreshed)}` : ""}`),
+      ...boxes.map(x => x[2]),
+      h("div", { class: "row wrap" },
+        c.tools.length ? act("Save tools", async () => {
+          await send("PATCH", `${HUB}/mcp/${c.id}`, { allowed: boxes.filter(x => x[1].checked).map(x => x[0]) }); flash(note, "Saved");
+        }, "btn small primary") : null,
+        act("Read tools again", async () => { note.textContent = "Reading…"; await send("POST", `${HUB}/mcp/${c.id}/refresh`, {}); await reload(); }),
+        key, act("Save key", async () => { if (key.value) { await send("PATCH", `${HUB}/mcp/${c.id}`, { key: key.value }); await reload(); } }),
+        c.has_key ? act("Remove key", async () => { await send("PATCH", `${HUB}/mcp/${c.id}`, { clear_key: true }); await reload(); }) : null,
+        act("Remove", async () => { if (confirm(`Remove the connection ${c.name}?`)) { await send("DELETE", `${HUB}/mcp/${c.id}`); await reload(); } }, "btn small danger"),
+        note));
+  };
+  const draw = conns => list.replaceChildren(...(conns.length ? conns.map(connBox) : [h("p", { class: "muted" }, "No connections yet.")]));
+  const name = h("input", { type: "text", maxlength: 24, size: 16, placeholder: "name, e.g. homeassistant" });
+  const url = h("input", { type: "url", size: 36, placeholder: "https://server.example.com/mcp" });
+  const transport = h("select", null, h("option", { value: "http" }, "Streamable HTTP"), h("option", { value: "sse" }, "SSE (older servers)"));
+  const header = h("input", { type: "text", value: "Authorization", size: 14, title: "The header the key is sent in" });
+  const key = h("input", { type: "password", autocomplete: "off", size: 20, placeholder: "key (optional)" });
+  const note = h("span", { class: "save-note" });
+  const add = async () => {
+    note.textContent = "Connecting…";
+    try {
+      await send("POST", `${HUB}/mcp`, { name: name.value.trim(), url: url.value.trim(), transport: transport.value, header: header.value.trim(), key: key.value });
+      name.value = url.value = key.value = ""; note.textContent = "";
+      await reload();
+    } catch (err) { flash(note, err.message, false); }
+  };
+  draw(r.connections);
+  return card("MCP connections", "MCP servers whose tools Ask may use when MCP connections is on above. Only servers on your network or the internet: nothing runs on the hub. A key is kept encrypted and never shown again. Tick the tools Ask may use; read-only ones start ticked.",
+    list, h("h3", null, "Add a connection"),
+    h("div", { class: "row wrap" }, name, url, transport),
+    h("div", { class: "row wrap" }, h("label", null, "Key header ", header), key, h("button", { class: "btn primary small", type: "button", onclick: add }, "Connect"), note));
 }
 
 // ---------------------------------------------------------------- Settings › Tokens
@@ -1743,7 +1892,6 @@ async function hubAiCard(endpoints, cloudList) {
   const steps = h("input", { type: "number", min: 1, max: 20, value: s.ask_max_steps, style: "width:4em" });
   const assess = h("input", { type: "checkbox", checked: !!s.priority_ai });
   const summ = h("input", { type: "checkbox", checked: s.priority_summary !== false });
-  const web = h("input", { type: "checkbox", checked: !!s.ask_web_search });
   const endpoint = h("select", null, [...new Set([s.review_endpoint, ...endpoints.map(e => e.name)])].map(n => h("option", { value: n, selected: n === s.review_endpoint }, n)));
   const watched = (s.report_watch || []).length;
   const row = (what, detail, model, on, cost) => h("tr", null,
@@ -1762,8 +1910,8 @@ async function hubAiCard(endpoints, cloudList) {
         row("Focus: automated reports", watched ? `Reads each watched report (${s.report_watch.join(", ")}) once into its status and numbers. Which reports, and the change thresholds: Focus › How priority is decided.` : "No reports are watched (Focus › How priority is decided).", same(),
           h("span", { class: "muted small" }, watched ? `${watched} watched` : "none watched"), "one call per report"),
         row("Ask", "The agent that searches your notes, chats and code to answer a question.", h("span", null, ask, h("label", { class: "inline muted small" }, " steps ", steps)), null, "several calls per question"),
-        row("Ask: web search", "Lets Ask search the public web (Google Search through Gemini) for what isn't in your data, such as a vendor's features, and cite the pages. Ask is told to keep names and internal details out of the searches. Your own setting.",
-          h("span", { class: "muted small" }, "Ask's model"), web, "$0.014 per search, plus the model"),
+        row("Ask: web search, code and MCP tools", "Each person turns these on in Settings › Ask tools, where an admin also decides who may and sets the search provider and limits.",
+          h("span", { class: "muted small" }, "Ask's model"), h("a", { href: "#/admin?section=tools", class: "small" }, "Ask tools ›"), "Google search: $0.014 per search; SearXNG: free"),
         row("PR reviews", "The review itself, checking each finding, and judging replies to your comments.", review, null, "the largest calls; per review"),
         row("PR reviews: coding model (optional)", "Offered on a review's start page instead of the review model, for example a model made for code on its own endpoint. A review started on it keeps using it for checking findings and replies. Empty: not offered.",
           h("span", null, coding, " ", codingEndpoint), null, "per review, at that model's price")),
@@ -1772,7 +1920,7 @@ async function hubAiCard(endpoints, cloudList) {
       h("button", { class: "btn primary small", onclick: async () => {
         try {
           await send("PATCH", `${HUB}/admin/settings`, { planner_model: planner.value.trim(), review_model: review.value.trim(), ask_model: ask.value.trim(),
-            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, ask_web_search: web.checked, review_endpoint: endpoint.value,
+            ask_max_steps: Number(steps.value), priority_ai: assess.checked, priority_summary: summ.checked, review_endpoint: endpoint.value,
             coding_model: coding.value.trim(), coding_endpoint: codingEndpoint.value });
           flash(note, "Saved"); lastListKey = null;
         } catch (err) { flash(note, err.message, false); }
@@ -1936,13 +2084,16 @@ const DAILY_BODY = "## Meetings\n\n\n## To-dos\n- [ ] \n\n## Notes\n\n";
 // Small Markdown renderer for the preview. Builds DOM nodes only (no HTML strings), like the rest of the UI.
 function mdInline(text, noteId) {
   const out = [];
-  const re = /(!\[([^\]]*)\]\(([^)\s]+)\))|(\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))|(\*\*([^*]+)\*\*)|(`([^`]+)`)|(\*([^*\s][^*]*)\*)/g;
+  const re = /(!\[([^\]]*)\]\(([^)\s]+)\))|(\[([^\]]+)\]\((https?:\/\/[^)\s]+|files\/[A-Za-z0-9][A-Za-z0-9._-]*)\))|(\*\*([^*]+)\*\*)|(`([^`]+)`)|(\*([^*\s][^*]*)\*)/g;
   let last = 0, m;
   while ((m = re.exec(text))) {
     if (m.index > last) out.push(...inline(text.slice(last, m.index)));
     if (m[1]) {
       const src = /^https?:\/\//.test(m[3]) ? m[3] : `${mdFilesBase || `${API}${HUB}/notes/${encodeURIComponent(noteId)}/`}${m[3].replace(/^\.?\//, "")}`;
       out.push(h("img", { class: "note-img", src, alt: m[2], loading: "lazy", onclick: () => lightbox(src) }));
+    } else if (m[4] && m[6].startsWith("files/")) {  // a document's own file: a download from the hub
+      if (mdFilesBase) out.push(h("a", { href: `${mdFilesBase}${m[6]}`, download: m[6].slice(6) }, m[5]));
+      else out.push(...inline(m[5]));
     } else if (m[4]) out.push(h("a", { href: m[6], target: "_blank", rel: "noopener noreferrer" }, m[5]));
     else if (m[7]) out.push(h("strong", null, m[8]));
     else if (m[9]) out.push(h("code", null, m[10]));
@@ -5143,7 +5294,8 @@ let askPoll = null;
 const TOOL_LABEL = { search_notes: "Searched", read_note: "Read", notes_on_date: "Listed the day", open_todos: "Checked to-dos",
   meeting_next_steps: "Checked meeting next steps", whats_next: "Checked Focus", action_notes: "Read your action notes", search_code: "Searched code",
   read_code_file: "Read code", list_repos: "Listed repositories", list_people: "Listed people",
-  write_document: "Wrote a document", revise_document: "Revised a document", read_document: "Read a document", list_documents: "Listed documents" };
+  write_document: "Wrote a document", revise_document: "Revised a document", read_document: "Read a document", list_documents: "Listed documents",
+  web_search: "Searched the web", run_code: "Ran code" };
 const EXAMPLES = [
   "What did Dana say about next year's roadmap?",
   "What did Priya and I decide about the queue redesign, and why?",
@@ -5311,7 +5463,8 @@ function askTurn(a) {
   const how = `${(ASK_MODES.find(m => m[0] === (a.mode || "balanced")) || ASK_MODES[1])[1]} · ${a.model || "default model"}`;
   const srcDocs = Object.values(a.sources || {}).map(x => x.note_id).filter(Boolean);
   const body = [h("div", { class: "ask-q" }, a.question, h("div", { class: "muted small ask-how" }, how)), veil(steps, srcDocs)];
-  if (a.status === "running") body.push(h("div", { class: "loading" }, "Thinking…"));
+  if (a.status === "running" && a.pending && a.pending.tool) body.push(askApproval(a));
+  else if (a.status === "running") body.push(h("div", { class: "loading" }, "Thinking…"));
   else if (a.status === "failed") body.push(h("div", { class: "alert" }, `Couldn't answer: ${a.error}`));
   else {
     const answer = h("div", { class: "note-body md-preview ask-answer" }, ...renderMarkdown(a.answer, "", null));
@@ -5326,6 +5479,22 @@ function askTurn(a) {
     body.push(askRating(a));
   }
   return h("section", { class: "ask-turn" }, ...body);
+}
+
+// A tool that changes something (an MCP tool not marked read-only) waits for the person's yes or no
+function askApproval(a) {
+  const p = a.pending, note = h("span", { class: "save-note" });
+  const answer = async yes => {
+    try { await send("POST", `${HUB}/ask/${a.id}/approve`, { approve: yes }); note.textContent = yes ? "Approved" : "Declined"; }
+    catch (err) { flash(note, err.message, false); }
+  };
+  const left = Math.max(0, Math.round((p.until * 1000 - Date.now()) / 60000));
+  return h("div", { class: "alert ask-approval" },
+    h("p", null, h("b", null, `Ask wants to use ${p.server_tool} on ${p.server}`), ", a tool that changes something. Nothing happens unless you approve",
+      left ? ` (it waits about ${left} more minute${left === 1 ? "" : "s"}).` : "."),
+    h("pre", { class: "md-code" }, JSON.stringify(p.args || {}, null, 2)),
+    h("div", { class: "row" }, h("button", { class: "btn primary small", type: "button", onclick: () => answer(true) }, "Approve"),
+      h("button", { class: "btn small", type: "button", onclick: () => answer(false) }, "Decline"), note));
 }
 
 function sourceAnchor(src) {
@@ -5617,7 +5786,11 @@ async function viewDocument(id, version) {
   const versions = d.versions.length > 1 ? h("select", { title: "Versions", onchange: e => go("documents", { id: d.id, v: e.target.value === String(d.version) ? "" : e.target.value }) },
     d.versions.map(v => h("option", { value: v.version, selected: v.version === d.shown_version },
       `Version ${v.version}${v.version === d.version ? " (current)" : ""} · ${fmtDate(new Date(v.created * 1000).toISOString().slice(0, 10), false)}${v.note ? " · " + v.note : ""}`))) : null;
-  const sheet = h("article", { class: "doc-sheet note-body md-preview" }, h("h1", { class: "doc-title" }, d.title), ...renderMarkdown(d.body, "", null));
+  const filesBase = `${API}${HUB}/documents/${encodeURIComponent(d.id)}/`;
+  const sheet = h("article", { class: "doc-sheet note-body md-preview" }, h("h1", { class: "doc-title" }, d.title), ...renderMarkdown(d.body, "", null, filesBase));
+  const files = (d.files || []).length ? h("div", { class: "doc-about muted small" }, h("b", null, "Files: "),
+    d.files.map((f, i) => [i ? ", " : "", h("a", { href: `${filesBase}files/${encodeURIComponent(f.name)}`, download: f.name }, f.name),
+      ` (${Math.max(1, Math.round(f.size / 1024))} KB)`])) : null;
   root.replaceChildren(
     h("div", { class: "row doc-actions" }, h("a", { class: "btn small", href: "#/documents" }, "‹ Documents"), h("span", { class: "grow" }),
       dl("md", "Markdown"), dl("txt", "Text"), ...csv,
@@ -5630,6 +5803,7 @@ async function viewDocument(id, version) {
       h("button", { class: "btn small", type: "button", onclick: rename }, "Rename"),
       h("button", { class: "btn small", type: "button", onclick: remove }, "Delete")),
     d.summary ? h("div", { class: "doc-about muted small" }, h("b", null, "About: "), d.summary) : null,
+    files,
     old ? h("div", { class: "alert" }, `You're looking at version ${d.shown_version}. `, h("a", { href: `#/documents?id=${d.id}` }, "Show the current version")) : null,
     sheet);
 }

@@ -35,7 +35,7 @@ data there, and lets Claude (through MCP) or a web app search and reason over al
 | **Claude (MCP)** | MCP tools such as `search_notes`, `get_note`, `notes_on_date`, `open_action_items`, `meeting_next_steps`, `whats_next`, `search_code`, `read_code_file`, `list_repos` and `list_people`; your time (`my_metrics`), a whole day (`day_summary`), PRs and reviews (`pr_reviews`, `get_review`), a Focus item's background (`focus_item`), Ask's documents and earlier answers (`list_documents`, `read_document`, `ask_history`, `read_ask`); when you allow it, `update_focus_item` and `add_focus_note` (done, snooze, pin, priority, notes) and `create_note`, `append_to_note`, `update_note` and `add_attachment` for the Notes tab (never delete). |
 | **Web app** | Focus, Ask, To-dos, Reviews, Search, Browse, People, Code and Settings. No build step; installable on a phone's home screen. |
 | **Focus** | A ranked list (P1-P4) of what's waiting on you: to-dos, meeting next steps, chats and email that ask something of you, PR review replies, automated reports (with day and week changes), each with its reasons. Pin, snooze, reorder, mark done or close as a duplicate. |
-| **Ask** | An agent that searches your notes, chats and code, cites sources, keeps history, and can be scoped to a Focus item, a message or a PR review. Optionally searches the public web (Gemini with Google Search) for what isn't in your data. |
+| **Ask** | An agent that searches your notes, chats and code, cites sources, keeps history, and can be scoped to a Focus item, a message or a PR review. Writes documents. Each person can turn on three more tools: web search (Google through Gemini, a self-hosted SearXNG, or Tavily), **run code** (short Python scripts in a sandbox on the GPU machine; a QR code, a chart or a spreadsheet lands in the document) and the tools of **MCP servers** they connect (a tool that changes something waits for their approval). |
 | **PR reviews** | Reviews GitHub and Azure DevOps pull requests using your review rules, the repo's own conventions and the context in your notes and chats. Checks its own findings, skips duplicates of existing comments, and posts only what you choose. Then watches for replies. |
 | **Enrichment** | Text in images (OCR), people and organizations, section and link summaries, image descriptions, embeddings, and next steps extracted from meeting transcripts and from commitments in your recent notes. |
 | **Work sources** | Collectors for Microsoft 365 (Graph), Outlook desktop, Zoom, Confluence, Azure DevOps, GitHub, folders of transcripts and PDFs, and a **push** type for agents and scripts. |
@@ -67,6 +67,13 @@ flowchart TB
         CLOUD["Cloud model<br/>Ask, PR reviews, images; metered"]
     end
 
+    subgraph TOOLS["Ask's tools, on the GPU machine (optional)"]
+        direction LR
+        SBX["sandbox runner<br/>a script per container, no network"]
+        SX["SearXNG<br/>web search"]
+    end
+    MCPX["MCP servers<br/>each person's own"]
+
     USERS["Claude, browser, phone"]
 
     NOTES --> HUB
@@ -78,6 +85,8 @@ flowchart TB
     IDX -- "search snapshot" --> SRV
     HUB -- "code snapshot" --> SRV
     ENR --> AI
+    ENR -- "code jobs, searches" --> TOOLS
+    HUB -. "Ask: tools you allowed" .-> MCPX
     USERS --> SRV
 ```
 
@@ -243,8 +252,23 @@ To try the model yourself, set `BASALT_PORT` (for example `8090`): Basalt's own 
 `http://<that computer>:8090/` and its OpenAI and Anthropic APIs at the same address, behind the key in
 `basalt/appdata/api_key`. It runs one conversation at a time, so yours and the hub's jobs take turns.
 Ask can use it too: pick `local:qwen4` in the model box under the question. It's free and stays on your network.
-Steps go ahead of background jobs, and it keeps less research than a cloud model (its context is smaller), with no
-web search. Any model setting accepts a `local:` name.
+Steps go ahead of background jobs, and it keeps less research than a cloud model (its context is smaller). It can
+search the web only through SearXNG or Tavily (Google's search runs through Gemini in the cloud). Any model setting
+accepts a `local:` name.
+
+Ask's tools on the same machine (add them to `COMPOSE_PROFILES`, e.g. `COMPOSE_PROFILES=basalt,sandbox,searxng`):
+
+- **sandbox**: the runner for Ask's run code. Each script runs in a new container with no network, a read-only
+  system, capped memory, time and processes, as a user with no rights, and is removed afterwards. The runner talks to
+  the NAS like the GPU agent (same `AGENT_TOKEN`, outgoing only) and needs Docker's socket to start those containers.
+  It builds the sandbox image itself and rebuilds it every week (`SANDBOX_REBUILD_DAYS`) for system security fixes.
+- **searxng**: a free, self-hosted search engine for Ask's web search. Set `SEARXNG_SECRET` (a long random string)
+  and `SEARXNG_PORT` (e.g. `8888`), then `SEARXNG_URL=http://<that computer>:8888` in the NAS's `.env`. Anyone on your
+  network can use it. Tavily instead: `TAVILY_API_KEY` in the NAS's `.env`.
+
+Then each person turns the tools on in **Settings › Ask tools**, where an admin decides who may (everyone, admins or
+nobody, and per organization), picks the search provider and sets the limits. MCP connections are added there too:
+a server's address, how to reach it and an optional key (kept in the vault); tick the tools Ask may use.
 
 ### 8. Optional: work sources
 
@@ -308,6 +332,11 @@ flowchart LR
   private notes or chats.
 - **Least privilege.** Read-only containers, separate networks, one writer per store. The server can't reach the
   models or write anything. Link reading fetches public pages only.
+- **Ask's tools are opt-in, per person.** Run code gets only the script the model wrote (none of your data) and runs
+  it with no network. An MCP tool that changes something runs only after you approve that call on the Ask page, and
+  what MCP servers return is treated as data, not instructions. MCP connections can't point at the hub's own
+  machine. Dependabot and a weekly scan (`.github/workflows/sandbox-scan.yml`) keep the sandbox's libraries and base
+  image current.
 
 ### The vault
 

@@ -55,7 +55,7 @@ ok(r["sources"] == [{"title": "docs.example.com", "url": "https://docs.example.c
 ok(r["queries"] == ["example cdn bot detection", "example cdn device signals"], "the searches it ran")
 row = edb.conn.execute("SELECT u.operation, m.name AS model, u.input_tokens, u.output_tokens, u.cost_usd FROM usage u "
                        "JOIN models m ON m.id = u.model_id").fetchone()
-p_in, p_out = edb.price("gemini-3.5-flash")
+p_in, p_out = edb.price("gemini-3.5-flash", "2026-12-10")  # the meter's day, not today (the price changes on 2027-01-01)
 want = (150 * p_in + 50 * p_out) / 1e6 + 2 * ollama.SEARCH_USD
 ok(row[0] == "web_search" and row[1] == "gemini-3.5-flash" and row[2] == 150 and row[3] == 50
    and abs(row[4] - want) < 1e-9, f"metered: tokens plus each search {tuple(row)} vs {want}")

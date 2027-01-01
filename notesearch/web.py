@@ -249,8 +249,14 @@ HUB_ALLOWED = [
     ("POST", re.compile(r"links")),
     ("PUT", re.compile(r"sensitivity")),
     ("GET", re.compile(r"ask(/export|/[0-9a-f]{12})?")),
-    ("POST", re.compile(r"ask(/[0-9a-f]{12}/rate)?")),
-    ("GET", re.compile(r"documents(/[0-9a-f]{12}(/download/(md|txt|csv))?)?")),
+    ("POST", re.compile(r"ask(/[0-9a-f]{12}/(rate|approve))?")),
+    ("GET", re.compile(r"documents(/[0-9a-f]{12}(/download/(md|txt|csv)|/files/[A-Za-z0-9][A-Za-z0-9._\-]{0,99})?)?")),
+    ("GET", re.compile(r"tools")),
+    ("GET", re.compile(r"mcp")),
+    ("POST", re.compile(r"mcp")),
+    ("PATCH", re.compile(r"mcp/[0-9a-f]{12}")),
+    ("DELETE", re.compile(r"mcp/[0-9a-f]{12}")),
+    ("POST", re.compile(r"mcp/[0-9a-f]{12}/refresh")),
     ("PATCH", re.compile(r"documents/[0-9a-f]{12}")),
     ("DELETE", re.compile(r"documents/[0-9a-f]{12}")),
     ("POST", re.compile(r"documents/[0-9a-f]{12}/restore")),
@@ -280,7 +286,7 @@ HUB_ALLOWED = [
     ("GET", re.compile(r"changes")),
 ]
 # What a request made with a person's access token may not reach through here (the web page's own business)
-TOKEN_BLOCKED = {"tokens", "changes", "admin", "me"}
+TOKEN_BLOCKED = {"tokens", "changes", "admin", "me", "mcp", "tools"}
 
 
 async def _forward(request: Request, url_env: str, allowed: list, what: str):
@@ -299,7 +305,7 @@ async def _forward(request: Request, url_env: str, allowed: list, what: str):
     if person_token is not None:
         # tokens are for agents and integrations: they never manage tokens or settings (so a token can't make itself
         # a stronger one), and change things only with the Edit permission
-        if url_env != "HUB_URL" or path.split("/")[0] in TOKEN_BLOCKED:
+        if url_env != "HUB_URL" or path.split("/")[0] in TOKEN_BLOCKED or path.endswith("/approve"):
             return JSONResponse({"error": "an access token can't manage tokens or settings; use the web page"}, 403)
         if request.method != "GET" and "write" not in person_token.get("permissions", []):
             return JSONResponse({"error": f"the token '{person_token.get('name', '')}' may only read"}, 403)

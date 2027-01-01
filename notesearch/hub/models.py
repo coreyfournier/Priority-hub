@@ -44,8 +44,14 @@ class Models(Protocol):
         agent). retries: times to wait out a briefly busy provider. Raises ModelError."""
         ...
 
-    def web_search(self, query: str, *, model: str = "", endpoint: str = "", timeout: float = 180) -> dict:
-        """{"text", "queries", "sources": [{"title", "url"}]}. Raises ModelError."""
+    def web_search(self, query: str, *, model: str = "", endpoint: str = "", provider: str = "google",
+                   timeout: float = 180) -> dict:
+        """{"text", "queries", "sources": [{"title", "url"}]}. provider: google (Gemini's Google Search on the model's
+        endpoint, metered), searxng (the self-hosted metasearch) or tavily. Raises ModelError."""
+        ...
+
+    def search_providers(self) -> dict:
+        """Which web search providers the enricher can use: {"google": bool, "searxng": bool, "tavily": bool}."""
         ...
 
     def endpoints(self) -> list[dict]:
@@ -114,12 +120,23 @@ class EnricherModels:
             raise ModelError(error[:500])
         raise ModelError("the AI model is not available")
 
-    def web_search(self, query: str, *, model: str = "", endpoint: str = "", timeout: float = 180) -> dict:
-        endpoint, model = self._route(model, endpoint)
-        r = self._post("/llm/web_search", {"endpoint": endpoint, "model": model, "query": query}, timeout)
+    def web_search(self, query: str, *, model: str = "", endpoint: str = "", provider: str = "google",
+                   timeout: float = 180) -> dict:
+        if provider == "google":
+            endpoint, model = self._route(model, endpoint)
+        r = self._post("/llm/web_search", {"endpoint": endpoint, "model": model, "query": query,
+                                           "provider": provider}, timeout)
         if r.status_code >= 400:
             raise ModelError(self._error(r)[:300])
         return r.json()
+
+    def search_providers(self) -> dict:
+        try:
+            r = httpx.get(f"{self.url}/llm/web_search", headers=self._headers(), timeout=10, trust_env=False)
+            got = r.json().get("providers", {}) if r.status_code < 400 else {}
+        except (httpx.HTTPError, ValueError):
+            got = {}
+        return {k: bool(got.get(k)) for k in ("google", "searxng", "tavily")}
 
     def endpoints(self) -> list[dict]:
         at, cached = self._endpoints

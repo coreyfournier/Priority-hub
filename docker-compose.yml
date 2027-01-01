@@ -93,6 +93,10 @@ services:
       AGENT_TOKEN: ${AGENT_TOKEN:-}  # lets remote GPU agents (offload/) take AI jobs; empty turns them off
       BROKER_TOKEN: ${BROKER_TOKEN:-}  # lets other projects queue AI jobs for the GPU PC (POST /broker/jobs); empty: off
       CLOUD_API_KEY: ${CLOUD_API_KEY:-}  # Gemini API key (paid tier) for the cloud fallback; empty keeps it off
+      # Ask's web search besides Google (Settings › Ask tools): a SearXNG you run (offload/compose.yaml, profile
+      # searxng), e.g. http://gpu-machine:8888, and/or a Tavily API key. Empty: that provider is off.
+      SEARXNG_URL: ${SEARXNG_URL:-}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
       OLLAMA_URL: http://ollama:11434
       OLLAMA_NUM_THREAD: "4"
     volumes:

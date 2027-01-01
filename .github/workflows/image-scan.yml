@@ -1,4 +1,4 @@
-# Weekly scan of the third-party images docker-compose.yml pins (the sign-in gate) for known HIGH and CRITICAL
+# Weekly scan of the third-party images docker-compose.yml and offload/compose.yaml pin (the sign-in gate, SearXNG) for known HIGH and CRITICAL
 # vulnerabilities that have a fix. A failure here means: update that image (Dependabot usually has a pull request).
 # Trivy runs from its official image pinned by digest, not from a tag (tags can be moved; see the March 2026
 # trivy-action compromise).
@@ -9,9 +9,9 @@ on:
     - cron: "17 6 * * 1"   # Mondays
   push:
     branches: [main]
-    paths: [docker-compose.yml, .trivyignore.yaml, .github/workflows/image-scan.yml]
+    paths: [docker-compose.yml, offload/compose.yaml, .trivyignore.yaml, .github/workflows/image-scan.yml]
   pull_request:
-    paths: [docker-compose.yml, .trivyignore.yaml, .github/workflows/image-scan.yml]
+    paths: [docker-compose.yml, offload/compose.yaml, .trivyignore.yaml, .github/workflows/image-scan.yml]
   workflow_dispatch:
 
 permissions:
@@ -30,8 +30,9 @@ jobs:
       - name: Scan
         run: |
           # images with a version (not our own registry, not :latest)
-          images=$(grep -oE '^[[:space:]]*image:[[:space:]]*[^[:space:]]+' docker-compose.yml | awk '{print $2}' \
-                   | grep -v '^127\.0\.0\.1' | grep -v ':latest$' | grep -v '\$' | sort -u)
+          images=$(grep -hoE '^[[:space:]]*image:[[:space:]]*[^[:space:]]+' docker-compose.yml offload/compose.yaml \
+                   | awk '{print $2}' | grep -v '^127\.0\.0\.1' | grep -v ':latest$' | grep -v ':local$' \
+                   | grep -v '\$' | grep -v '^basalt-local' | sort -u)
           [ -n "$images" ] || { echo "no pinned third-party images found"; exit 1; }
           fail=0
           for img in $images; do

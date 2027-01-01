@@ -64,7 +64,10 @@ def main() -> None:
     llm_token = os.environ.get("LLM_TOKEN", "")  # model calls only (the hub); the admin token also works for them
     if len(llm_token) < 32 or llm_token == token:
         raise SystemExit("LLM_TOKEN must be at least 32 characters and differ from the enricher's ADMIN_TOKEN")
-    uvicorn.run(build_app(edb, worker, token, default_endpoints, agent_token, today, broker_token, llm_token), host=os.environ.get("ADMIN_HOST", "0.0.0.0"), port=int(os.environ.get("ADMIN_PORT", "8766")),
+    from .enrich.ollama import AgentQueue
+    sandbox = AgentQueue(ollama.events)  # code jobs (the hub's run_code) for the sandbox runner beside the GPU agent
+    uvicorn.run(build_app(edb, worker, token, default_endpoints, agent_token, today, broker_token, llm_token,
+                          sandbox), host=os.environ.get("ADMIN_HOST", "0.0.0.0"), port=int(os.environ.get("ADMIN_PORT", "8766")),
                 log_level="warning", log_config=logs.uvicorn_config())
 
 

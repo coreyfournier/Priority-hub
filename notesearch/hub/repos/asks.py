@@ -7,7 +7,7 @@ from typing import Protocol
 
 from ...persistence.sqlite import SqliteDatabase
 
-JSON_FIELDS = {"steps": "[]", "sources": "{}", "documents": "[]"}
+JSON_FIELDS = {"steps": "[]", "sources": "{}", "documents": "[]", "pending": "{}"}
 
 
 class AskRepository(Protocol):
@@ -43,7 +43,8 @@ ASK_COLUMNS = {"review_id": "TEXT NOT NULL DEFAULT ''",  # a question about a PR
                                                          # a Focus chat or email ("msg:<key>") or item ("task:<key>")
                "documents": "TEXT NOT NULL DEFAULT '[]'",  # documents this question wrote or revised
                "mode": "TEXT NOT NULL DEFAULT ''",          # fast, balanced or deep ('' = balanced)
-               "model_choice": "TEXT NOT NULL DEFAULT ''"}  # a model the person picked ('' = the mode's default)
+               "model_choice": "TEXT NOT NULL DEFAULT ''",  # a model the person picked ('' = the mode's default)
+               "pending": "TEXT NOT NULL DEFAULT '{}'"}     # a tool call waiting for the person's approval
 COLUMNS = {"id", "parent_id", "question", "status", "steps", "answer", "sources", "error", "model", "rating",
            "rating_note", "created", "finished", *ASK_COLUMNS}
 
