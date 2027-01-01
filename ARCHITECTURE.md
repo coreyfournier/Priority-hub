@@ -261,6 +261,15 @@ flowchart LR
   `run_code` made. The text refers to them as `files/<name>`: `![alt](files/qr.png)` is shown, `[x](files/a.xlsx)`
   downloads. They are served by the hub (`GET /documents/{id}/files/{name}`): PNG, JPEG, GIF and WebP inline, anything
   else as an attachment of type `application/octet-stream`, always with `nosniff` and a CSP that allows nothing.
+  In later questions Ask sees a document's files when it reads it: `read_document` with `file` returns a text file
+  (HTML, code, CSV, JSON) a page of whole lines at a time, sized to what the run keeps of a tool result, and
+  `revise_document` with `file` changes it by find-and-replace edits or whole text. A file revision keeps the file as
+  it was in `document_file_history` (with the document version it belonged to, up to 50) and adds a document version
+  whose note says what changed. A text file Ask writes itself (an HTML page, a script, a CSV) needs no sandbox:
+  `write_document` and `revise_document` take `files`, a list of `{name, content}`, stored with a type from the
+  extension; one the text doesn't link to gets a link added, and one that replaces a file keeps the old copy as above.
+  Ask can't save a document whose text links to `files/<name>` when no such file is given, made by `run_code` in that
+  question or already attached: the tool refuses and nothing is saved, so a download link never leads nowhere.
 - **Downloads:** made from the cleaned text, sent with `Content-Disposition: attachment`, `nosniff` and
   `Content-Security-Policy: default-src 'none'; sandbox`. CSV cells starting with `= + - @` get a leading `'` so a
   spreadsheet doesn't run them as formulas.

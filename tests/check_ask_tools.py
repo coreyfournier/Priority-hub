@@ -304,7 +304,100 @@ ok(a6._web(db.settings(OWNER), {"local": True}), "a local run may search through
 db.update_settings({"web_search_provider": "google"}, OWNER)
 ok(not a6._web(db.settings(OWNER), {"local": True}) and a6._web(db.settings(OWNER), {}),
    "Google search goes through Gemini, so a local run doesn't use it")
+ok("local model can't use Google" in a6._no_web(db.settings(OWNER), {"local": True})
+   and a6._no_web(db.settings(OWNER), {}) == "", "the hint says why a local run can't search (none when it can)")
 db.update_settings({"ask_web_search": False}, OWNER)
+m7 = ScriptedModels([{"thought": "done", "answer": "I couldn't search the web."}])
+run_question(make_ask(m7), "when is the next public holiday?")
+ok("Web search is not available" in m7.systems[0] and "Settings › Ask tools" in m7.systems[0]
+   and "- web_search:" not in m7.systems[0], "web search off: no tool, and the model is told why and where to turn it on")
+db.update_settings({"ask_web_search": True}, OWNER)
+m8 = ScriptedModels([{"thought": "done", "answer": "x"}])
+run_question(make_ask(m8), "when is the next public holiday?")
+ok("Web search is not available" not in m8.systems[0] and "- web_search:" in m8.systems[0], "web search on: no hint")
+db.update_settings({"ask_web_search": False}, OWNER)
+
+# ---------------------------------------------------------------- 6b. files attached to a document, in later questions
+from notesearch.hub.documents import is_text  # noqa: E402
+docs = Documents(db, user=OWNER)
+game = "\n".join(["<html><script>", "let over = true;  // the bug", *[f"// line {i}" for i in range(300)],
+                  "</script></html>"])
+gd = docs.create("Snake game", "Download [the game](files/game.html).", "a browser game")
+docs.attach(gd["id"], "game.html", game.encode(), "text/html")
+docs.attach(gd["id"], "shot.png", b"\x89PNG\r\n\x1a\n\x00\x00", "image/png")
+ok(is_text("text/html", game.encode()) and not is_text("image/png", b"\x89PNG\x00"), "text files vs pictures")
+m9 = ScriptedModels([])
+a9 = make_ask(m9)
+out, _ = a9._doc_tool("read_document", {"id": gd["id"]}, {}, "q1", [])
+ok("game.html (text/html" in out and "shot.png" in out, "reading a document lists its files", out[:300])
+out, summary = a9._doc_tool("read_document", {"id": gd["id"], "file": "files/game.html"}, {}, "q1", [], 3000)
+ok(len(out) <= 3000 and "let over = true;" in out and "continue with start_line" in out and "lines 1-" in summary,
+   "a text file is read a page at a time, in what the run keeps", summary)
+nxt = int(out.split("continue with start_line ")[1].split(":")[0])
+out2, _ = a9._doc_tool("read_document", {"id": gd["id"], "file": "game.html", "start_line": nxt}, {}, "q1", [], 3000)
+ok(f"lines {nxt}-" in out2 and "let over" not in out2, "and goes on from start_line")
+raises(lambda: a9._doc_tool("read_document", {"id": gd["id"], "file": "shot.png"}, {}, "q1", []), "not a text file",
+       "a picture isn't read as text")
+written = []
+out, summary = a9._doc_tool("revise_document", {"id": gd["id"], "file": "game.html", "note": "start fixed",
+                                                "edits": [{"find": "let over = true;", "replace": "let over = false;"}]},
+                            {}, "q2", written)
+after = docs.get(gd["id"])
+ok("let over = false;" in docs.read_text(gd["id"], "game.html")["text"] and after["version"] == 2
+   and after["versions"][0]["note"] == "start fixed" and after["body"] == gd["body"] and written[0]["action"] == "revised",
+   "a file is changed by edits: a new document version that says so, the text unchanged", after["versions"][:1])
+ok(db.repo("documents").file_history(OWNER, gd["id"], "game.html")[0]["version"] == 1,
+   "the file as it was is kept (with the version it belonged to)")
+raises(lambda: a9._doc_tool("revise_document", {"id": gd["id"], "file": "game.html",
+                                                "edits": [{"find": "// line", "replace": "x"}]}, {}, "q2", []),
+       "exactly once", "an edit must match once")
+docs.delete(gd["id"])
+ok(not db.repo("documents").file_history(OWNER, gd["id"], "game.html"), "deleting the document removes the history")
+calls = []
+a9._get = lambda client, endpoint, /, **params: calls.append((endpoint, params)) or {
+    "repo_label": "r", "path": params.get("path"), "start": 1, "end": 1, "lines": 1, "text": "x", "repo": "r",
+    "url": "", "commit": ""}
+try:
+    a9._tool(None, "read_code_file", {"repo": "r", "path": "src/app.py"}, {})
+except Exception as e:  # only the path reaching the call matters here
+    calls.append(("error", str(e)))
+ok(calls and calls[0] == ("code/file", {"repo": "r", "path": "src/app.py", "start": None, "end": None}),
+   "a code tool's path argument reaches the search API (it clashed with the endpoint before)", calls[:1])
+
+# ---------------------------------------------------------------- 6c. text files given whole; no links to missing files
+page = "<!DOCTYPE html><html><body><canvas></canvas><script>let x = 1;</script></body></html>"
+before = len(docs.list("")["documents"])
+raises(lambda: a9._doc_tool("write_document", {"title": "Game", "content": "[Download](files/game.html)",
+                                               "summary": "s"}, {}, "q3", []),
+       "no such file", "a document linking to a file that isn't there is refused")
+ok(len(docs.list("")["documents"]) == before, "and nothing is saved")
+written = []
+out, summary = a9._doc_tool("write_document", {"title": "Game", "content": "Play it: [game.html](files/game.html)",
+                                               "summary": "s", "files": [{"name": "game.html", "content": page}]},
+                            {}, "q3", written)
+wd = docs.get(written[0]["id"])
+f = docs.file(wd["id"], "game.html")
+ok(f["data"].decode() == page and f["mime"] == "text/html" and "attached game.html" in out,
+   "a text file given whole is attached without run_code", out)
+out, _ = a9._doc_tool("write_document", {"title": "Data", "content": "The numbers.", "summary": "s",
+                                         "files": [{"name": "data.csv", "content": "a,b\n1,2\n"}]}, {}, "q3", written)
+dd = docs.get(written[-1]["id"])
+ok("[data.csv](files/data.csv)" in dd["body"] and docs.file(dd["id"], "data.csv")["mime"] == "text/csv",
+   "a file the text doesn't link to gets a link (the page shows files by their links)", dd["body"])
+a9._doc_tool("revise_document", {"id": wd["id"], "files": [{"name": "game.html", "content": page.replace("1", "2")}]},
+             {}, "q4", [])
+ok("let x = 2;" in docs.read_text(wd["id"], "game.html")["text"]
+   and db.repo("documents").file_history(OWNER, wd["id"], "game.html"),
+   "giving a file that's already there replaces it and keeps the earlier copy")
+raises(lambda: a9._doc_tool("revise_document", {"id": wd["id"], "append": "And [notes](files/notes.txt)"}, {}, "q4", []),
+       "no such file", "a revision can't add a link to a missing file either")
+ok("[game.html](files/game.html)" in docs.get(wd["id"])["body"], "a link to a file already attached is fine")
+raises(lambda: a9._doc_tool("write_document", {"title": "x", "content": "y", "summary": "s",
+                                               "files": [{"name": "../evil.html", "content": "z"}]}, {}, "q3", []),
+       "file name", "a file name can't hold a path")
+a9._files["q5"] = {"qr.png": {"name": "qr.png", "data": b"\x89PNG", "type": "image/png"}}
+out, _ = a9._doc_tool("write_document", {"title": "QR", "content": "![qr](files/qr.png)", "summary": "s"}, {}, "q5", [])
+ok("attached qr.png" in out, "files run_code made still attach as before", out)
 
 # ---------------------------------------------------------------- 7. the enricher and the web page's proxy
 from starlette.testclient import TestClient  # noqa: E402

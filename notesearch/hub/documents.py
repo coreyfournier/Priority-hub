@@ -54,6 +54,41 @@ _FILE_REF = re.compile(r"^files/([A-Za-z0-9][A-Za-z0-9._\-]{0,99})$")
 SHOWN_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 MAX_FILE = 10 * 1024 * 1024
 MAX_FILES = 20
+TEXT_TYPES = {"application/json", "application/javascript", "application/xml", "image/svg+xml", "application/x-sh"}
+
+
+def is_text(mime: str, data: bytes) -> bool:
+    """A file Ask can read and change as text (HTML, code, CSV, JSON, ...), not a picture or other binary."""
+    if not (str(mime).startswith("text/") or mime in TEXT_TYPES or mime == "application/octet-stream"):
+        return False
+    try:
+        return "\x00" not in data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+
+TEXT_MIMES = {"html": "text/html", "htm": "text/html", "css": "text/css", "js": "application/javascript",
+              "json": "application/json", "csv": "text/csv", "md": "text/markdown", "txt": "text/plain",
+              "py": "text/x-python", "svg": "image/svg+xml", "xml": "application/xml", "sh": "application/x-sh",
+              "yaml": "text/yaml", "yml": "text/yaml", "ts": "text/plain", "sql": "text/plain"}
+
+
+def text_mime(name: str) -> str:
+    """The type a text file Ask attaches is stored as, from its extension (plain text when unknown)."""
+    return TEXT_MIMES.get(name.rsplit(".", 1)[-1].lower() if "." in name else "", "text/plain")
+
+
+def apply_edits(text: str, edits: list | None) -> str:
+    """Find-and-replace edits, each {find, replace}; each find must occur exactly once."""
+    for e in edits or []:
+        if not isinstance(e, dict):
+            raise ValueError("each edit is {find, replace}")
+        find, repl = str(e.get("find") or ""), str(e.get("replace") or "")
+        n = text.count(find) if find else 0
+        if n != 1:
+            raise ValueError(f"the text to find must occur exactly once (found {n} times): {find[:80]!r}")
+        text = text.replace(find, repl)
+    return text
 
 
 def _safe_url(url: str) -> bool:
@@ -249,15 +284,7 @@ class Documents:
             if body is not None and str(body).strip():
                 new = str(body)
             else:
-                new = current
-                for e in edits or []:
-                    if not isinstance(e, dict):
-                        raise ValueError("each edit is {find, replace}")
-                    find, repl = str(e.get("find") or ""), str(e.get("replace") or "")
-                    n = new.count(find) if find else 0
-                    if n != 1:
-                        raise ValueError(f"the text to find must occur exactly once (found {n} times): {find[:80]!r}")
-                    new = new.replace(find, repl)
+                new = apply_edits(current, edits)
                 if append:
                     new = new.rstrip() + "\n\n" + str(append)
             new = clean_markdown(new)
@@ -314,6 +341,39 @@ class Documents:
         if not f:
             raise ValueError(f"no such file: {name}")
         return {**f, "shown": f["mime"] in SHOWN_TYPES}
+
+    def read_text(self, doc_id: str, name: str) -> dict:
+        """{name, mime, size, text}: a text file of a document (Ask reads it a page at a time)."""
+        f = self.file(doc_id, name)
+        if not is_text(f["mime"], f["data"]):
+            raise ValueError(f"{f['name']} is not a text file ({f['mime']})")
+        text = f["data"].decode("utf-8")
+        return {"name": f["name"], "mime": f["mime"], "size": f["size"], "text": text}
+
+    def revise_file(self, doc_id: str, name: str, content: str | None = None, edits: list | None = None,
+                    note: str = "", ask_id: str = "") -> dict:
+        """Changes a text file of a document: its whole text or find-and-replace edits. The file as it was is kept
+        (document_file_history), and the document gets a new version that says what changed."""
+        with self.lock:
+            d = self._row(doc_id)
+            f = self.file(doc_id, name)
+            if not is_text(f["mime"], f["data"]):
+                raise ValueError(f"{f['name']} is not a text file ({f['mime']}); make a new one with run_code")
+            current = f["data"].decode("utf-8")
+            new = str(content) if isinstance(content, str) and content.strip() else apply_edits(current, edits)
+            if new == current:
+                return self.get(doc_id)
+            data = new.encode("utf-8")
+            if len(data) > MAX_FILE:
+                raise ValueError(f"{name} would be too large (at most {MAX_FILE // 1048576} MB)")
+            t = self.now()
+            self.docs.keep_file(self.user, doc_id, f["name"], d["version"], MAX_VERSIONS)
+            self.docs.put_file(self.user, doc_id, f["name"], f["mime"], data, t)
+            self.docs.save(self.user, doc_id, d["version"] + 1, t, d["summary"], MAX_VERSIONS,
+                           body=self._body(doc_id, d["version"]),
+                           note=clean_text(note or f"changed {f['name']}", 300), ask_id=ask_id)
+        self._changed()
+        return self.get(doc_id)
 
     def list(self, q: str = "", limit: int = 50, offset: int = 0) -> dict:
         rows, total = self.docs.search(self.user, q.split()[:8], max(1, min(limit, 200)), max(0, offset))
