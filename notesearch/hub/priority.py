@@ -541,7 +541,8 @@ class Priorities:
         was read with are unchanged, worked out (and stored) for the rest. Run when items arrive, so the list doesn't
         have to."""
         days = int(self.settings_fn().get("priority_request_days", 7))
-        since = time.time() - days * 86400
+        # from the injected today, not the wall clock, so the window moves with it
+        since = datetime.combine(self.today() - timedelta(days=days), datetime.min.time()).timestamp()
         heads = self.items.message_heads(self.user, ("email", "chat"), since, 400)
         fp = self._signals_fp()
         with self._signals_lock:

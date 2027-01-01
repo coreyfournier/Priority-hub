@@ -101,7 +101,8 @@ class Reports:
         chat day is looked through once per set of watched reports, so this is cheap to run often."""
         if not self.watched():
             return
-        since = time.time() - (HISTORY_DAYS + 1) * 86400
+        # from the injected today, not the wall clock, so the window moves with it
+        since = datetime.combine(self.today() - timedelta(days=HISTORY_DAYS + 1), datetime.min.time()).timestamp()
         fp = hashlib.sha1(json.dumps(sorted(self.watched())).encode()).hexdigest()[:16]
         heads = self.items.message_heads(self.user, ("chat",), since, 5000)
         done = self.runs.scanned(self.user, [h["item_id"] for h in heads])
