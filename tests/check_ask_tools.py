@@ -304,6 +304,17 @@ ok(a6._web(db.settings(OWNER), {"local": True}), "a local run may search through
 db.update_settings({"web_search_provider": "google"}, OWNER)
 ok(not a6._web(db.settings(OWNER), {"local": True}) and a6._web(db.settings(OWNER), {}),
    "Google search goes through Gemini, so a local run doesn't use it")
+ok("local model can't use Google" in a6._no_web(db.settings(OWNER), {"local": True})
+   and a6._no_web(db.settings(OWNER), {}) == "", "the hint says why a local run can't search (none when it can)")
+db.update_settings({"ask_web_search": False}, OWNER)
+m7 = ScriptedModels([{"thought": "done", "answer": "I couldn't search the web."}])
+run_question(make_ask(m7), "when is the next public holiday?")
+ok("Web search is not available" in m7.systems[0] and "Settings › Ask tools" in m7.systems[0]
+   and "- web_search:" not in m7.systems[0], "web search off: no tool, and the model is told why and where to turn it on")
+db.update_settings({"ask_web_search": True}, OWNER)
+m8 = ScriptedModels([{"thought": "done", "answer": "x"}])
+run_question(make_ask(m8), "when is the next public holiday?")
+ok("Web search is not available" not in m8.systems[0] and "- web_search:" in m8.systems[0], "web search on: no hint")
 db.update_settings({"ask_web_search": False}, OWNER)
 
 # ---------------------------------------------------------------- 7. the enricher and the web page's proxy
