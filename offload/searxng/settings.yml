@@ -1,6 +1,10 @@
 # SearXNG for NoteSearch's Ask (offload/compose.yaml, profile "searxng"). The NAS enricher asks it for JSON results
 # when Settings › Ask tools › web search uses SearXNG. Everything not set here is SearXNG's default.
-use_default_settings: true
+use_default_settings:
+  engines:
+    # engines left out: wikidata and openstreetmap need a contact URL (general.contact_url) to start, torch is a
+    # torrent index; each logged an error on every start
+    remove: [wikidata, openstreetmap, torch]
 
 general:
   instance_name: "NoteSearch search"
