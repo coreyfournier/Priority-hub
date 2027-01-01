@@ -345,7 +345,7 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
     admin_expected = f"Bearer {admin_token}".encode()
     ingest_expected = f"Bearer {ingest_token}".encode() if ingest_token else None
     owner = SimpleNamespace(notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
-                            documents=getattr(ask, "documents", None))
+                            documents=getattr(ask, "documents", None), memories=getattr(ask, "memory", None))
     nobody = SimpleNamespace(notes=None, reviews=None, priorities=None, ask=None, day=None)
     tokens = Tokens(db)
 
@@ -1270,8 +1270,9 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
             "settings": {k: s.get(k) for k in ("web_search_provider", "tool_policy", "code_timeout_seconds",
                                                "code_memory_mb", "code_max_output_kb", "code_runs_per_question",
                                                "mcp_max_connections", "mcp_max_tools", "mcp_call_timeout",
-                                               "mcp_approval_minutes")},
-            "ranges": {k: list(v) for k, v in INT_RANGES.items() if k.startswith(("code_", "mcp_"))},
+                                               "mcp_approval_minutes", "memory_max_entries", "memory_max_chars",
+                                               "memory_prompt_chars")},
+            "ranges": {k: list(v) for k, v in INT_RANGES.items() if k.startswith(("code_", "mcp_", "memory_"))},
             "admin": admin, "orgs": [{"id": o["id"], "name": o["name"]} for o in db.repo("orgs").orgs()] if admin else []})
 
     def mcp_call(fn):
@@ -1312,6 +1313,63 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         await run_in_threadpool(conns.delete, request.path_params["conn_id"])
         logged(request, "mcp.delete", request.path_params["conn_id"])
         return JSONResponse({"ok": True})
+
+    # ------------------------------------------------------------ Memory (hub/memory.py)
+
+    def mem_call(fn):
+        async def handler(request: Request):
+            mem = getattr(S(request), "memories", None)
+            if mem is None:
+                return err("memory is not configured", 503)
+            try:
+                return await fn(request, mem)
+            except ValueError as e:
+                return err(str(e), 404 if "no such" in str(e) else 403 if "turned off" in str(e)
+                           or "isn't available" in str(e) else 400)
+        return handler
+
+    async def mem_list(request, mem):
+        q = request.query_params
+        try:
+            limit = max(0, min(int(q.get("limit") or 0), 1000))
+        except ValueError:
+            return err("limit must be a number")
+        return JSONResponse({"memories": await run_in_threadpool(mem.list, q.get("q", ""), limit),
+                             "enabled": mem.enabled(), "why_off": mem.why_off(),
+                             "limits": {k: db.settings(U(request)).get(k) for k in
+                                        ("memory_max_entries", "memory_max_chars", "memory_prompt_chars")}})
+
+    def mem_writer(request):
+        """Memory changes from another assistant (X-Written-By, from the MCP server) count toward the hourly limit
+        shared with note and Focus changes. An error response, or None."""
+        if not request.headers.get("x-written-by"):
+            return None
+        over = claude_over_limit(request, db.settings(U(request)))
+        return err(over, 429) if over else None
+
+    async def mem_add(request, mem):
+        body = await body_json(request)
+        if (refused := mem_writer(request)) is not None:
+            return refused
+        via = "mcp" if request.headers.get("x-written-by") else "settings"
+        m = await run_in_threadpool(mem.add, str(body.get("text") or ""), via)
+        logged(request, "memory.add", m["id"], m["text"][:200])
+        return JSONResponse(m)
+
+    async def mem_update(request, mem):
+        body = await body_json(request)
+        if (refused := mem_writer(request)) is not None:
+            return refused
+        m = await run_in_threadpool(mem.update, request.path_params["memory_id"], str(body.get("text") or ""))
+        logged(request, "memory.update", m["id"], m["text"][:200])
+        return JSONResponse(m)
+
+    async def mem_delete(request, mem):
+        if (refused := mem_writer(request)) is not None:
+            return refused
+        m = await run_in_threadpool(mem.delete, request.path_params["memory_id"])
+        logged(request, "memory.delete", m["id"], m["text"][:200])
+        return JSONResponse({"ok": True, "deleted": m})
 
     # ------------------------------------------------------------ Documents (written by Ask)
 
@@ -1747,6 +1805,10 @@ def build_app(db: HubDB, notes: NoteStore, publisher: Publisher, admin_token: st
         Route("/mcp/{conn_id}", mcp_call(mcp_update), methods=["PATCH"]),
         Route("/mcp/{conn_id}", mcp_call(mcp_delete), methods=["DELETE"]),
         Route("/mcp/{conn_id}/refresh", mcp_call(mcp_refresh), methods=["POST"]),
+        Route("/memories", mem_call(mem_list), methods=["GET"]),
+        Route("/memories", mem_call(mem_add), methods=["POST"]),
+        Route("/memories/{memory_id}", mem_call(mem_update), methods=["PATCH"]),
+        Route("/memories/{memory_id}", mem_call(mem_delete), methods=["DELETE"]),
         Route("/documents", doc_call(docs_list), methods=["GET"]),
         Route("/documents/{doc_id}", doc_call(docs_get), methods=["GET"]),
         Route("/documents/{doc_id}", doc_call(docs_rename), methods=["PATCH"]),
@@ -1983,6 +2045,10 @@ class People:
         from .sandbox import EnricherSandbox
         ask.sandbox = EnricherSandbox(self.enricher_url, self.llm_token, user)  # run_code (offload/runner)
         ask.mcp = McpConnections(db, settings, user=user)  # the person's MCP servers
+        from .memory import Memories
+        memories = Memories(db, settings, user=user)
+        memories.on_change = lambda: self.events.publish(user, "memories")
+        ask.memory = memories  # what the person asked to be remembered
         day = Day(db, notes, priorities, tz, self.search_url, self.admin_token, user=user)
         from .digest import Digests
         digests = Digests(db, settings, self.enricher_url, self.llm_token, tz, names, user=user, models=models)
@@ -1992,4 +2058,4 @@ class People:
         from .metrics import Metrics
         return SimpleNamespace(user=user, notes=notes, reviews=reviews, priorities=priorities, ask=ask, day=day,
                                settings=settings, metrics=Metrics(db, day, tz, user=user), documents=documents,
-                               digests=digests, models=models)
+                               digests=digests, models=models, memories=memories)

@@ -1249,12 +1249,15 @@ const TOOL_HELP = {
   web_search: "Ask may search the public web for what isn't in your data (a vendor's features, documentation, public facts) and cite the pages. Ask is told to keep names and internal details out of the searches.",
   run_code: "Ask may write and run short Python scripts in a sandbox on the GPU machine: no network and none of your data. For a QR code, a chart, a spreadsheet or a calculation; the files it makes go into the document it writes.",
   mcp: "Ask may use the tools of the MCP servers you connect below. A tool that changes something waits for you to approve each call on the Ask page.",
+  memory: "Ask keeps what you ask it to remember (\"remember that I prefer tables\") and takes it into account in later questions. Other assistants connected to this hub's MCP server can recall it too, and save to it when you ask them. See and change it under Memory below.",
 };
 const PROVIDER_LABEL = { google: "Google, through Gemini ($0.014 per search, plus the model)", searxng: "SearXNG on the GPU machine (free)", tavily: "Tavily (free tier: about 1,000 searches a month)" };
 const TOOL_LIMITS = [["code_timeout_seconds", "run_code: seconds a script may run"], ["code_memory_mb", "run_code: memory (MB)"],
   ["code_max_output_kb", "run_code: files and output it may return (KB)"], ["code_runs_per_question", "run_code: runs in one question"],
   ["mcp_max_connections", "MCP: connections each person may add"], ["mcp_max_tools", "MCP: tools offered in one question (each costs context)"],
-  ["mcp_call_timeout", "MCP: seconds a tool call may take"], ["mcp_approval_minutes", "MCP: minutes Ask waits for your approval"]];
+  ["mcp_call_timeout", "MCP: seconds a tool call may take"], ["mcp_approval_minutes", "MCP: minutes Ask waits for your approval"],
+  ["memory_max_entries", "Memory: entries each person may keep"], ["memory_max_chars", "Memory: characters in one entry"],
+  ["memory_prompt_chars", "Memory: characters sent with each question (newest first; Ask looks up the rest)"]];
 
 async function askToolsCards() {
   let t;
@@ -1284,6 +1287,7 @@ async function askToolsCards() {
     h("div", { class: "row" }, note))];
   if (t.admin) cards.push(toolsAdminCard(t));
   cards.push(await mcpCard());
+  cards.push(await memoryCard());
   return cards;
 }
 
@@ -1391,6 +1395,43 @@ async function mcpCard() {
     h("div", { class: "row wrap" }, h("label", null, "Key header ", header), key, h("button", { class: "btn primary small", type: "button", onclick: add }, "Connect"), note));
 }
 
+async function memoryCard() {
+  const MEM_SOURCE = { ask: "saved by Ask", mcp: "saved by an assistant (MCP)", settings: "added here" };
+  const list = h("div"), note = h("span", { class: "save-note" }), head = h("p", { class: "muted small" });
+  const reload = async () => draw(await api(`${HUB}/memories`));
+  const row = m => {
+    const text = h("input", { type: "text", value: m.text, style: "width:100%" });
+    const rowNote = h("span", { class: "save-note" });
+    const act = (label, fn, cls = "btn small") => h("button", { class: cls, type: "button", onclick: async () => {
+      try { await fn(); } catch (err) { flash(rowNote, err.message, false); }
+    } }, label);
+    return h("tr", null,
+      h("td", null, text, h("div", { class: "muted small" }, `${MEM_SOURCE[m.source] || m.source} · ${fmtDateTime(m.updated)}`)),
+      h("td", { class: "c" }, h("div", { class: "row" },
+        act("Save", async () => { await send("PATCH", `${HUB}/memories/${m.id}`, { text: text.value }); flash(rowNote, "Saved"); }),
+        act("Delete", async () => { if (confirm("Delete this memory?")) { await send("DELETE", `${HUB}/memories/${m.id}`); await reload(); } }, "btn small danger"),
+        rowNote)));
+  };
+  const draw = r => {
+    head.textContent = r.enabled ? `${r.memories.length} of ${r.limits.memory_max_entries} kept. Ask saves one only when you ask it to remember something.`
+      : `${r.why_off} What's kept stays here until you delete it, but isn't used.`;
+    list.replaceChildren(r.memories.length
+      ? h("table", { class: "grid" }, h("thead", null, h("tr", null, h("th", null, "Remembered"), h("th", null, ""))), h("tbody", null, r.memories.map(row)))
+      : h("p", { class: "muted" }, "Nothing remembered yet. Tell Ask \"remember that…\", or add one below."));
+  };
+  let r;
+  try { r = await api(`${HUB}/memories`); } catch (err) { return card("Memory", "", h("div", { class: "error" }, err.message)); }
+  draw(r);
+  const text = h("input", { type: "text", size: 50, maxlength: r.limits.memory_max_chars, placeholder: "e.g. My team is Platform; I prefer answers as tables" });
+  const add = async () => {
+    try { await send("POST", `${HUB}/memories`, { text: text.value }); text.value = ""; await reload(); }
+    catch (err) { flash(note, err.message, false); }
+  };
+  return card("Memory", "What you asked Ask, or another assistant through MCP, to remember. It goes with your questions; change or delete anything here.",
+    head, list, h("h3", null, "Add one"),
+    h("div", { class: "row wrap" }, text, h("button", { class: "btn primary small", type: "button", onclick: add }, "Add"), note));
+}
+
 // ---------------------------------------------------------------- Settings › Tokens
 
 const TOKEN_PERMS = [["read", "Read", "Search and read notes and sources"],
@@ -1399,7 +1440,8 @@ const TOKEN_PERMS = [["read", "Read", "Search and read notes and sources"],
 const TOKEN_ACTIONS = { "note.create": "created note", "note.update": "changed note", "note.append": "added to note",
   "note.replace": "changed a passage in", "note.attach": "attached a file to", "note.delete": "deleted note",
   "items.upsert": "sent items to", "items.delete": "deleted items from", "token.create": "made token",
-  "token.revoke": "revoked token" };
+  "token.revoke": "revoked token", "memory.add": "remembered", "memory.update": "changed memory",
+  "memory.delete": "forgot" };
 
 async function tokensCards() {
   let data;
