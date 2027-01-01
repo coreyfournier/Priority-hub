@@ -9,7 +9,7 @@ on:
   schedule:
     - cron: "41 6 * * 1"   # Mondays
   push:
-    branches: [main, multi-user, ask-tools]
+    branches: [main]
     paths: [offload/sandbox/**, offload/runner/**, .trivyignore.yaml, .github/workflows/sandbox-scan.yml]
   pull_request:
     paths: [offload/sandbox/**, offload/runner/**, .trivyignore.yaml, .github/workflows/sandbox-scan.yml]
