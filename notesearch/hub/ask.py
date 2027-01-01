@@ -99,7 +99,8 @@ Code: for something made by computing (a QR code, a chart, an image, a spreadshe
 write a short script and run it with run_code; fix it and run it again if it fails. Then, when the user wants the
 result, write a document with write_document and refer to the files in its text: an image as ![what it is](files/qr.png),
 any other file as [the spreadsheet](files/data.xlsx). Those files are attached to the document. Never put the user's
-private data in a script."""
+private data in a script. A text file you write yourself (an HTML page, a script, a CSV) needs no run_code: give it to
+write_document in files. If run_code fails, don't link to the file it was meant to make."""
 NO_WEB_GUIDE = """
 Web search is not available for this question: %s. When the question needs the public web (a date, news, prices,
 facts about the wider world) and the user's data doesn't answer it, say plainly that you couldn't search the web and
@@ -112,14 +113,18 @@ DOC_TOOLS = {
     "write_document": "Write a new document for the user (a plan, report, brief, list, comparison, draft). It is saved in "
                       "their Documents, where they can preview it, print it to PDF and download it as Markdown, text "
                       "or CSV (each table). args: title, content (Markdown: headings, paragraphs, lists, task lists, "
-                      "pipe tables, code blocks, http(s) links; no HTML, and no images except files run_code made: "
-                      "files/<name>), summary (2-4 sentences from this "
+                      "pipe tables, code blocks, http(s) links; no HTML, and no images except attached files: "
+                      "files/<name>), files (optional: text files to attach, a list of {name, content}, e.g. "
+                      "[{\"name\": \"game.html\", \"content\": \"<!DOCTYPE html>...\"}]; link each from the text as "
+                      "[game.html](files/game.html); a link to a file that isn't given, made by run_code or already "
+                      "attached is refused), summary (2-4 sentences from this "
                       "conversation: what the document is, what the user asked for and why; this is what search finds)",
     "revise_document": "Change one of the user's documents (a new version; earlier ones are kept). args: id, and one of: "
                        "content (the whole new text), edits (a list of {find, replace}; each find must occur exactly "
                        "once in the current text), append (Markdown to add at the end); note (what changed, a few "
                        "words); summary (only when what the document is about changed). To change an attached text "
-                       "file (HTML, code, CSV, ...) instead of the text: file (its name) with content or edits",
+                       "file (HTML, code, CSV, ...) instead of the text: file (its name) with content or edits. To attach new "
+                       "text files: files (a list of {name, content}, as in write_document)",
     "read_document": "Read one of the user's documents in full, with the names of its attached files. args: id; file "
                      "(optional: the name of an attached text file, e.g. game.html, to read that file instead), start_line "
                      "(with file: where to go on from, when the file didn't fit)",
@@ -133,8 +138,9 @@ and where it came from, citing sources as usual (the document itself can cite th
 substance in the document, not the answer. To change a document written earlier in this conversation (listed below
 the question) or one the user names, use revise_document; prefer edits for small changes. Files attached to a
 document (what run_code made) are listed when you read it: to look at or fix one (say, a bug in a game), read it with
-read_document and file, then change it with revise_document and file, using edits. Don't write a document unless asked
-for one."""
+read_document and file, then change it with revise_document and file, using edits. To give the user a file to
+download that you write yourself (an HTML page, a script, a CSV, JSON), pass it to write_document in files, with its
+whole text, and link to it; don't also paste it into the document's text. Don't write a document unless asked for one."""
 FOCUS_TOOLS = {
     "focus_item": "One item of the Focus list in full: what it is, where it came from, why it's ranked there, and for a "
                   "chat or email the conversation since the user's last reply. args: n (Q1, Q2, …)",
@@ -631,8 +637,12 @@ class Ask:
             written.append({"id": d["id"], "title": d["title"], "version": d["version"], "action": action})
 
         if tool == "write_document":
-            d = docs.create(str(a.get("title") or ""), str(a.get("content") or ""), str(a.get("summary") or ""), ask_id)
-            attached = self._attach(ask_id, d)
+            given = self._given_files(a)
+            content = str(a.get("content") or "")
+            self._check_links(content, ask_id, given)
+            content += self._unlinked(content, given)
+            d = docs.create(str(a.get("title") or ""), content, str(a.get("summary") or ""), ask_id)
+            attached = self._attach(ask_id, d, given)
             note(d, "written")
             return (f"Saved document id {d['id']}: {d['title']} (version 1, {len(d['body'])} characters"
                     f"{', ' + str(d['tables']) + ' table(s)' if d['tables'] else ''}{attached}). Tell the user it's in "
@@ -649,10 +659,20 @@ class Ask:
                     f"The earlier copy is kept."), f"changed {name} in “{d['title']}”"
         if tool == "revise_document":
             edits = a.get("edits") if isinstance(a.get("edits"), list) else None
-            d = docs.revise(doc_id, body=a.get("content") if isinstance(a.get("content"), str) else None, edits=edits,
-                            append=str(a.get("append") or ""), summary=str(a.get("summary") or ""),
+            given = self._given_files(a)
+            cur = docs.get(doc_id)
+            if isinstance(a.get("content"), str) and a["content"].strip():
+                new = a["content"]
+            else:
+                from .documents import apply_edits
+                new = apply_edits(cur["body"], edits) + "\n\n" + str(a.get("append") or "")
+            self._check_links(new, ask_id, given, have={f["name"] for f in cur["files"]})
+            more = self._unlinked(new, given)
+            whole = isinstance(a.get("content"), str) and a["content"].strip()
+            d = docs.revise(doc_id, body=a["content"] + more if whole else None, edits=edits,
+                            append=(str(a.get("append") or "") + more).strip(), summary=str(a.get("summary") or ""),
                             note=str(a.get("note") or ""), ask_id=ask_id)
-            attached = self._attach(ask_id, d)
+            attached = self._attach(ask_id, d, given)
             note(d, "revised")
             return f"Saved version {d['version']} of {d['id']}: {d['title']}{attached}.", f"revised “{d['title']}”"
         if tool == "read_document":
@@ -684,13 +704,64 @@ class Ask:
             return ("\n".join(lines) or "no documents"), f"{len(lines)} document(s)"
         raise RuntimeError(f"unknown document tool {tool!r}")
 
-    def _attach(self, ask_id: str, d: dict) -> str:
-        """Attaches the files run_code made in this question that the document's text refers to."""
+    @staticmethod
+    def _given_files(a: dict) -> dict:
+        """write_document's and revise_document's files: text files given whole ({name, content}), so a page, a
+        script or a CSV the model already has as text is attached without run_code. name -> {data, type}."""
+        from .documents import FILE_NAME, MAX_FILE, MAX_FILES, text_mime
+        raw = a.get("files")
+        if raw in (None, "", []):
+            return {}
+        if not isinstance(raw, list) or len(raw) > MAX_FILES:
+            raise ValueError(f"files is a list of at most {MAX_FILES} {{name, content}}")
+        out = {}
+        for f in raw:
+            if not isinstance(f, dict) or not isinstance(f.get("content"), str):
+                raise ValueError("each file is {name, content} (content is the file's whole text)")
+            name = str(f.get("name") or "").strip().removeprefix("files/")
+            if not FILE_NAME.fullmatch(name):
+                raise ValueError(f"a file name is letters, digits, . _ and - (not {name[:60]!r})")
+            data = f["content"].encode("utf-8")
+            if len(data) > MAX_FILE:
+                raise ValueError(f"{name} is too large (at most {MAX_FILE // 1048576} MB)")
+            out[name] = {"data": data, "type": text_mime(name)}
+        return out
+
+    @staticmethod
+    def _unlinked(content: str, given: dict) -> str:
+        """Links to add for the files given whole that the text doesn't link to (the page shows files by their links)."""
+        from .documents import file_refs
+        names = sorted(set(given) - file_refs(content))
+        return ("\n\nFiles: " + ", ".join(f"[{n}](files/{n})" for n in names)) if names else ""
+
+    def _check_links(self, content: str, ask_id: str, given: dict, have: set | None = None) -> None:
+        """Refuses a document whose text links to a file that won't be there (a link the user clicks would fail):
+        every files/<name> must be given in files, made by run_code in this question, or already attached."""
+        from .documents import file_refs
+        missing = sorted(file_refs(content) - set(given) - set(self._files.get(ask_id) or {}) - (have or set()))
+        if missing:
+            raise ValueError(
+                f"nothing was saved: the text links to {', '.join('files/' + m for m in missing)}, but there is no such "
+                f"file. Give it in files ([{{name, content}}] with the file's whole text), make it with run_code, or "
+                f"take the link out")
+
+    def _attach(self, ask_id: str, d: dict, given: dict | None = None) -> str:
+        """Attaches the files given whole (all of them) and the files run_code made in this question that the
+        document's text refers to."""
         from .documents import file_refs
         made = self._files.get(ask_id) or {}
+        given = given or {}
         refs = file_refs(d["body"])
         done, missing = [], []
-        for name in sorted(refs):
+        have = {x["name"] for x in d.get("files") or []}
+        for name, f in sorted(given.items()):
+            if name in have:  # a file it replaces: through revise_file, so the earlier copy is kept
+                self.documents.revise_file(d["id"], name, content=f["data"].decode("utf-8"), note=f"replaced {name}",
+                                           ask_id=d.get("ask_id") or "")
+            else:
+                self.documents.attach(d["id"], name, f["data"], f["type"])
+            done.append(name)
+        for name in sorted(refs - set(given)):
             f = made.get(name)
             if f:
                 self.documents.attach(d["id"], name, f["data"], f["type"])

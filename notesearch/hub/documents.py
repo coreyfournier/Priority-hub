@@ -67,6 +67,17 @@ def is_text(mime: str, data: bytes) -> bool:
         return False
 
 
+TEXT_MIMES = {"html": "text/html", "htm": "text/html", "css": "text/css", "js": "application/javascript",
+              "json": "application/json", "csv": "text/csv", "md": "text/markdown", "txt": "text/plain",
+              "py": "text/x-python", "svg": "image/svg+xml", "xml": "application/xml", "sh": "application/x-sh",
+              "yaml": "text/yaml", "yml": "text/yaml", "ts": "text/plain", "sql": "text/plain"}
+
+
+def text_mime(name: str) -> str:
+    """The type a text file Ask attaches is stored as, from its extension (plain text when unknown)."""
+    return TEXT_MIMES.get(name.rsplit(".", 1)[-1].lower() if "." in name else "", "text/plain")
+
+
 def apply_edits(text: str, edits: list | None) -> str:
     """Find-and-replace edits, each {find, replace}; each find must occur exactly once."""
     for e in edits or []:

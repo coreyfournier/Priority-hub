@@ -364,6 +364,41 @@ except Exception as e:  # only the path reaching the call matters here
 ok(calls and calls[0] == ("code/file", {"repo": "r", "path": "src/app.py", "start": None, "end": None}),
    "a code tool's path argument reaches the search API (it clashed with the endpoint before)", calls[:1])
 
+# ---------------------------------------------------------------- 6c. text files given whole; no links to missing files
+page = "<!DOCTYPE html><html><body><canvas></canvas><script>let x = 1;</script></body></html>"
+before = len(docs.list("")["documents"])
+raises(lambda: a9._doc_tool("write_document", {"title": "Game", "content": "[Download](files/game.html)",
+                                               "summary": "s"}, {}, "q3", []),
+       "no such file", "a document linking to a file that isn't there is refused")
+ok(len(docs.list("")["documents"]) == before, "and nothing is saved")
+written = []
+out, summary = a9._doc_tool("write_document", {"title": "Game", "content": "Play it: [game.html](files/game.html)",
+                                               "summary": "s", "files": [{"name": "game.html", "content": page}]},
+                            {}, "q3", written)
+wd = docs.get(written[0]["id"])
+f = docs.file(wd["id"], "game.html")
+ok(f["data"].decode() == page and f["mime"] == "text/html" and "attached game.html" in out,
+   "a text file given whole is attached without run_code", out)
+out, _ = a9._doc_tool("write_document", {"title": "Data", "content": "The numbers.", "summary": "s",
+                                         "files": [{"name": "data.csv", "content": "a,b\n1,2\n"}]}, {}, "q3", written)
+dd = docs.get(written[-1]["id"])
+ok("[data.csv](files/data.csv)" in dd["body"] and docs.file(dd["id"], "data.csv")["mime"] == "text/csv",
+   "a file the text doesn't link to gets a link (the page shows files by their links)", dd["body"])
+a9._doc_tool("revise_document", {"id": wd["id"], "files": [{"name": "game.html", "content": page.replace("1", "2")}]},
+             {}, "q4", [])
+ok("let x = 2;" in docs.read_text(wd["id"], "game.html")["text"]
+   and db.repo("documents").file_history(OWNER, wd["id"], "game.html"),
+   "giving a file that's already there replaces it and keeps the earlier copy")
+raises(lambda: a9._doc_tool("revise_document", {"id": wd["id"], "append": "And [notes](files/notes.txt)"}, {}, "q4", []),
+       "no such file", "a revision can't add a link to a missing file either")
+ok("[game.html](files/game.html)" in docs.get(wd["id"])["body"], "a link to a file already attached is fine")
+raises(lambda: a9._doc_tool("write_document", {"title": "x", "content": "y", "summary": "s",
+                                               "files": [{"name": "../evil.html", "content": "z"}]}, {}, "q3", []),
+       "file name", "a file name can't hold a path")
+a9._files["q5"] = {"qr.png": {"name": "qr.png", "data": b"\x89PNG", "type": "image/png"}}
+out, _ = a9._doc_tool("write_document", {"title": "QR", "content": "![qr](files/qr.png)", "summary": "s"}, {}, "q5", [])
+ok("attached qr.png" in out, "files run_code made still attach as before", out)
+
 # ---------------------------------------------------------------- 7. the enricher and the web page's proxy
 from starlette.testclient import TestClient  # noqa: E402
 
