@@ -261,6 +261,11 @@ flowchart LR
   `run_code` made. The text refers to them as `files/<name>`: `![alt](files/qr.png)` is shown, `[x](files/a.xlsx)`
   downloads. They are served by the hub (`GET /documents/{id}/files/{name}`): PNG, JPEG, GIF and WebP inline, anything
   else as an attachment of type `application/octet-stream`, always with `nosniff` and a CSP that allows nothing.
+  In later questions Ask sees a document's files when it reads it: `read_document` with `file` returns a text file
+  (HTML, code, CSV, JSON) a page of whole lines at a time, sized to what the run keeps of a tool result, and
+  `revise_document` with `file` changes it by find-and-replace edits or whole text. A file revision keeps the file as
+  it was in `document_file_history` (with the document version it belonged to, up to 50) and adds a document version
+  whose note says what changed.
 - **Downloads:** made from the cleaned text, sent with `Content-Disposition: attachment`, `nosniff` and
   `Content-Security-Policy: default-src 'none'; sandbox`. CSV cells starting with `= + - @` get a leading `'` so a
   spreadsheet doesn't run them as formulas.

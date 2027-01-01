@@ -118,8 +118,11 @@ DOC_TOOLS = {
     "revise_document": "Change one of the user's documents (a new version; earlier ones are kept). args: id, and one of: "
                        "content (the whole new text), edits (a list of {find, replace}; each find must occur exactly "
                        "once in the current text), append (Markdown to add at the end); note (what changed, a few "
-                       "words); summary (only when what the document is about changed)",
-    "read_document": "Read one of the user's documents in full. args: id",
+                       "words); summary (only when what the document is about changed). To change an attached text "
+                       "file (HTML, code, CSV, ...) instead of the text: file (its name) with content or edits",
+    "read_document": "Read one of the user's documents in full, with the names of its attached files. args: id; file "
+                     "(optional: the name of an attached text file, e.g. game.html, to read that file instead), start_line "
+                     "(with file: where to go on from, when the file didn't fit)",
     "list_documents": "The user's documents, newest first: id, title, summary. args: query (words in the title or "
                       "summary; may be empty), limit (<= 20)",
 }
@@ -128,8 +131,10 @@ Documents: when the user asks you to write, draft or prepare something to keep (
 table, checklist), research first, then write it with write_document and answer with a short note of what you wrote
 and where it came from, citing sources as usual (the document itself can cite them too, by their labels). Put the
 substance in the document, not the answer. To change a document written earlier in this conversation (listed below
-the question) or one the user names, use revise_document; prefer edits for small changes. Don't write a document
-unless asked for one."""
+the question) or one the user names, use revise_document; prefer edits for small changes. Files attached to a
+document (what run_code made) are listed when you read it: to look at or fix one (say, a bug in a game), read it with
+read_document and file, then change it with revise_document and file, using edits. Don't write a document unless asked
+for one."""
 FOCUS_TOOLS = {
     "focus_item": "One item of the Focus list in full: what it is, where it came from, why it's ranked there, and for a "
                   "chat or email the conversation since the user's last reply. args: n (Q1, Q2, …)",
@@ -561,7 +566,7 @@ class Ask:
                         elif tool == "web_search" and not run["tools"]["web"]:
                             raise RuntimeError("web search is turned off (Settings › Ask tools)")
                         elif tool in DOC_TOOLS and self.documents:
-                            obs, summary = self._doc_tool(tool, args, sources, ask_id, written)
+                            obs, summary = self._doc_tool(tool, args, sources, ask_id, written, run["observation"])
                         elif snap and tool in REVIEW_TOOLS:
                             obs, summary = self._review_tool(snap, tool, args, sources)
                         elif kind == "focus" and tool in FOCUS_TOOLS:
@@ -614,7 +619,8 @@ class Ask:
             out[d["id"]] = d
         return list(out.values())
 
-    def _doc_tool(self, tool: str, a: dict, sources: dict, ask_id: str, written: list[dict]) -> tuple[str, str]:
+    def _doc_tool(self, tool: str, a: dict, sources: dict, ask_id: str, written: list[dict],
+                  budget: int = 12_000) -> tuple[str, str]:
         docs = self.documents
 
         def note(d: dict, action: str):
@@ -632,6 +638,15 @@ class Ask:
                     f"{', ' + str(d['tables']) + ' table(s)' if d['tables'] else ''}{attached}). Tell the user it's in "
                     f"their Documents.", f"wrote “{d['title']}”")
         doc_id = str(a.get("id") or "").strip()
+        if tool == "revise_document" and str(a.get("file") or "").strip():
+            edits = a.get("edits") if isinstance(a.get("edits"), list) else None
+            name = str(a["file"]).strip().removeprefix("files/")
+            d = docs.revise_file(doc_id, name, content=a.get("content") if isinstance(a.get("content"), str) else None,
+                                 edits=edits, note=str(a.get("note") or ""), ask_id=ask_id)
+            note(d, "revised")
+            f = next((x for x in d["files"] if x["name"] == name), {})
+            return (f"Saved {name} ({f.get('size', 0)} bytes) in version {d['version']} of {d['id']}: {d['title']}. "
+                    f"The earlier copy is kept."), f"changed {name} in “{d['title']}”"
         if tool == "revise_document":
             edits = a.get("edits") if isinstance(a.get("edits"), list) else None
             d = docs.revise(doc_id, body=a.get("content") if isinstance(a.get("content"), str) else None, edits=edits,
@@ -643,7 +658,24 @@ class Ask:
         if tool == "read_document":
             d = docs.get(doc_id)
             lab = self._label(sources, {"type": "document", "doc_id": d["id"], "title": d["title"]})
-            return (f"[{lab}] {d['title']} (id {d['id']}, version {d['version']})\nSummary: {d['summary']}\n\n"
+            name = str(a.get("file") or "").strip().removeprefix("files/")
+            if name:
+                f = docs.read_text(doc_id, name)
+                lines = f["text"].split("\n")
+                start = max(1, int(a.get("start_line") or 1))
+                head = (f"[{lab}] {f['name']} from {d['title']} (id {d['id']}, version {d['version']}), {f['mime']}, "
+                        f"{f['size']} bytes, {len(lines)} lines")
+                room, end = budget - len(head) - 120, start - 1  # whole lines that fit in what this run keeps
+                while end < len(lines) and room - len(lines[end]) - 1 >= 0:
+                    room -= len(lines[end]) + 1
+                    end += 1
+                end = max(end, min(start, len(lines)))  # at least one line, even a long one
+                more = (f"; continue with start_line {end + 1}" if end < len(lines) else "")
+                return (f"{head}; lines {start}-{end}{more}:\n" + "\n".join(lines[start - 1:end])), \
+                    f"read {f['name']} lines {start}-{end} in “{d['title']}”"
+            files = "".join(f"\n- {x['name']} ({x['mime']}, {x['size']} bytes)" for x in d["files"])
+            return (f"[{lab}] {d['title']} (id {d['id']}, version {d['version']})\nSummary: {d['summary']}\n"
+                    f"{'Attached files (read one with read_document and file):' + files if files else ''}\n\n"
                     f"{d['body']}"), f"read “{d['title']}”"
         if tool == "list_documents":
             r = docs.list(str(a.get("query") or ""), limit=min(int(a.get("limit") or 10), 20))
@@ -911,9 +943,9 @@ class Ask:
 
     # ------------------------------------------------------------ tools
 
-    def _get(self, client, path: str, **params) -> dict | list:
+    def _get(self, client, endpoint: str, /, **params) -> dict | list:
         headers = users.headers(self.user, self.search_token) if self.search_token else {}
-        r = client.get(f"{self.search_url}/api/v1/{path}",
+        r = client.get(f"{self.search_url}/api/v1/{endpoint}",
                        params={k: v for k, v in params.items() if v not in (None, "")}, headers=headers, timeout=60)
         if r.status_code >= 400:
             try:
@@ -1051,6 +1083,6 @@ class Ask:
             return ", ".join(f"{p['name']} ({p['sections']})" for p in r.get("people", [])), "people list"
         found = module_tools().get(tool)
         if found:  # a module's tool (code search, ...)
-            return found.run(lambda path, **params: self._get(client, path, **params),
+            return found.run(lambda endpoint, /, **params: self._get(client, endpoint, **params),  # params may hold a path
                              lambda source: self._label(sources, source), a)
         raise RuntimeError(f"unknown tool {tool!r}; use one of: {', '.join([*TOOLS, *module_tools()])}")

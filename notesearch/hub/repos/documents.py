@@ -20,6 +20,8 @@ class DocumentRepository(Protocol):
     def put_file(self, user: int, doc_id: str, name: str, mime: str, data: bytes, at: float) -> None: ...  # replaces
     def files(self, user: int, doc_id: str) -> list[dict]: ...  # name, mime, size, created
     def file(self, user: int, doc_id: str, name: str) -> dict | None: ...  # name, mime, size, data
+    def keep_file(self, user: int, doc_id: str, name: str, version: int, keep: int) -> None: ...  # copy to history
+    def file_history(self, user: int, doc_id: str, name: str) -> list[dict]: ...  # version, size, created; newest first
 
 
 SCHEMA = """
@@ -53,6 +55,17 @@ CREATE TABLE IF NOT EXISTS document_files (    -- files a document shows or offe
     data     BLOB NOT NULL,
     created  REAL NOT NULL,
     PRIMARY KEY (user_id, doc_id, name)
+);
+CREATE TABLE IF NOT EXISTS document_file_history (  -- a file as it was before a revision replaced it
+    user_id  INTEGER NOT NULL,
+    doc_id   TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    version  INTEGER NOT NULL,           -- the document version it belonged to
+    mime     TEXT NOT NULL,
+    size     INTEGER NOT NULL,
+    data     BLOB NOT NULL,
+    created  REAL NOT NULL,
+    PRIMARY KEY (user_id, doc_id, name, version)
 );
 """
 
@@ -102,6 +115,7 @@ class SqliteDocuments:
         with self.db.tx() as c:
             c.execute("DELETE FROM document_versions WHERE user_id = ? AND doc_id = ?", (user, doc_id))
             c.execute("DELETE FROM document_files WHERE user_id = ? AND doc_id = ?", (user, doc_id))
+            c.execute("DELETE FROM document_file_history WHERE user_id = ? AND doc_id = ?", (user, doc_id))
             c.execute("DELETE FROM documents WHERE user_id = ? AND id = ?", (user, doc_id))
 
     def search(self, user: int, words: list[str], limit: int, offset: int) -> tuple[list[dict], int]:
@@ -136,3 +150,16 @@ class SqliteDocuments:
     def file(self, user: int, doc_id: str, name: str) -> dict | None:
         return self.db.row("SELECT name, mime, size, data FROM document_files WHERE user_id = ? AND doc_id = ? AND "
                            "name = ?", (user, doc_id, name))
+
+    def keep_file(self, user: int, doc_id: str, name: str, version: int, keep: int) -> None:
+        with self.db.tx() as c:
+            c.execute("INSERT OR REPLACE INTO document_file_history (user_id, doc_id, name, version, mime, size, data, "
+                      "created) SELECT user_id, doc_id, name, ?, mime, size, data, created FROM document_files "
+                      "WHERE user_id = ? AND doc_id = ? AND name = ?", (version, user, doc_id, name))
+            c.execute("DELETE FROM document_file_history WHERE user_id = ? AND doc_id = ? AND name = ? AND version NOT IN "
+                      "(SELECT version FROM document_file_history WHERE user_id = ? AND doc_id = ? AND name = ? "
+                      "ORDER BY version DESC LIMIT ?)", (user, doc_id, name, user, doc_id, name, keep))
+
+    def file_history(self, user: int, doc_id: str, name: str) -> list[dict]:
+        return self.db.rows("SELECT version, size, created FROM document_file_history WHERE user_id = ? AND doc_id = ? "
+                            "AND name = ? ORDER BY version DESC", (user, doc_id, name))

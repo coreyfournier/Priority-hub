@@ -317,6 +317,53 @@ run_question(make_ask(m8), "when is the next public holiday?")
 ok("Web search is not available" not in m8.systems[0] and "- web_search:" in m8.systems[0], "web search on: no hint")
 db.update_settings({"ask_web_search": False}, OWNER)
 
+# ---------------------------------------------------------------- 6b. files attached to a document, in later questions
+from notesearch.hub.documents import is_text  # noqa: E402
+docs = Documents(db, user=OWNER)
+game = "\n".join(["<html><script>", "let over = true;  // the bug", *[f"// line {i}" for i in range(300)],
+                  "</script></html>"])
+gd = docs.create("Snake game", "Download [the game](files/game.html).", "a browser game")
+docs.attach(gd["id"], "game.html", game.encode(), "text/html")
+docs.attach(gd["id"], "shot.png", b"\x89PNG\r\n\x1a\n\x00\x00", "image/png")
+ok(is_text("text/html", game.encode()) and not is_text("image/png", b"\x89PNG\x00"), "text files vs pictures")
+m9 = ScriptedModels([])
+a9 = make_ask(m9)
+out, _ = a9._doc_tool("read_document", {"id": gd["id"]}, {}, "q1", [])
+ok("game.html (text/html" in out and "shot.png" in out, "reading a document lists its files", out[:300])
+out, summary = a9._doc_tool("read_document", {"id": gd["id"], "file": "files/game.html"}, {}, "q1", [], 3000)
+ok(len(out) <= 3000 and "let over = true;" in out and "continue with start_line" in out and "lines 1-" in summary,
+   "a text file is read a page at a time, in what the run keeps", summary)
+nxt = int(out.split("continue with start_line ")[1].split(":")[0])
+out2, _ = a9._doc_tool("read_document", {"id": gd["id"], "file": "game.html", "start_line": nxt}, {}, "q1", [], 3000)
+ok(f"lines {nxt}-" in out2 and "let over" not in out2, "and goes on from start_line")
+raises(lambda: a9._doc_tool("read_document", {"id": gd["id"], "file": "shot.png"}, {}, "q1", []), "not a text file",
+       "a picture isn't read as text")
+written = []
+out, summary = a9._doc_tool("revise_document", {"id": gd["id"], "file": "game.html", "note": "start fixed",
+                                                "edits": [{"find": "let over = true;", "replace": "let over = false;"}]},
+                            {}, "q2", written)
+after = docs.get(gd["id"])
+ok("let over = false;" in docs.read_text(gd["id"], "game.html")["text"] and after["version"] == 2
+   and after["versions"][0]["note"] == "start fixed" and after["body"] == gd["body"] and written[0]["action"] == "revised",
+   "a file is changed by edits: a new document version that says so, the text unchanged", after["versions"][:1])
+ok(db.repo("documents").file_history(OWNER, gd["id"], "game.html")[0]["version"] == 1,
+   "the file as it was is kept (with the version it belonged to)")
+raises(lambda: a9._doc_tool("revise_document", {"id": gd["id"], "file": "game.html",
+                                                "edits": [{"find": "// line", "replace": "x"}]}, {}, "q2", []),
+       "exactly once", "an edit must match once")
+docs.delete(gd["id"])
+ok(not db.repo("documents").file_history(OWNER, gd["id"], "game.html"), "deleting the document removes the history")
+calls = []
+a9._get = lambda client, endpoint, /, **params: calls.append((endpoint, params)) or {
+    "repo_label": "r", "path": params.get("path"), "start": 1, "end": 1, "lines": 1, "text": "x", "repo": "r",
+    "url": "", "commit": ""}
+try:
+    a9._tool(None, "read_code_file", {"repo": "r", "path": "src/app.py"}, {})
+except Exception as e:  # only the path reaching the call matters here
+    calls.append(("error", str(e)))
+ok(calls and calls[0] == ("code/file", {"repo": "r", "path": "src/app.py", "start": None, "end": None}),
+   "a code tool's path argument reaches the search API (it clashed with the endpoint before)", calls[:1])
+
 # ---------------------------------------------------------------- 7. the enricher and the web page's proxy
 from starlette.testclient import TestClient  # noqa: E402
 
