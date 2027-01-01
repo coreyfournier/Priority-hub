@@ -2,9 +2,10 @@
 # when Settings › Ask tools › web search uses SearXNG. Everything not set here is SearXNG's default.
 use_default_settings:
   engines:
-    # engines left out: wikidata and openstreetmap need a contact URL (general.contact_url) to start, torch is a
-    # torrent index; each logged an error on every start
-    remove: [wikidata, openstreetmap, torch]
+    # engines left out, each logged an error on every start: wikipedia, wikidata and openstreetmap need a contact
+    # URL (general.contact_url) that Wikimedia and OSM send requests with; ahmia and torch search Tor and need a
+    # Tor proxy. To use the first three, set general.contact_url here and take them off this list.
+    remove: [wikipedia, wikidata, openstreetmap, ahmia, torch]
 
 general:
   instance_name: "NoteSearch search"
