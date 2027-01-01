@@ -16,6 +16,7 @@ FEATURES = {
     "run_code": ("ask_run_code", "Run code"),
     "web_search": ("ask_web_search", "Web search"),
     "mcp": ("ask_mcp", "MCP connections"),
+    "memory": ("ask_memory", "Memory"),
 }
 DEFAULT_RULES = ("anyone", "admins", "nobody")
 ORG_RULES = ("anyone", "nobody")

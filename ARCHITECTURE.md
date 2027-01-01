@@ -277,6 +277,23 @@ flowchart LR
   `ai_document`), so both what a document is about and what it says are found; a new version replaces the old text.
   A hit links to the document.
 
+## Memory
+
+Short facts and preferences a person asked to be remembered (`hub/memory.py`, table `memories` through
+`repos/memories.py`). It is on for everyone unless they turn it off (`ask_memory`, Settings › Ask tools) or the tool
+policy does (`memory` in `hub/policy.py`).
+
+- **Ask** gets the memories with every question, newest first, up to `memory_prompt_chars`. It also gets `remember`,
+  `recall` and `forget` tools. `remember` and `forget` work only when the person's own question asks for it
+  ("remember…", "forget…"), so a search result, page or tool output can't plant or remove a memory.
+- **Other assistants** use the MCP server's `remember`, `recall` and `forget` tools, which call the hub's
+  `/memories` API. Saving and deleting need a token with Edit, count toward `mcp_writes_per_hour`, and are recorded
+  in the change log.
+- **Settings › Memory** lists every entry with who saved it, and lets the person add, change or delete one. Deleting
+  works even with memory off, so a person can always clear what's kept.
+- **Limits** are shared settings an admin changes in Settings › Ask tools: `memory_max_entries`,
+  `memory_max_chars` and `memory_prompt_chars`. The same text is kept once.
+
 ## Chat summaries (Today)
 
 `notesearch/hub/digest.py` summarizes the day's Teams chats and channels on demand, from the Today page's
